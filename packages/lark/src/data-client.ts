@@ -12,10 +12,31 @@ const tenantTokenResponse = z.object({
 const tokenPart = z.string().regex(/^[A-Za-z0-9_-]{8,128}$/);
 const fieldValues = z.record(z.string().min(1).max(128), z.unknown());
 
+export class LarkDataRejectedError extends Error {
+  readonly larkCode: number;
+
+  constructor(larkCode: number) {
+    super('Lark data operation was rejected');
+    this.name = 'LarkDataRejected';
+    this.larkCode = larkCode;
+  }
+}
+
+export class LarkDataHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super('Lark data request failed');
+    this.name = 'LarkDataHttp';
+    this.status = status;
+  }
+}
+
 export type LarkDataOperation =
   | { action: 'doc.read'; documentId: string }
   | { action: 'doc.append'; documentId: string; text: string }
   | { action: 'wiki.resolve'; nodeToken: string }
+  | { action: 'base.resolve'; appToken: string; tableId: string }
   | { action: 'base.list'; appToken: string; tableId: string }
   | {
       action: 'base.create';
@@ -41,6 +62,7 @@ export const larkDataScope: Record<LarkDataOperation['action'], string> = {
   'doc.read': 'docx:document:readonly',
   'doc.append': 'docx:document:write_only',
   'wiki.resolve': 'wiki:wiki:readonly',
+  'base.resolve': 'bitable:app:readonly',
   'base.list': 'bitable:app:readonly',
   'base.create': 'base:record:create',
   'base.update': 'base:record:update',
@@ -83,10 +105,20 @@ export function requestForLarkDataOperation(operation: LarkDataOperation): {
   }
   const app = tokenPart.parse(operation.appToken);
   const table = tokenPart.parse(operation.tableId);
-  const basePath = `/bitable/v1/apps/${app}/tables/${table}/records`;
-  if (operation.action === 'base.list') {
-    return { path: `${basePath}?page_size=20`, method: 'GET' };
+  if (operation.action === 'base.resolve') {
+    return {
+      path: `/base/v3/bases/${app}/blocks/list`,
+      method: 'POST',
+      body: {},
+    };
   }
+  if (operation.action === 'base.list') {
+    return {
+      path: `/base/v3/bases/${app}/tables/${table}/records?limit=20&offset=0`,
+      method: 'GET',
+    };
+  }
+  const basePath = `/bitable/v1/apps/${app}/tables/${table}/records`;
   if (operation.action === 'base.create') {
     const fields = fieldValues.parse(operation.fields);
     if (JSON.stringify(fields).length > 20_000)
@@ -113,12 +145,32 @@ const wikiDocxResolution = z.object({
     obj_token: tokenPart,
   }),
 });
+const baseTableBlockList = z.object({
+  items: z.array(
+    z.object({
+      block_id: tokenPart,
+      type: z.literal('table'),
+    }),
+  ),
+});
 
 export function resolvedWikiDocxDocumentId(
   result: unknown,
 ): string | undefined {
   const parsed = wikiDocxResolution.safeParse(result);
   return parsed.success ? parsed.data.node.obj_token : undefined;
+}
+
+export function resolvedBaseTableId(
+  result: unknown,
+  requestedTableId: string,
+): string | undefined {
+  const tableId = tokenPart.safeParse(requestedTableId);
+  const parsed = baseTableBlockList.safeParse(result);
+  if (!tableId.success || !parsed.success) return undefined;
+  return parsed.data.items.some((block) => block.block_id === tableId.data)
+    ? tableId.data
+    : undefined;
 }
 
 export function createLarkDataClient(configuration: {
@@ -175,14 +227,16 @@ export function createLarkDataClient(configuration: {
           signal: AbortSignal.timeout(10_000),
         },
       );
-      if (!response.ok) throw new Error('Lark data request failed');
+      if (!response.ok) throw new LarkDataHttpError(response.status);
       const text = await response.text();
       if (text.length > 100_000)
         throw new Error('Lark data response is too large');
       const parsed = apiResponse.safeParse(JSON.parse(text));
-      if (!parsed.success || parsed.data.code !== 0) {
+      if (!parsed.success) {
         throw new Error('Lark data operation was rejected');
       }
+      if (parsed.data.code !== 0)
+        throw new LarkDataRejectedError(parsed.data.code);
       return parsed.data.data ?? null;
     },
   };

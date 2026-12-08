@@ -4,24 +4,32 @@ import type { LarkChatConfiguration, LarkChatInput } from './lark-chat-agent';
 let accessToken: string | undefined;
 let capturedInstructions = '';
 let capturedPrompt = '';
-let capturedToolResult: unknown;
+let capturedToolNames: string[] = [];
 let failAfterTool = false;
 let agentGenerateCount = 0;
+let dataResult: unknown = { content: '私人文档正文' };
+let auditFailureAction: string | undefined;
 let wikiResolution: unknown = {
   node: { obj_type: 'docx', obj_token: 'doc123456' },
 };
-let readDocument:
-  | ((input: { documentId: string }) => Promise<unknown>)
-  | undefined;
 
 const dataExecute = mock(
   async (operation: { action: string; [key: string]: unknown }) =>
     operation.action === 'wiki.resolve'
       ? wikiResolution
-      : { content: '私人文档正文' },
+      : operation.action === 'base.resolve'
+        ? { items: [{ block_id: operation.tableId, type: 'table' }] }
+        : operation.action === 'base.list'
+          ? { items: [{ fields: { Name: '测试记录' } }] }
+          : dataResult,
 );
 const getLarkUserAccessToken = mock(async () => accessToken);
 const createLarkOAuthState = mock(async () => 'oauth-state');
+const auditCreate = mock(async (input: { data: { action: string } }) => {
+  if (input.data.action === auditFailureAction) {
+    throw new Error('audit unavailable');
+  }
+});
 
 mock.module('@deepauto/db', () => ({
   claimLarkToolWrite: mock(),
@@ -40,12 +48,41 @@ mock.module('@deepauto/lark', () => ({
     refresh: mock(),
   })),
   larkDataScope: {
+    'base.resolve': 'bitable:app:readonly',
+    'base.list': 'bitable:app:readonly',
     'doc.read': 'docx:document:readonly',
     'wiki.resolve': 'wiki:wiki:readonly',
   },
-  larkDataTarget: (operation: { documentId?: string; nodeToken?: string }) =>
-    operation.documentId ?? operation.nodeToken ?? '',
+  larkDataTarget: (operation: {
+    documentId?: string;
+    nodeToken?: string;
+    appToken?: string;
+    tableId?: string;
+  }) =>
+    operation.documentId ??
+    operation.nodeToken ??
+    `${operation.appToken ?? ''}/${operation.tableId ?? ''}`,
   requestForLarkDataOperation: mock(),
+  resolvedBaseTableId: (result: unknown, requestedTableId: string) => {
+    if (
+      result &&
+      typeof result === 'object' &&
+      'items' in result &&
+      Array.isArray(result.items) &&
+      result.items.some(
+        (item) =>
+          item &&
+          typeof item === 'object' &&
+          'block_id' in item &&
+          'type' in item &&
+          item.block_id === requestedTableId &&
+          item.type === 'table',
+      )
+    ) {
+      return requestedTableId;
+    }
+    return undefined;
+  },
   resolvedWikiDocxDocumentId: (result: unknown) => {
     if (
       result &&
@@ -67,24 +104,15 @@ mock.module('@deepauto/lark', () => ({
 class TestToolLoopAgent {
   constructor(input: {
     instructions: string;
-    tools: {
-      readDocument: {
-        execute: (input: { documentId: string }) => Promise<unknown>;
-      };
-    };
+    tools: Record<string, unknown>;
   }) {
     capturedInstructions = input.instructions;
-    readDocument = input.tools.readDocument.execute;
+    capturedToolNames = Object.keys(input.tools);
   }
 
   async generate(input: { prompt: string }): Promise<{ text: string }> {
     agentGenerateCount += 1;
     capturedPrompt = input.prompt;
-    if (input.prompt.includes('[已授权资源的只读结果')) {
-      if (failAfterTool) throw new Error('model final response failed');
-      return { text: '模型摘要' };
-    }
-    capturedToolResult = await readDocument?.({ documentId: 'doc123456' });
     if (failAfterTool) throw new Error('model final response failed');
     return { text: '模型摘要' };
   }
@@ -129,33 +157,39 @@ const input: LarkChatInput = {
 const prisma = {
   workspaceMember: { findFirst: mock(async () => ({ id: 'member-1' })) },
   larkUserConnection: { findUnique: mock(async () => null) },
-  auditEvent: { create: mock(async () => undefined) },
+  auditEvent: { create: auditCreate },
 } as never;
 
 beforeEach(() => {
   accessToken = 'user-access-token';
   capturedInstructions = '';
   capturedPrompt = '';
-  capturedToolResult = undefined;
+  capturedToolNames = [];
   failAfterTool = false;
   agentGenerateCount = 0;
+  dataResult = { content: '私人文档正文' };
+  auditFailureAction = undefined;
   wikiResolution = { node: { obj_type: 'docx', obj_token: 'doc123456' } };
   dataExecute.mockClear();
   getLarkUserAccessToken.mockClear();
   createLarkOAuthState.mockClear();
+  auditCreate.mockClear();
 });
 
 test('supplies an authorized private read result to the configured model', async () => {
   const result = await runLarkChatAgent(prisma, configuration, input);
 
   expect(capturedPrompt).toContain('[已授权资源的只读结果');
+  expect(capturedPrompt).toContain('私人文档正文');
   expect(capturedInstructions).toContain('configured upstream model');
-  expect(capturedToolResult).toBeUndefined();
+  expect(capturedInstructions).toContain('Do not reproduce');
+  expect(capturedToolNames).not.toContain('readDocument');
+  expect(capturedToolNames).not.toContain('listBaseRecords');
   expect(result).toEqual({ text: '模型摘要', waitingPr: false });
   expect(dataExecute).toHaveBeenCalledTimes(1);
 });
 
-test('does not fetch private content without an authorized user or bot resource', async () => {
+test('does not fetch private content without an authorized user token', async () => {
   accessToken = undefined;
 
   const result = await runLarkChatAgent(prisma, configuration, input);
@@ -185,7 +219,127 @@ test('does not re-read an authorized document when the model response fails', as
     'model final response failed',
   );
   expect(dataExecute).toHaveBeenCalledTimes(1);
-  expect(capturedToolResult).toBeUndefined();
+  expect(capturedPrompt).toContain('私人文档正文');
+});
+
+test('supplies the explicitly named Base table records to the model', async () => {
+  const result = await runLarkChatAgent(prisma, configuration, {
+    ...input,
+    instruction:
+      '请只读取并概括 https://example.feishu.cn/base/base12345?table=tbl123456 中的数据。',
+  });
+
+  expect(result).toEqual({ text: '模型摘要', waitingPr: false });
+  expect(dataExecute.mock.calls[0]?.[0]).toEqual({
+    action: 'base.resolve',
+    appToken: 'base12345',
+    tableId: 'tbl123456',
+  });
+  expect(dataExecute).toHaveBeenCalledWith(
+    { action: 'base.list', appToken: 'base12345', tableId: 'tbl123456' },
+    { userAccessToken: 'user-access-token' },
+  );
+  expect(capturedPrompt).toContain('测试记录');
+});
+
+test('does not read a Base table when the current URL cannot resolve it', async () => {
+  dataExecute.mockImplementationOnce(async () => ({ items: [] }));
+
+  const result = await runLarkChatAgent(prisma, configuration, {
+    ...input,
+    instruction:
+      '请只读取并概括 https://example.feishu.cn/base/base12345?table=tbl123456 中的数据。',
+  });
+
+  expect(result.text).toContain('无法安全确认');
+  expect(dataExecute).toHaveBeenCalledTimes(1);
+  expect(agentGenerateCount).toBe(0);
+});
+
+test('does not read a Base table without its explicit table identifier', async () => {
+  const result = await runLarkChatAgent(prisma, configuration, {
+    ...input,
+    instruction: '请读取 https://example.feishu.cn/base/base12345 的数据。',
+  });
+
+  expect(result.text).toContain('table=');
+  expect(dataExecute).not.toHaveBeenCalled();
+  expect(agentGenerateCount).toBe(0);
+});
+
+test('audits a failed Base HTTP request with only its status code', async () => {
+  const error = Object.assign(new Error('Lark data request failed'), {
+    name: 'LarkDataHttp',
+    status: 403,
+  });
+  dataExecute.mockRejectedValueOnce(error);
+
+  const result = await runLarkChatAgent(prisma, configuration, {
+    ...input,
+    instruction:
+      '请只读取并概括 https://example.feishu.cn/base/base12345?table=tbl123456 中的数据。',
+  });
+
+  expect(result.text).toContain('could not be read');
+  expect(agentGenerateCount).toBe(0);
+  expect(auditCreate).toHaveBeenCalledWith(
+    expect.objectContaining({
+      data: expect.objectContaining({
+        action: 'lark.tool_read_failed',
+        metadata: expect.objectContaining({ category: 'provider_http_403' }),
+      }),
+    }),
+  );
+  expect(JSON.stringify(auditCreate.mock.calls)).not.toContain(
+    'Lark data request failed',
+  );
+});
+
+test('does not read multiple resources from one message', async () => {
+  const result = await runLarkChatAgent(prisma, configuration, {
+    ...input,
+    instruction:
+      '请读取 https://example.feishu.cn/docx/doc123456 和 https://example.feishu.cn/docx/doc654321。',
+  });
+
+  expect(result.text).toContain('一次只能读取');
+  expect(dataExecute).not.toHaveBeenCalled();
+  expect(agentGenerateCount).toBe(0);
+});
+
+test('does not use an approved bot resource when user OAuth is unavailable', async () => {
+  accessToken = undefined;
+
+  const result = await runLarkChatAgent(
+    prisma,
+    { ...configuration, botResourceTokens: ['doc123456'] },
+    input,
+  );
+
+  expect(dataExecute).not.toHaveBeenCalled();
+  expect(agentGenerateCount).toBe(0);
+  expect(result.text).toContain('请先完成飞书授权');
+});
+
+test('does not truncate an oversized result into the model prompt', async () => {
+  dataResult = { content: 'x'.repeat(100 * 1024) };
+
+  const result = await runLarkChatAgent(prisma, configuration, input);
+
+  expect(result.text).toContain('too large');
+  expect(agentGenerateCount).toBe(0);
+  expect(capturedPrompt).toBe('');
+});
+
+test('does not use a read result when its success audit cannot be stored', async () => {
+  auditFailureAction = 'lark.tool_read_succeeded';
+
+  const result = await runLarkChatAgent(prisma, configuration, input);
+
+  expect(result.text).toContain('could not be audited safely');
+  expect(agentGenerateCount).toBe(0);
+  expect(capturedPrompt).toBe('');
+  expect(JSON.stringify(auditCreate.mock.calls)).not.toContain('私人文档正文');
 });
 
 test('resolves an authorized Wiki node before reading its Docx content', async () => {

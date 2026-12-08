@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "global": {
     "path": "AGENTS.md",
-    "version": "1"
+    "version": "2"
   },
   "layers": [
     { "path": ".github/AGENTS.md", "version": "1", "scope": "workflow" },
