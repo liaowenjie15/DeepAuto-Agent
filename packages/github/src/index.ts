@@ -44,13 +44,29 @@ export {
   issueExecutionProxyToken,
   verifyExecutionProxyToken,
 } from './execution-proxy-token';
+export { issuePrReviewProxyToken, verifyPrReviewProxyToken } from './pr-review-proxy-token';
 export {
   createGitHubAppPullRequestInspector,
+  createGitHubAppPullRequestReviewReader,
   type GitHubPullRequest,
   type GitHubPullRequestInspector,
   type GitHubPullRequestLookup,
+  type GitHubPullRequestReviewReader,
+  type GitHubPullRequestReviewTarget,
   getGitHubPullRequest,
+  getGitHubPullRequestReviewTarget,
 } from './pull-requests';
+export {
+  createGitHubAppPullRequestReviewPublisher,
+  findPublishedGitHubPullRequestReview,
+  readGitHubCommitCi,
+  type GitHubCommitCi,
+  type GitHubPullRequestDiff,
+  type GitHubPullRequestReviewPublish,
+  type GitHubReviewableFile,
+  publishGitHubPullRequestReview,
+  readGitHubPullRequestDiff,
+} from './pr-review';
 
 const issueCommentSchema = z.object({
   action: z.literal('created'),

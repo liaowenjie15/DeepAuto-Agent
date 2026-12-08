@@ -1,6 +1,9 @@
 import { z } from 'zod';
+import { codeTaskCheckSchema, codeTaskTestAssessmentSchema } from './code-task-validation';
 
 export * from './capability-registry';
+export * from './code-task-validation';
+export * from './pr-review';
 
 export const invocationSchema = z.object({
   source: z.enum(['feishu', 'github']),
@@ -147,6 +150,8 @@ export const executionResultSchema = z
     retryable: z.boolean(),
     logReference: executionLogReferenceSchema.optional(),
     testSummary: executionTestSummarySchema.optional(),
+    checks: z.array(codeTaskCheckSchema).max(12).optional(),
+    testAssessment: codeTaskTestAssessmentSchema.optional(),
     artifacts: z.array(executionArtifactReferenceSchema).max(16).default([]),
     finishedAt: z.iso.datetime(),
   })
@@ -167,6 +172,14 @@ export const executionResultSchema = z
         context.addIssue({
           code: 'custom',
           message: 'Completed results cannot be failed or retryable',
+        });
+      }
+      if (result.checks?.some((check) => check.status === 'failed') ||
+        result.testAssessment?.status === 'missing' ||
+        result.testAssessment?.status === 'not_assessed') {
+        context.addIssue({
+          code: 'custom',
+          message: 'Completed code tasks cannot report failed checks or unresolved test assessment',
         });
       }
       return;

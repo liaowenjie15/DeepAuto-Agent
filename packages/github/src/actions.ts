@@ -20,6 +20,7 @@ const installationPermissionsSchema = z
     actions: z.enum(['read', 'write']),
     contents: z.enum(['read', 'write']),
     issues: z.enum(['read', 'write']),
+    checks: z.enum(['read', 'write']),
     pull_requests: z.enum(['read', 'write']),
   })
   .partial();

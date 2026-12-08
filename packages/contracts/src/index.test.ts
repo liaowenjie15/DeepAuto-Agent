@@ -120,3 +120,26 @@ it('rejects unsafe summaries and invalid retry policies', () => {
     }).success,
   ).toBe(false);
 });
+
+it('records executed checks separately from actual test-file changes', () => {
+  const base = {
+    status: 'COMPLETED', safeSummary: 'Execution completed successfully.',
+    retryable: false, artifacts: [], finishedAt: '2026-10-25T00:00:00.000Z',
+    checks: [{ source: 'agent', name: 'unit_tests', command: 'bun run test:unit',
+      status: 'passed', exitCode: 0 }],
+    testAssessment: {
+      status: 'tests_changed', reasonCode: 'tests_changed',
+      diffSha256: 'a'.repeat(64), productionFileCount: 1,
+      testFileCount: 1, scenarioCount: 1,
+      scenarios: ['The code reports the new value'],
+    },
+  };
+  expect(executionResultSchema.safeParse(base).success).toBe(true);
+  expect(executionResultSchema.safeParse({ ...base,
+    checks: [{ source: 'agent', name: 'unit_tests', command: 'bun run test:unit',
+      status: 'passed', exitCode: 1 }],
+  }).success).toBe(false);
+  expect(executionResultSchema.safeParse({ ...base,
+    testAssessment: { ...base.testAssessment, testFileCount: 0 },
+  }).success).toBe(false);
+});

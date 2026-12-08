@@ -29,6 +29,35 @@ export const executionCapabilitySchema = z.object({
   securityReview: z.literal('required'),
 });
 
+// The review policy is defined here but stays unregistered until its read-only
+// workflow, admission checks, and result publisher are implemented.
+export const reviewExecutionCapabilitySchema = z.object({
+  id: z.literal('repository.review-pr.v1'),
+  allowedSources: z.array(z.literal('github')).min(1),
+  repositoryAllowlist: z.literal('workspace-enabled'),
+  executor: z.literal('github-actions-codex'),
+  workflow: z.literal('deepauto-review.yml'),
+  workflowPath: z.literal('.github/workflows/deepauto-review.yml'),
+  workflowRef: z.literal('main'),
+  promptAdapter: z.literal('gateway-review-bootstrap-v1'),
+  toolProfile: z.literal('codex-repository-review-pr'),
+  sandbox: z.literal('read-only'),
+  allowsAdditionalWritableDirectories: z.literal(false),
+  usesUserConfig: z.literal(false),
+  persistsSession: z.literal(false),
+  maximumDurationMinutes: z.number().int().positive().max(60),
+  writePolicy: z.literal('review-comments-only'),
+  validationTargets: z.array(z.literal('verify:targets')).min(1),
+  callbackSchema: z.literal('review-result.v1'),
+  owner: z.string().trim().min(1),
+  risk: z.literal('high'),
+  securityReview: z.literal('required'),
+});
+
+export type ReviewExecutionCapability = z.infer<
+  typeof reviewExecutionCapabilitySchema
+>;
+
 export type ExecutionCapability = z.infer<typeof executionCapabilitySchema>;
 
 export const executionCapabilitySnapshotSchema = z.object({
@@ -56,7 +85,7 @@ export const registeredExecutionCapabilities: readonly ExecutionCapability[] = [
     allowsAdditionalWritableDirectories: false,
     usesUserConfig: false,
     persistsSession: false,
-    maximumDurationMinutes: 15,
+    maximumDurationMinutes: 45,
     writePolicy: 'pull-request-only',
     validationTargets: ['verify:targets'],
     callbackSchema: 'execution-result.v1',

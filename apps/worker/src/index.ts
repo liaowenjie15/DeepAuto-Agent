@@ -6,4 +6,6 @@ export * from './github-actions-execution-reconciler';
 export * from './github-actions-queue-processor';
 export * from './github-actions-worker-runtime';
 export * from './retry-outbox-publisher';
+export * from './pr-review-runtime';
+export * from './pr-review-publication';
 export * from './worker-bootstrap';

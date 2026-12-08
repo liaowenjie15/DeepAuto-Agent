@@ -23,7 +23,8 @@ test('synthesizes a callback only for a confirmed terminal run', () => {
   const now = new Date('2026-10-26T00:00:00.000Z');
 
   expect(resultForState('completed', now)).toMatchObject({
-    status: 'COMPLETED',
+    status: 'FAILED',
+    failureCategory: 'CALLBACK_REJECTED',
     retryable: false,
   });
   expect(resultForState('failed', now)).toMatchObject({

@@ -33,8 +33,9 @@ export function resultForState(
 ): ExecutionResult | null {
   if (state === 'completed') {
     return {
-      status: 'COMPLETED',
-      safeSummary: 'GitHub Actions completed after the callback deadline.',
+      status: 'FAILED',
+      failureCategory: 'CALLBACK_REJECTED',
+      safeSummary: 'GitHub Actions finished without an accepted code task result.',
       retryable: false,
       artifacts: [],
       finishedAt: now.toISOString(),

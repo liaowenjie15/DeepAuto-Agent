@@ -94,6 +94,26 @@ enum ExecutionStatus {
   TIMED_OUT
 }
 
+enum PrReviewExecutionStatus {
+  PENDING
+  DISPATCHING
+  RUNNING
+  COMPLETED
+  INCOMPLETE
+  FAILED
+  CANCELLED
+  TIMED_OUT
+}
+
+enum PrReviewPublicationStatus {
+  PENDING
+  CLAIMED
+  PUBLISHED
+  STALE
+  UNKNOWN
+  FAILED
+}
+
 enum ExecutionFailureCategory {
   VALIDATION_FAILED
   POLICY_REJECTED
@@ -145,6 +165,7 @@ model WorkspaceMember {
   larkConnections LarkUserConnection[]
   larkOAuthStates LarkOAuthState[]
   larkWriteConfirmations LarkWriteConfirmation[]
+  prReviewExecutions PrReviewExecution[]
 
   @@unique([id, workspaceId])
   @@unique([workspaceId, larkOpenId])
@@ -213,8 +234,47 @@ model WorkspaceRepository {
   enabled              Boolean   @default(true)
   createdAt            DateTime  @default(now())
   workspace            Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  prReviewExecutions   PrReviewExecution[]
 
   @@unique([workspaceId, providerRepositoryId])
+}
+
+model PrReviewExecution {
+  id                   String                  @id @default(cuid())
+  workspaceId          String
+  actorId              String
+  providerActorId      String?
+  providerRepositoryId String
+  repositoryFullName   String
+  pullRequestNumber    Int
+  baseSha              String
+  headSha              String
+  reviewVersion        Int                     @default(1)
+  sourceEventId        String                  @unique
+  status               PrReviewExecutionStatus @default(PENDING)
+  statusReason         String?
+  bootstrapHash        String?
+  bootstrapExpiresAt   DateTime?
+  externalRunId        BigInt?                 @unique
+  externalRunAttempt   Int?
+  result               Json?
+  publicationStatus    PrReviewPublicationStatus @default(PENDING)
+  publicationMarker    String?                  @unique
+  publishedReviewId    BigInt?                  @unique
+  publicationClaimedAt DateTime?
+  publicationFinishedAt DateTime?
+  publicationReason    String?
+  startedAt            DateTime?
+  finishedAt           DateTime?
+  createdAt            DateTime                @default(now())
+  updatedAt            DateTime                @updatedAt
+  member               WorkspaceMember         @relation(fields: [actorId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  repository           WorkspaceRepository     @relation(fields: [workspaceId, providerRepositoryId], references: [workspaceId, providerRepositoryId], onDelete: Cascade)
+
+  @@unique([workspaceId, providerRepositoryId, pullRequestNumber, baseSha, headSha, reviewVersion], map: "pr_review_execution_subject_key")
+  @@index([status, createdAt])
+  @@index([publicationStatus, createdAt])
+  @@index([workspaceId, actorId, createdAt])
 }
 
 model Invocation {
@@ -336,6 +396,8 @@ model Execution {
   logReference    String?
   logExpiresAt    DateTime?
   testSummary     Json?
+  codeTaskChecks  Json?
+  codeTaskTestAssessment Json?
   reportedAt      DateTime?
   startedAt       DateTime                  @default(now())
   finishedAt      DateTime?

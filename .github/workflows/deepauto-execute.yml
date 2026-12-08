@@ -37,7 +37,7 @@ jobs:
   execute:
     needs: verify-executor-image
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
     permissions:
       id-token: write
       contents: write
@@ -164,31 +164,38 @@ jobs:
           cp "$GITHUB_WORKSPACE/.deepauto/prompt-layers.json" "$prompt_layers_file"
           chmod 600 "$prompt_layers_file"
           prompt_file="$DEEPAUTO_STATE_DIR/prompt"
-          cat > "$prompt_file" <<'PROMPT'
-          Complete the requested code task in the current repository. Work only on the current branch.
-          Run the relevant project checks when practical. Do not commit, push, create a pull request,
-          read credentials, or change Git remotes; the workflow performs delivery after Codex exits.
-
-          This repository uses a versioned `AGENTS.md` hierarchy. Apply the global layer and only the
-          path- or capability-specific layer relevant to the files being changed. The exact rule-source
-          manifest for this execution is recorded as the `prompt_layers` artifact.
-
-          Task:
-          PROMPT
+          cp "$GITHUB_WORKSPACE/.github/prompts/code-task-v1.md" "$prompt_file"
+          printf '\nBase ref: origin/%s\n\nTask:\n' "$GITHUB_REF_NAME" >> "$prompt_file"
           cat "$DEEPAUTO_STATE_DIR/instruction" >> "$prompt_file"
 
           set +e
-          DEEPAUTO_CODEX_PROXY_TOKEN="$(cat "$DEEPAUTO_STATE_DIR/proxy-token")" \
-            CODEX_HOME="$codex_home" \
+          mkdir -p "$DEEPAUTO_STATE_DIR/model-home"
+          chmod 700 "$DEEPAUTO_STATE_DIR/model-home"
+          env -i PATH="$PATH" HOME="$DEEPAUTO_STATE_DIR/model-home" \
+            LANG="${LANG:-C.UTF-8}" CODEX_HOME="$codex_home" \
+            DEEPAUTO_CODEX_PROXY_TOKEN="$(cat "$DEEPAUTO_STATE_DIR/proxy-token")" \
             codex exec --ephemeral --sandbox workspace-write \
+              --output-last-message "$DEEPAUTO_STATE_DIR/agent-final.json" \
               --json --cd "$GITHUB_WORKSPACE" - < "$prompt_file" \
-              > "$DEEPAUTO_STATE_DIR/codex.jsonl"
+              > /dev/null
           codex_exit=$?
           set -e
           printf '%s' "$codex_exit" > "$DEEPAUTO_STATE_DIR/codex-exit"
-          chmod 600 "$DEEPAUTO_STATE_DIR/codex-exit" "$DEEPAUTO_STATE_DIR/codex.jsonl"
+          chmod 600 "$DEEPAUTO_STATE_DIR/codex-exit"
           rm -f "$DEEPAUTO_STATE_DIR/proxy-token" "$DEEPAUTO_STATE_DIR/session.json" \
             "$DEEPAUTO_STATE_DIR/bootstrap.json" "$DEEPAUTO_STATE_DIR/instruction" "$prompt_file"
+
+      - name: Inspect complete changes and run project checks
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEEPAUTO_STATE_DIR="$RUNNER_TEMP/$DEEPAUTO_STATE_NAME"
+          if [[ -f "$DEEPAUTO_STATE_DIR/codex-exit" ]] && \
+            [[ "$(cat "$DEEPAUTO_STATE_DIR/codex-exit")" -eq 0 ]]; then
+            node "$GITHUB_WORKSPACE/.github/scripts/code-task-postflight.mjs" \
+              "$DEEPAUTO_STATE_DIR" "origin/$GITHUB_REF_NAME"
+          fi
 
       - name: Deliver result and callback
         if: ${{ always() }}
@@ -221,8 +228,19 @@ jobs:
           }
 
           attempt_id=""
+          validation_ok="false"
           if [[ -f "$attempt_file" ]]; then
             attempt_id="$(cat "$attempt_file")"
+          fi
+          postflight_file="$DEEPAUTO_STATE_DIR/postflight.json"
+          if [[ -f "$postflight_file" ]]; then
+            validation_ok="$(node -e '
+              const fs = require("node:fs");
+              try {
+                const value = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                process.stdout.write(value.validationOk === true ? "true" : "false");
+              } catch { process.stdout.write("false"); }
+            ' "$postflight_file")"
           fi
           if [[ -n "$attempt_id" && -f "$DEEPAUTO_STATE_DIR/codex-exit" ]]; then
             codex_exit="$(cat "$DEEPAUTO_STATE_DIR/codex-exit")"
@@ -232,11 +250,19 @@ jobs:
             if [[ "$codex_exit" -ne 0 ]]; then
               callback_reason="Codex CLI failed before completing the execution"
               append_event "$attempt_id" failed "$callback_reason"
+            elif [[ ! -f "$postflight_file" ]]; then
+              callback_reason="Code task postflight inspection did not complete"
+              append_event "$attempt_id" failed "$callback_reason"
             elif [[ -z "$(git status --porcelain)" ]] && git diff --quiet "origin/$GITHUB_REF_NAME...HEAD"; then
               append_event "$attempt_id" progress 'Codex completed without repository changes'
-              append_event "$attempt_id" completed
-              callback_status="COMPLETED"
-              callback_reason=""
+              if [[ "$validation_ok" == 'true' ]]; then
+                append_event "$attempt_id" completed
+                callback_status="COMPLETED"
+                callback_reason=""
+              else
+                callback_reason="Code task checks or test assessment did not pass"
+                append_event "$attempt_id" failed "$callback_reason"
+              fi
             else
               branch_name="$(git branch --show-current)"
               git config user.name 'github-actions[bot]'
@@ -251,12 +277,20 @@ jobs:
               if git push origin "$branch_name"; then
                 git config --unset-all credential.helper
                 append_event "$attempt_id" artifact "commit_sha\t$commit_sha"
-                if pr_url="$(gh pr create --base "$GITHUB_REF_NAME" --head "$branch_name" \
-                  --title "DeepAuto execution" --body "Created by DeepAuto execution $EXECUTION_ID")"; then
+                pr_body_file="$DEEPAUTO_STATE_DIR/pr-body.md"
+                if node "$GITHUB_WORKSPACE/.github/scripts/code-task-pr-body.mjs" \
+                  "$postflight_file" "$pr_body_file" "$commit_sha" && \
+                  pr_url="$(gh pr create --base "$GITHUB_REF_NAME" --head "$branch_name" \
+                    --title "DeepAuto execution" --body-file "$pr_body_file")"; then
                   append_event "$attempt_id" artifact "pull_request\t$pr_url"
-                  append_event "$attempt_id" completed
-                  callback_status="COMPLETED"
-                  callback_reason=""
+                  if [[ "$validation_ok" == 'true' ]]; then
+                    append_event "$attempt_id" completed
+                    callback_status="COMPLETED"
+                    callback_reason=""
+                  else
+                    callback_reason="Code task checks or test assessment did not pass"
+                    append_event "$attempt_id" failed "$callback_reason"
+                  fi
                 else
                   callback_reason="Pull request creation failed after the branch was pushed"
                   append_event "$attempt_id" failed "$callback_reason"
@@ -280,7 +314,7 @@ jobs:
           # shellcheck disable=SC2016
           callback_body="$(node -e '
             const fs = require("node:fs");
-            const [attemptId, status, reason, eventsFile, serverUrl, repository, runId] = process.argv.slice(1);
+            const [attemptId, status, reason, eventsFile, serverUrl, repository, runId, postflightFile] = process.argv.slice(1);
             const events = fs.existsSync(eventsFile)
               ? fs.readFileSync(eventsFile, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse)
               : [];
@@ -304,10 +338,17 @@ jobs:
               artifacts,
               finishedAt: new Date().toISOString(),
             };
+            if (fs.existsSync(postflightFile)) {
+              try {
+                const postflight = JSON.parse(fs.readFileSync(postflightFile, "utf8"));
+                result.checks = postflight.checks;
+                result.testAssessment = postflight.testAssessment;
+              } catch { process.exit(1); }
+            }
             if (!completed) result.failureCategory = timedOut ? "TIMEOUT" : status === "CANCELLED" ? "CANCELLED" : "VALIDATION_FAILED";
             const body = { attemptId, result, events };
             process.stdout.write(JSON.stringify(body));
-          ' "$attempt_id" "$callback_status" "$callback_reason" "$events_file" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")"
+          ' "$attempt_id" "$callback_status" "$callback_reason" "$events_file" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$postflight_file")"
           curl --fail --silent --show-error --output /dev/null \
             --header "Authorization: Bearer $oidc_token" \
             --header "Content-Type: application/json" \

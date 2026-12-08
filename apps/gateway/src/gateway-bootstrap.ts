@@ -8,6 +8,8 @@ import {
 import {
   createGitHubAppIssueCommentPublisher,
   createGitHubAppPullRequestInspector,
+  createGitHubAppPullRequestReviewReader,
+  createGitHubInstallationAccessToken,
   type GitHubAppCredentials,
 } from '@deepauto/github';
 import { createFeishuClient, createLarkOAuthProvider } from '@deepauto/lark';
@@ -195,6 +197,21 @@ export function parseGatewayConfiguration(
   try {
     const githubAppCredentials = parseGitHubAppCredentials(parsed.data);
     const githubActions = parseActionsConfiguration(parsed.data);
+    const githubReviewActions = githubActions
+      ? {
+          oidcTrustPolicy: {
+            ...githubActions.oidcTrustPolicy,
+            workflowRef: githubActions.oidcTrustPolicy.workflowRef.replace(
+              /\/deepauto-execute\.yml@refs\/heads\/main$/,
+              '/deepauto-review.yml@refs/heads/main',
+            ),
+          },
+        }
+      : undefined;
+    if (githubReviewActions &&
+      githubReviewActions.oidcTrustPolicy.workflowRef === githubActions?.oidcTrustPolicy.workflowRef) {
+      throw new Error('Gateway review workflow OIDC policy is invalid');
+    }
     const codexProxy = parseCodexProxyConfiguration(parsed.data);
     const lark = requireCompleteGroup({
       appId: parsed.data.LARK_APP_ID,
@@ -257,7 +274,19 @@ export function parseGatewayConfiguration(
         githubPullRequestInspector: githubAppCredentials
           ? createGitHubAppPullRequestInspector(githubAppCredentials)
           : undefined,
+        githubPullRequestReviewReader: githubAppCredentials
+          ? createGitHubAppPullRequestReviewReader(githubAppCredentials)
+          : undefined,
         githubActions,
+        githubReviewActions,
+        githubReviewReadTokenProvider: githubAppCredentials
+          ? {
+              issue: (repository) => createGitHubInstallationAccessToken(
+                githubAppCredentials, repository, {},
+                { contents: 'read', pull_requests: 'read' },
+              ),
+            }
+          : undefined,
         githubCommentReceiptPublisher: githubAppCredentials
           ? createGitHubAppIssueCommentPublisher(githubAppCredentials)
           : undefined,
