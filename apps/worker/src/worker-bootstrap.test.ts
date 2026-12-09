@@ -7,6 +7,7 @@ test('parses the single-repository worker configuration', () => {
       DATABASE_URL: 'postgresql://deepauto:password@localhost:5432/deepauto',
       REDIS_URL: 'redis://localhost:6379',
       GITHUB_APP_ID: '1',
+      GITHUB_BOT_USER_ID: '3',
       GITHUB_APP_INSTALLATION_ID: '2',
       GITHUB_APP_PRIVATE_KEY:
         '-----BEGIN PRIVATE KEY-----\\nkey\\n-----END PRIVATE KEY-----',

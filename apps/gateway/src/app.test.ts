@@ -221,7 +221,7 @@ test('issues a short-lived Codex proxy token without exposing the upstream crede
   expect(sessionResponse.status).toBe(200);
   expect(session).toMatchObject({
     baseUrl: 'https://gateway.example.test/codex/proxy/v1',
-    expiresAt: '2026-10-21T00:05:00.000Z',
+    expiresAt: '2026-10-21T00:45:00.000Z',
   });
   expect(session).not.toHaveProperty('instruction');
   expect(session).not.toHaveProperty('upstreamApiKey');

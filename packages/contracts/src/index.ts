@@ -1,6 +1,12 @@
 import { z } from 'zod';
+import {
+  codeTaskCheckSchema,
+  codeTaskTestAssessmentSchema,
+} from './code-task-validation';
 
 export * from './capability-registry';
+export * from './code-task-validation';
+export * from './pr-review';
 
 export const invocationSchema = z.object({
   source: z.enum(['feishu', 'github']),
@@ -104,6 +110,7 @@ const sensitiveSummaryPatterns = [
   /\bAKIA[0-9A-Z]{16}\b/,
   /\bBearer\s+[A-Za-z0-9._~+/-]+=*/i,
   /\b(?:api[_-]?key|token|secret|password)\s*[=:]\s*\S+/i,
+  /(?:^|[^\d])(?:\+?86[\s-]?)?1[3-9]\d{9}(?!\d)/,
 ];
 
 export function isSafeExecutionSummary(value: string): boolean {
@@ -147,6 +154,8 @@ export const executionResultSchema = z
     retryable: z.boolean(),
     logReference: executionLogReferenceSchema.optional(),
     testSummary: executionTestSummarySchema.optional(),
+    checks: z.array(codeTaskCheckSchema).max(12).optional(),
+    testAssessment: codeTaskTestAssessmentSchema.optional(),
     artifacts: z.array(executionArtifactReferenceSchema).max(16).default([]),
     finishedAt: z.iso.datetime(),
   })
@@ -167,6 +176,17 @@ export const executionResultSchema = z
         context.addIssue({
           code: 'custom',
           message: 'Completed results cannot be failed or retryable',
+        });
+      }
+      if (
+        result.checks?.some((check) => check.status === 'failed') ||
+        result.testAssessment?.status === 'missing' ||
+        result.testAssessment?.status === 'not_assessed'
+      ) {
+        context.addIssue({
+          code: 'custom',
+          message:
+            'Completed code tasks cannot report failed checks or unresolved test assessment',
         });
       }
       return;

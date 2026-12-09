@@ -630,6 +630,10 @@ async function acceptExecutionCallbackWithOptions(
           ? new Date(result.logReference.expiresAt)
           : null,
         testSummary: result.testSummary as Prisma.InputJsonValue | undefined,
+        codeTaskChecks: result.checks as Prisma.InputJsonValue | undefined,
+        codeTaskTestAssessment: result.testAssessment as
+          | Prisma.InputJsonValue
+          | undefined,
         reportedAt: new Date(result.finishedAt),
         finishedAt: now,
       },

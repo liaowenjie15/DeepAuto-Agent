@@ -1,15 +1,20 @@
 import {
   executionEventSchema,
   executionResultSchema,
+  prReviewResultSchema,
 } from '@deepauto/contracts';
 import {
   acceptExecutionCallbackByExecutionId,
+  acceptPrReviewCallback,
   bindExecutionToExternalRun,
   consumeExecutionBootstrapCapability,
   consumeLarkOAuthState,
+  consumePrReviewBootstrap,
   type ExecutionBootstrap,
   type ExecutionCallbackByExecutionIdInput,
+  failPrReviewRun,
   getActiveExecutionBootstrap,
+  getActivePrReviewRun,
   type LarkTokenCipher,
   type PrismaClient,
   saveLarkUserConnection,
@@ -21,13 +26,16 @@ import {
   type GitHubActionsOidcTrustPolicy,
   type GitHubIssueCommentPublisher,
   type GitHubPullRequestInspector,
+  type GitHubPullRequestReviewReader,
   getGitHubIssueCommentReceiptTarget,
   isGitHubIssueCommentFromActor,
   issueExecutionProxyToken,
+  issuePrReviewProxyToken,
   normalizeGitHubIssueComment,
   verifyExecutionProxyToken,
   verifyGitHubActionsOidcToken,
   verifyGitHubWebhookSignature,
+  verifyPrReviewProxyToken,
 } from '@deepauto/github';
 import type { createLarkOAuthProvider } from '@deepauto/lark';
 import { Hono } from 'hono';
@@ -35,6 +43,7 @@ import { z } from 'zod';
 import {
   dispatchExecutionControl,
   dispatchInboundInvocation,
+  dispatchPrReviewInvocation,
   type PilotAdmissionProvider,
 } from './dispatcher';
 import {
@@ -52,6 +61,10 @@ const executionCallbackSchema = z.object({
 const executionBootstrapSchema = z.object({
   capability: z.string().trim().min(43).max(128),
 });
+const prReviewCallbackSchema = z.union([
+  z.object({ result: prReviewResultSchema }),
+  z.object({ workflowFailure: z.literal(true) }),
+]);
 
 const codexProxyConfigurationSchema = z.object({
   publicBaseUrl: z.url().refine((value) => value.startsWith('https://'), {
@@ -69,12 +82,12 @@ const codexProxyConfigurationSchema = z.object({
     .number()
     .int()
     .positive()
-    .max(15 * 60 * 1000)
+    .max(60 * 60 * 1000)
     .optional(),
 });
 
 const maximumCodexRequestBytes = 1024 * 1024;
-const defaultCodexSessionTtlMilliseconds = 5 * 60 * 1000;
+const defaultCodexSessionTtlMilliseconds = 45 * 60 * 1000;
 
 type CodexProxyFetch = (
   input: string | URL | Request,
@@ -125,7 +138,12 @@ export type GatewayConfiguration = {
   githubBotMention: string;
   githubBotUserId?: string;
   githubPullRequestInspector?: GitHubPullRequestInspector;
+  githubPullRequestReviewReader?: GitHubPullRequestReviewReader;
   githubActions?: GitHubActionsGatewayConfiguration;
+  githubReviewActions?: GitHubActionsGatewayConfiguration;
+  githubReviewReadTokenProvider?: {
+    issue(repository: string): Promise<{ token: string; expiresAt: Date }>;
+  };
   githubCommentReceiptPublisher?: GitHubCommentReceiptPublisher;
   codexProxy?: CodexProxyConfiguration;
   pilotAdmission?: PilotAdmissionProvider;
@@ -142,6 +160,12 @@ export type GatewayConfiguration = {
 function bearerToken(value: string | undefined): string | null {
   const match = /^Bearer\s+(.+)$/i.exec(value ?? '');
   return match?.[1]?.trim() || null;
+}
+
+function isPrReviewCommand(instruction: string): boolean {
+  return /^(?:review(?:\s+(?:pr|pull request))?|审查(?:\s*PR)?)$/i.test(
+    instruction.trim(),
+  );
 }
 
 async function verifyActionsRequest(
@@ -171,6 +195,17 @@ function configuredCodexProxy(configuration: CodexProxyConfiguration) {
 }
 
 export function createGatewayApp(configuration: GatewayConfiguration) {
+  if (configuration.githubReviewActions) {
+    const policy = configuration.githubReviewActions.oidcTrustPolicy;
+    if (
+      policy.workflowRef !==
+        `${policy.repository}/.github/workflows/deepauto-review.yml@refs/heads/main` ||
+      policy.ref !== 'refs/heads/main' ||
+      policy.eventName !== 'workflow_dispatch'
+    ) {
+      throw new Error('GitHub review workflow OIDC policy is invalid');
+    }
+  }
   const app = new Hono();
   const executionService =
     configuration.executionService ??
@@ -272,6 +307,29 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       receivedAt: new Date().toISOString(),
       botMention: configuration.githubBotMention,
     });
+    if (invocation && isPrReviewCommand(invocation.instruction)) {
+      const target = getGitHubIssueCommentReceiptTarget(payload);
+      const result = await dispatchPrReviewInvocation(
+        configuration.prisma,
+        invocation,
+        target
+          ? {
+              repository: target.repository,
+              pullRequestNumber: target.issueNumber,
+            }
+          : null,
+        configuration.githubPullRequestReviewReader,
+        configuration.pilotAdmission,
+      );
+      return context.json(
+        result,
+        result.status === 'unauthorized'
+          ? 403
+          : result.status === 'unavailable'
+            ? 503
+            : 202,
+      );
+    }
     const command = invocation
       ? parseGitHubExecutionControlCommand(invocation.instruction)
       : null;
@@ -448,6 +506,167 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     },
   );
 
+  app.post(
+    '/github/actions/pr-reviews/:executionId/bootstrap',
+    async (context) => {
+      if (!configuration.githubReviewActions) return context.notFound();
+      const claims = await verifyActionsRequest(
+        context.req.header('authorization'),
+        configuration.githubReviewActions,
+      );
+      if (!claims)
+        return context.json(
+          { error: 'invalid GitHub Actions OIDC token' },
+          401,
+        );
+      const body = executionBootstrapSchema.safeParse(await context.req.json());
+      if (!body.success)
+        return context.json({ error: 'invalid bootstrap payload' }, 400);
+      const bootstrap = await consumePrReviewBootstrap(
+        configuration.prisma,
+        {
+          executionId: context.req.param('executionId'),
+          capability: body.data.capability,
+          runId: BigInt(claims.run_id),
+          runAttempt: claims.run_attempt,
+          repositoryId:
+            configuration.githubReviewActions.oidcTrustPolicy.repositoryId,
+        },
+        configuration.now?.(),
+      );
+      return bootstrap
+        ? context.json(bootstrap)
+        : context.json({ error: 'review execution is unavailable' }, 404);
+    },
+  );
+
+  app.post(
+    '/github/actions/pr-reviews/:executionId/codex/session',
+    async (context) => {
+      if (!configuration.githubReviewActions || !codexProxy)
+        return context.notFound();
+      const claims = await verifyActionsRequest(
+        context.req.header('authorization'),
+        configuration.githubReviewActions,
+      );
+      if (!claims)
+        return context.json(
+          { error: 'invalid GitHub Actions OIDC token' },
+          401,
+        );
+      const executionId = context.req.param('executionId');
+      const runId = BigInt(claims.run_id);
+      if (
+        !(await getActivePrReviewRun(
+          configuration.prisma,
+          executionId,
+          runId,
+          claims.run_attempt,
+        ))
+      ) {
+        return context.json({ error: 'review execution is unavailable' }, 404);
+      }
+      const now = configuration.now?.() ?? new Date();
+      const expiresAt = new Date(
+        now.getTime() +
+          (codexProxy.sessionTtlMilliseconds ??
+            defaultCodexSessionTtlMilliseconds),
+      );
+      const accessToken = await issuePrReviewProxyToken({
+        executionId,
+        runId,
+        runAttempt: claims.run_attempt,
+        expiresAt,
+        secret: codexProxy.sessionTokenSecret,
+        now,
+      });
+      return context.json({
+        baseUrl: codexProxy.publicBaseUrl,
+        accessToken,
+        expiresAt: expiresAt.toISOString(),
+      });
+    },
+  );
+
+  app.post(
+    '/github/actions/pr-reviews/:executionId/repository/session',
+    async (context) => {
+      if (
+        !configuration.githubReviewActions ||
+        !configuration.githubReviewReadTokenProvider
+      ) {
+        return context.notFound();
+      }
+      const claims = await verifyActionsRequest(
+        context.req.header('authorization'),
+        configuration.githubReviewActions,
+      );
+      if (!claims)
+        return context.json(
+          { error: 'invalid GitHub Actions OIDC token' },
+          401,
+        );
+      const executionId = context.req.param('executionId');
+      if (
+        !(await getActivePrReviewRun(
+          configuration.prisma,
+          executionId,
+          BigInt(claims.run_id),
+          claims.run_attempt,
+        ))
+      ) {
+        return context.json({ error: 'review execution is unavailable' }, 404);
+      }
+      const session = await configuration.githubReviewReadTokenProvider.issue(
+        configuration.githubReviewActions.oidcTrustPolicy.repository,
+      );
+      return context.json({
+        accessToken: session.token,
+        expiresAt: session.expiresAt.toISOString(),
+      });
+    },
+  );
+
+  app.post(
+    '/github/actions/pr-reviews/:executionId/callback',
+    async (context) => {
+      if (!configuration.githubReviewActions) return context.notFound();
+      const claims = await verifyActionsRequest(
+        context.req.header('authorization'),
+        configuration.githubReviewActions,
+      );
+      if (!claims)
+        return context.json(
+          { error: 'invalid GitHub Actions OIDC token' },
+          401,
+        );
+      const body = prReviewCallbackSchema.safeParse(await context.req.json());
+      if (!body.success)
+        return context.json({ error: 'invalid review result' }, 400);
+      const identity = {
+        executionId: context.req.param('executionId'),
+        runId: BigInt(claims.run_id),
+        runAttempt: claims.run_attempt,
+      };
+      const accepted =
+        'workflowFailure' in body.data
+          ? await failPrReviewRun(
+              configuration.prisma,
+              identity,
+              configuration.now?.(),
+            )
+          : await acceptPrReviewCallback(
+              configuration.prisma,
+              { ...identity, result: body.data.result },
+              configuration.now?.(),
+            );
+      return context.json(
+        { status: accepted ? 'accepted' : 'rejected' },
+        accepted ? 202 : 409,
+      );
+    },
+  );
+
   app.post('/codex/proxy/v1/responses', async (context) => {
     if (!codexProxy) {
       return context.json({ error: 'Codex proxy is not configured' }, 404);
@@ -456,29 +675,47 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     if (!token) return context.json({ error: 'invalid proxy token' }, 401);
 
     const now = configuration.now?.() ?? new Date();
-    let claims: { execution_id: string };
+    let authorized = false;
+    let reviewSession = false;
     try {
-      claims = await verifyExecutionProxyToken(
+      const claims = await verifyExecutionProxyToken(
         token,
         codexProxy.sessionTokenSecret,
         now,
       );
+      authorized = Boolean(
+        await executionService.getActiveExecutionBootstrap(
+          configuration.prisma,
+          claims.execution_id,
+          now,
+        ),
+      );
     } catch {
-      return context.json({ error: 'invalid proxy token' }, 401);
+      try {
+        const review = await verifyPrReviewProxyToken(
+          token,
+          codexProxy.sessionTokenSecret,
+          now,
+        );
+        authorized = await getActivePrReviewRun(
+          configuration.prisma,
+          review.review_execution_id,
+          BigInt(review.run_id),
+          review.run_attempt,
+        );
+        reviewSession = authorized;
+      } catch {
+        return context.json({ error: 'invalid proxy token' }, 401);
+      }
     }
-
-    const bootstrap = await executionService.getActiveExecutionBootstrap(
-      configuration.prisma,
-      claims.execution_id,
-      now,
-    );
-    if (!bootstrap)
+    if (!authorized)
       return context.json({ error: 'execution is unavailable' }, 403);
 
     const contentLength = Number(context.req.header('content-length'));
     if (
       Number.isFinite(contentLength) &&
-      contentLength > maximumCodexRequestBytes
+      contentLength > maximumCodexRequestBytes &&
+      !reviewSession
     ) {
       return context.json({ error: 'Codex request is too large' }, 413);
     }

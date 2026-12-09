@@ -8,7 +8,10 @@ import {
 } from '@deepauto/db';
 import { createGitHubAppWorkflowController } from '@deepauto/github';
 import { createFeishuClient } from '@deepauto/lark';
-import { GitHubActionsExecutor } from '@deepauto/runner-manager';
+import {
+  GitHubActionsExecutor,
+  GitHubActionsReviewExecutor,
+} from '@deepauto/runner-manager';
 import { config as loadEnvironmentFile } from 'dotenv';
 import type IORedis from 'ioredis';
 import { z } from 'zod';
@@ -24,6 +27,7 @@ import {
   type LarkChatRuntime,
   startLarkChatRuntime,
 } from './lark-chat-runtime';
+import { startPrReviewRuntime } from './pr-review-runtime';
 
 const optionalText = z.preprocess(
   (value) =>
@@ -41,6 +45,7 @@ const workerConfigurationSchema = z.object({
     .trim()
     .min(1)
     .transform((value) => value.replace(/\\n/g, '\n')),
+  GITHUB_BOT_USER_ID: z.string().regex(/^[1-9]\d*$/),
   DEEPAUTO_GITHUB_REPOSITORY: z
     .string()
     .trim()
@@ -199,6 +204,25 @@ export function startWorkerRuntime(
     },
     { prisma, redis, githubActionsExecutor: executor },
   );
+  const reviewRuntime = startPrReviewRuntime(
+    prisma,
+    new GitHubActionsReviewExecutor(
+      {
+        repository: configuration.DEEPAUTO_GITHUB_REPOSITORY,
+        repositoryId: configuration.DEEPAUTO_GITHUB_REPOSITORY_ID,
+        workflowRef: 'main',
+      },
+      controller,
+    ),
+    {
+      botUserId: configuration.GITHUB_BOT_USER_ID,
+      credentials: {
+        appId: configuration.GITHUB_APP_ID,
+        installationId: configuration.GITHUB_APP_INSTALLATION_ID,
+        privateKey: configuration.GITHUB_APP_PRIVATE_KEY,
+      },
+    },
+  );
 
   const larkRuntime = larkConfiguration
     ? startLarkChatRuntime(prisma, larkConfiguration, larkClient)
@@ -207,6 +231,7 @@ export function startWorkerRuntime(
   return createWorkerRuntime(
     executionRuntime,
     controlRuntime,
+    reviewRuntime,
     larkRuntime,
     prisma,
     redis,
@@ -216,6 +241,7 @@ export function startWorkerRuntime(
 function createWorkerRuntime(
   executionRuntime: GitHubActionsWorkerRuntime,
   controlRuntime: ExecutionControlWorkerRuntime,
+  reviewRuntime: { close(): Promise<void> },
   larkRuntime: LarkChatRuntime | undefined,
   prisma: PrismaClient,
   redis: IORedis,
@@ -227,6 +253,7 @@ function createWorkerRuntime(
       if (closed) return;
       closed = true;
       await larkRuntime?.close();
+      await reviewRuntime.close();
       await controlRuntime.close();
       await executionRuntime.close();
       await redis.quit();

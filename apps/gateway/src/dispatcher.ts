@@ -10,9 +10,15 @@ import {
   authorizeInboundInvocation,
   controlConversationExecution,
   createOrGetInvocationJob,
+  createOrGetPrReviewExecution,
   type ExecutionControlResult,
+  findPrReviewDelivery,
   type PrismaClient,
 } from '@deepauto/db';
+import type {
+  GitHubPullRequestLookup,
+  GitHubPullRequestReviewReader,
+} from '@deepauto/github';
 import {
   evaluatePilotAdmission,
   type PilotAdmissionConfiguration,
@@ -41,6 +47,13 @@ export type ExecutionControlDispatchResult =
   | { status: 'ignored' }
   | { status: 'unauthorized' }
   | { status: 'controlled'; result: ExecutionControlResult };
+
+export type PrReviewDispatchResult =
+  | { status: 'ignored' }
+  | { status: 'unauthorized' }
+  | { status: 'paused' }
+  | { status: 'unavailable' }
+  | { status: 'accepted'; created: boolean };
 
 function resolvePilotAdmission(
   provider: PilotAdmissionProvider,
@@ -157,4 +170,92 @@ export async function dispatchExecutionControl(
       scope: command.scope,
     }),
   };
+}
+
+export async function dispatchPrReviewInvocation(
+  prisma: PrismaClient,
+  invocation: InboundInvocation | null,
+  lookup: GitHubPullRequestLookup | null,
+  reader: GitHubPullRequestReviewReader | undefined,
+  pilotAdmission?: PilotAdmissionProvider,
+): Promise<PrReviewDispatchResult> {
+  if (
+    !invocation ||
+    !lookup ||
+    invocation.source !== 'github' ||
+    invocation.anchor !== 'pull-request' ||
+    !invocation.repositoryId ||
+    invocation.conversationKey !==
+      `github:${invocation.repositoryId}:${lookup.pullRequestNumber}`
+  ) {
+    return { status: 'ignored' };
+  }
+
+  const authorized = await authorizeInboundInvocation(prisma, invocation);
+  if (!authorized) return { status: 'unauthorized' };
+  if (pilotAdmission) {
+    const decision = evaluatePilotAdmission(
+      resolvePilotAdmission(pilotAdmission),
+      invocation,
+      authorized,
+    );
+    if (!decision.accepted) {
+      await prisma.auditEvent.create({
+        data: {
+          workspaceId: authorized.workspaceId,
+          actorId: authorized.actorId,
+          action: 'github.pr_review_admission_rejected',
+          metadata: {
+            reason: decision.reason,
+            providerRepositoryId: invocation.repositoryId,
+            pullRequestNumber: lookup.pullRequestNumber,
+            sourceEventId: invocation.sourceEventId,
+          },
+        },
+      });
+      return decision.reason === 'paused'
+        ? { status: 'paused' }
+        : { status: 'unauthorized' };
+    }
+  }
+  const delivery = await findPrReviewDelivery(prisma, {
+    workspaceId: authorized.workspaceId,
+    actorId: authorized.actorId,
+    providerActorId: invocation.providerActorId,
+    providerRepositoryId: invocation.repositoryId,
+    repositoryFullName: lookup.repository,
+    pullRequestNumber: lookup.pullRequestNumber,
+    sourceEventId: invocation.sourceEventId,
+  });
+  if (delivery === 'duplicate') return { status: 'accepted', created: false };
+  if (delivery === 'conflict') return { status: 'unauthorized' };
+  if (!reader) return { status: 'unavailable' };
+
+  let target: Awaited<ReturnType<GitHubPullRequestReviewReader['read']>>;
+  try {
+    target = await reader.read(lookup);
+  } catch {
+    return { status: 'unavailable' };
+  }
+  if (
+    target.baseRepositoryId !== invocation.repositoryId ||
+    target.headRepositoryId === null
+  ) {
+    return { status: 'unauthorized' };
+  }
+
+  const created = await createOrGetPrReviewExecution(prisma, {
+    workspaceId: authorized.workspaceId,
+    actorId: authorized.actorId,
+    providerActorId: invocation.providerActorId,
+    providerRepositoryId: invocation.repositoryId,
+    repositoryFullName: lookup.repository,
+    pullRequestNumber: lookup.pullRequestNumber,
+    baseSha: target.baseSha,
+    headSha: target.headSha,
+    sourceEventId: invocation.sourceEventId,
+  });
+  return created.status === 'accepted'
+    ? { status: 'accepted', created: created.created }
+    : { status: 'unauthorized' };
 }

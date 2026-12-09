@@ -24,6 +24,7 @@ export {
   type GitHubActionsExecutorConfig,
   isRetryableExecutorStartError,
 } from './github-actions-executor';
+export { GitHubActionsReviewExecutor } from './github-actions-review-executor';
 
 const harnessRequestSchema = z.object({
   jobId: z.string().trim().min(1),

@@ -697,6 +697,67 @@ describe('persistence and queue integration', () => {
     ).toEqual({ usedAt: new Date('2026-10-20T00:01:00.000Z') });
   });
 
+  test('persists code task check exit codes and observed test changes separately', async () => {
+    const created = await createOrGetInvocationJob(prisma, input());
+    const attempt = await beginJobAttempt(prisma, created.job.id);
+    const execution = await startExecution(
+      prisma,
+      {
+        attemptId: attempt?.id ?? '',
+        callbackExpiresAt: new Date('2026-10-20T01:00:00.000Z'),
+      },
+      new Date('2026-10-20T00:00:00.000Z'),
+    );
+    const checks = [
+      {
+        source: 'agent' as const,
+        name: 'unit_tests' as const,
+        command: 'bun run test:unit',
+        status: 'passed' as const,
+        exitCode: 0,
+      },
+    ];
+    const testAssessment = {
+      status: 'tests_changed' as const,
+      reasonCode: 'tests_changed' as const,
+      diffSha256: 'a'.repeat(64),
+      productionFileCount: 1,
+      testFileCount: 1,
+      scenarioCount: 1,
+      scenarios: ['The changed behavior is covered'],
+    };
+    const result = await acceptExecutionCallback(prisma, {
+      attemptId: attempt?.id ?? '',
+      callbackClaimId: execution.callbackClaim?.id ?? '',
+      result: {
+        status: 'COMPLETED',
+        safeSummary: 'Execution completed successfully.',
+        retryable: false,
+        checks,
+        testAssessment,
+        artifacts: [],
+        finishedAt: '2026-10-20T00:01:00.000Z',
+      },
+      events: [
+        { type: 'started', attemptId: attempt?.id ?? '' },
+        { type: 'completed', attemptId: attempt?.id ?? '' },
+      ],
+      now: new Date('2026-10-20T00:01:00.000Z'),
+    });
+    expect(result).toEqual({ accepted: true });
+    const persisted = await prisma.execution.findUniqueOrThrow({
+      where: { id: execution.id },
+      select: {
+        codeTaskChecks: true,
+        codeTaskTestAssessment: true,
+        testSummary: true,
+      },
+    });
+    expect(persisted.codeTaskChecks).toEqual(checks);
+    expect(persisted.codeTaskTestAssessment).toEqual(testAssessment);
+    expect(persisted.testSummary).toBeNull();
+  });
+
   test('returns only active execution context and consumes its callback claim internally', async () => {
     const created = await createOrGetInvocationJob(
       prisma,

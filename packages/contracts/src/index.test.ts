@@ -4,7 +4,13 @@ import {
   executionResultSchema,
   inboundInvocationSchema,
   invocationSchema,
+  isSafeExecutionSummary,
 } from './index';
+
+it('rejects phone numbers from review and callback summaries', () => {
+  expect(isSafeExecutionSummary('联系号码 13800138000')).toBe(false);
+  expect(isSafeExecutionSummary('普通改动已审查')).toBe(true);
+});
 
 const invocation = {
   source: 'feishu',
@@ -117,6 +123,55 @@ it('rejects unsafe summaries and invalid retry policies', () => {
       retryable: true,
       artifacts: [],
       finishedAt: '2026-10-25T00:00:00.000Z',
+    }).success,
+  ).toBe(false);
+});
+
+it('records executed checks separately from actual test-file changes', () => {
+  const base = {
+    status: 'COMPLETED',
+    safeSummary: 'Execution completed successfully.',
+    retryable: false,
+    artifacts: [],
+    finishedAt: '2026-10-25T00:00:00.000Z',
+    checks: [
+      {
+        source: 'agent',
+        name: 'unit_tests',
+        command: 'bun run test:unit',
+        status: 'passed',
+        exitCode: 0,
+      },
+    ],
+    testAssessment: {
+      status: 'tests_changed',
+      reasonCode: 'tests_changed',
+      diffSha256: 'a'.repeat(64),
+      productionFileCount: 1,
+      testFileCount: 1,
+      scenarioCount: 1,
+      scenarios: ['The code reports the new value'],
+    },
+  };
+  expect(executionResultSchema.safeParse(base).success).toBe(true);
+  expect(
+    executionResultSchema.safeParse({
+      ...base,
+      checks: [
+        {
+          source: 'agent',
+          name: 'unit_tests',
+          command: 'bun run test:unit',
+          status: 'passed',
+          exitCode: 1,
+        },
+      ],
+    }).success,
+  ).toBe(false);
+  expect(
+    executionResultSchema.safeParse({
+      ...base,
+      testAssessment: { ...base.testAssessment, testFileCount: 0 },
     }).success,
   ).toBe(false);
 });
