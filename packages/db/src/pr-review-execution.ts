@@ -195,8 +195,11 @@ export async function createOrGetPrReviewExecution(
         repositoryFullName: true,
       },
     });
-    if (!existing || existing.repositoryFullName !== input.repositoryFullName ||
-      existing.providerActorId !== input.providerActorId) {
+    if (
+      !existing ||
+      existing.repositoryFullName !== input.repositoryFullName ||
+      existing.providerActorId !== input.providerActorId
+    ) {
       throw new Error('Conflicting PR review execution identity');
     }
     return {

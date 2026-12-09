@@ -16,25 +16,133 @@ import {
 test('reconciles only a review from the trusted bot on the fixed commit', async () => {
   const marker = `<!-- deepauto-pr-review:${'a'.repeat(64)} -->`;
   const headSha = 'b'.repeat(40);
-  const request: GitHubFetch = async () => Response.json([
-    { id: 1, commit_id: headSha, body: marker, user: { id: 99 } },
-    { id: 2, commit_id: 'c'.repeat(40), body: marker, user: { id: 10 } },
-    { id: 3, commit_id: headSha, body: marker, user: { id: 10 } },
-  ]);
-  const found = await findPublishedGitHubPullRequestReview('read-token', {
-    repository: 'example/project', pullRequestNumber: 7, marker, headSha, botUserId: '10',
-  }, { fetch: request });
+  const request: GitHubFetch = async () =>
+    Response.json([
+      { id: 1, commit_id: headSha, body: marker, user: { id: 99 } },
+      { id: 2, commit_id: 'c'.repeat(40), body: marker, user: { id: 10 } },
+      { id: 3, commit_id: headSha, body: marker, user: { id: 10 } },
+    ]);
+  const found = await findPublishedGitHubPullRequestReview(
+    'read-token',
+    {
+      repository: 'example/project',
+      pullRequestNumber: 7,
+      marker,
+      headSha,
+      botUserId: '10',
+    },
+    { fetch: request },
+  );
   expect(found).toBe(3n);
 });
 
 test('reports missing and incomplete independent CI without claiming success', async () => {
-  const input = { repository: 'example/project', headSha: 'b'.repeat(40) };
-  expect(await readGitHubCommitCi('read-token', input, {
-    fetch: async () => Response.json({ total_count: 0, check_runs: [] }),
-  })).toEqual({ status: 'pending', details: 'No independent CI checks have reported for this commit' });
-  expect((await readGitHubCommitCi('read-token', input, {
-    fetch: async () => Response.json({ total_count: 101, check_runs: [{ name: 'lint', status: 'completed', conclusion: 'success' }] }),
-  })).status).toBe('unknown');
+  const input = {
+    repository: 'example/project',
+    pullRequestNumber: 7,
+    baseSha: 'a'.repeat(40),
+    headSha: 'b'.repeat(40),
+  };
+  const workflowRun = {
+    id: 71,
+    path: '.github/workflows/validate.yml',
+    event: 'pull_request',
+    head_sha: input.headSha,
+    pull_requests: [
+      {
+        number: input.pullRequestNumber,
+        base: { sha: input.baseSha },
+        head: { sha: input.headSha },
+      },
+    ],
+    status: 'completed',
+    conclusion: 'success',
+  };
+  expect(
+    await readGitHubCommitCi('read-token', input, {
+      fetch: async () => Response.json({ total_count: 0, workflow_runs: [] }),
+    }),
+  ).toEqual({
+    status: 'pending',
+    details: 'Validation workflow has not reported for this commit',
+  });
+  expect(
+    (
+      await readGitHubCommitCi('read-token', input, {
+        fetch: async () =>
+          Response.json({
+            total_count: 101,
+            workflow_runs: [workflowRun],
+          }),
+      })
+    ).status,
+  ).toBe('unknown');
+  const check = (name: string, conclusion: string | null = 'success') => ({
+    name,
+    status: 'completed',
+    conclusion,
+  });
+  const required = [
+    check('actionlint'),
+    check('workflow-boundary'),
+    check('validate'),
+  ];
+  const ci = async (checkRuns: typeof required) =>
+    readGitHubCommitCi('read-token', input, {
+      fetch: async (url) =>
+        String(url).includes('/jobs?')
+          ? Response.json({ total_count: checkRuns.length, jobs: checkRuns })
+          : Response.json({ total_count: 1, workflow_runs: [workflowRun] }),
+    });
+  expect((await ci([check('unrelated')])).status).toBe('unknown');
+  expect((await ci(required)).status).toBe('passed');
+  const syntheticMergeRun = { ...workflowRun, head_sha: 'c'.repeat(40) };
+  expect(
+    (
+      await readGitHubCommitCi('read-token', input, {
+        fetch: async (url) =>
+          String(url).includes('/jobs?')
+            ? Response.json({ total_count: required.length, jobs: required })
+            : Response.json({
+                total_count: 1,
+                workflow_runs: [syntheticMergeRun],
+              }),
+      })
+    ).status,
+  ).toBe('passed');
+  for (const pullRequest of [
+    { ...workflowRun.pull_requests[0], number: 8 },
+    { ...workflowRun.pull_requests[0], base: { sha: 'd'.repeat(40) } },
+    { ...workflowRun.pull_requests[0], head: { sha: 'e'.repeat(40) } },
+  ]) {
+    expect(
+      (
+        await readGitHubCommitCi('read-token', input, {
+          fetch: async () =>
+            Response.json({
+              total_count: 1,
+              workflow_runs: [
+                { ...syntheticMergeRun, pull_requests: [pullRequest] },
+              ],
+            }),
+        })
+      ).status,
+    ).toBe('pending');
+  }
+  expect(
+    (await ci([check('actionlint', 'failure'), ...required.slice(1)])).status,
+  ).toBe('failed');
+  expect(
+    (
+      await readGitHubCommitCi('read-token', input, {
+        fetch: async () =>
+          Response.json({
+            total_count: 2,
+            workflow_runs: [workflowRun, { ...workflowRun, id: 72 }],
+          }),
+      })
+    ).status,
+  ).toBe('unknown');
 });
 
 function git(checkoutDir: string, ...args: string[]): string {
@@ -141,7 +249,10 @@ test('publishes a fork PR review only on the fixed head and a changed line', asy
         });
       }
       return init?.method === 'POST'
-        ? Response.json({ id: 321, commit_id: headSha, body, user: { id: 77 } }, { status: 201 })
+        ? Response.json(
+            { id: 321, commit_id: headSha, body, user: { id: 77 } },
+            { status: 201 },
+          )
         : Response.json(reviewTarget(baseSha, headSha));
     };
 

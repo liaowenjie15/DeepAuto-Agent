@@ -67,6 +67,8 @@ const prIntent =
 const negatedWriteIntent =
   /不要|别|禁止|不许|不得|无需|不需要|do not|don't|never|without (?:creating|updating|deleting)/i;
 const readIntent = /读取|阅读|查看|总结|概括|read|summari[sz]e|inspect/i;
+const negatedReadIntent =
+  /(?:不要|别|禁止|不许|不得|无需|不需要)(?:(?![。！？.!?]).){0,24}?(?:读取|阅读|查看|总结|概括)|\b(?:do not|don't|never|without)\b(?:(?![.!?]).){0,40}?\b(?:read|summari[sz]e|inspect|open)\b/i;
 const documentUrl =
   /https?:\/\/[^\s/]+\/(?:docx|doc)\/([A-Za-z0-9_-]{8,128})\b/gi;
 const wikiUrl = /https?:\/\/[^\s/]+\/wiki\/([A-Za-z0-9_-]{8,128})\b/gi;
@@ -88,6 +90,7 @@ type ExplicitResourceRead =
 
 function explicitResourceRead(instruction: string): ExplicitResourceRead {
   if (!readIntent.test(instruction)) return undefined;
+  if (negatedReadIntent.test(instruction)) return undefined;
 
   const candidates = new Map<string, LarkDataOperation>();
   for (const match of instruction.matchAll(baseUrl)) {

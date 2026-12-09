@@ -10,8 +10,10 @@ const configurationSchema = z.object({
 export class GitHubActionsReviewExecutor {
   readonly #configuration: z.infer<typeof configurationSchema>;
 
-  constructor(configuration: z.input<typeof configurationSchema>,
-    private readonly controller: GitHubWorkflowController) {
+  constructor(
+    configuration: z.input<typeof configurationSchema>,
+    private readonly controller: GitHubWorkflowController,
+  ) {
     this.#configuration = configurationSchema.parse(configuration);
   }
 
@@ -23,9 +25,16 @@ export class GitHubActionsReviewExecutor {
     return this.#configuration.repositoryId;
   }
 
-  async start(input: { executionId: string; bootstrapCapability: string }): Promise<void> {
+  async start(input: {
+    executionId: string;
+    bootstrapCapability: string;
+  }): Promise<void> {
     const executionId = z.string().trim().min(1).parse(input.executionId);
-    const capability = z.string().min(43).max(128).parse(input.bootstrapCapability);
+    const capability = z
+      .string()
+      .min(43)
+      .max(128)
+      .parse(input.bootstrapCapability);
     await this.controller.dispatch({
       repository: this.#configuration.repository,
       workflow: 'deepauto-review.yml',

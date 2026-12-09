@@ -37,7 +37,11 @@ const publishSchema = z.object({
   expectedHeadSha: shaSchema,
   expectedDiffSha256: digestSchema,
   checkoutDir: checkoutSchema.shape.checkoutDir,
-  body: z.string().trim().min(1).regex(/^<!-- deepauto-pr-review:[a-f0-9]{64} -->\n/),
+  body: z
+    .string()
+    .trim()
+    .min(1)
+    .regex(/^<!-- deepauto-pr-review:[a-f0-9]{64} -->\n/),
   event: z.enum(['COMMENT', 'REQUEST_CHANGES']),
   comments: z.array(reviewCommentSchema),
 });
@@ -48,11 +52,35 @@ const publishedReviewSchema = z.object({
   user: z.object({ id: z.number().int().positive() }),
 });
 const reviewPageSchema = z.array(publishedReviewSchema);
-const checkRunsSchema = z.object({
+const workflowRunsSchema = z.object({
   total_count: z.number().int().nonnegative(),
-  check_runs: z.array(z.object({
-    name: z.string(), status: z.string(), conclusion: z.string().nullable(),
-  })),
+  workflow_runs: z.array(
+    z.object({
+      id: z.number().int().positive(),
+      path: z.literal('.github/workflows/validate.yml'),
+      event: z.literal('pull_request'),
+      head_sha: shaSchema,
+      pull_requests: z.array(
+        z.object({
+          number: z.number().int().positive(),
+          head: z.object({ sha: shaSchema }),
+          base: z.object({ sha: shaSchema }),
+        }),
+      ),
+      status: z.string(),
+      conclusion: z.string().nullable(),
+    }),
+  ),
+});
+const workflowJobsSchema = z.object({
+  total_count: z.number().int().nonnegative(),
+  jobs: z.array(
+    z.object({
+      name: z.string(),
+      status: z.string(),
+      conclusion: z.string().nullable(),
+    }),
+  ),
 });
 
 export type GitHubReviewableFile = {
@@ -71,28 +99,59 @@ export type GitHubPullRequestDiff = {
 };
 
 export type GitHubPullRequestReviewPublish = z.input<typeof publishSchema>;
-export type GitHubCommitCi = { status: 'passed' | 'failed' | 'pending' | 'unknown'; details: string };
+export type GitHubCommitCi = {
+  status: 'passed' | 'failed' | 'pending' | 'unknown';
+  details: string;
+};
 
 export async function findPublishedGitHubPullRequestReview(
   accessToken: string,
-  input: { repository: string; pullRequestNumber: number; marker: string; headSha: string; botUserId: string },
+  input: {
+    repository: string;
+    pullRequestNumber: number;
+    marker: string;
+    headSha: string;
+    botUserId: string;
+  },
   options: Omit<GitHubAppClientOptions, 'now'> = {},
 ): Promise<bigint | null> {
-  const { repository, pullRequestNumber } = z.object({ repository: repositorySchema,
-    pullRequestNumber: z.number().int().positive() }).parse(input);
+  const { repository, pullRequestNumber } = z
+    .object({
+      repository: repositorySchema,
+      pullRequestNumber: z.number().int().positive(),
+    })
+    .parse(input);
   const headSha = shaSchema.parse(input.headSha);
-  const marker = z.string().regex(/^<!-- deepauto-pr-review:[a-f0-9]{64} -->$/).parse(input.marker);
+  const marker = z
+    .string()
+    .regex(/^<!-- deepauto-pr-review:[a-f0-9]{64} -->$/)
+    .parse(input.marker);
   const botUserId = z.string().regex(/^\d+$/).parse(input.botUserId);
   const request = options.fetch ?? fetch;
   for (let page = 1; page <= 100; page += 1) {
-    const response = await request(`${(options.apiUrl ?? 'https://api.github.com').replace(/\/$/, '')}/repos/${repository}/pulls/${pullRequestNumber}/reviews?per_page=100&page=${page}`, {
-      headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${accessToken}`,
-        'X-GitHub-Api-Version': '2022-11-28' },
-    });
-    if (!response.ok) throw new GitHubRequestError('pull request review lookup', response.status, response.statusText);
+    const response = await request(
+      `${(options.apiUrl ?? 'https://api.github.com').replace(/\/$/, '')}/repos/${repository}/pulls/${pullRequestNumber}/reviews?per_page=100&page=${page}`,
+      {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${accessToken}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+      },
+    );
+    if (!response.ok)
+      throw new GitHubRequestError(
+        'pull request review lookup',
+        response.status,
+        response.statusText,
+      );
     const reviews = reviewPageSchema.parse(await response.json());
-    const found = reviews.find((review) => String(review.user.id) === botUserId &&
-      review.commit_id === headSha && review.body?.includes(marker));
+    const found = reviews.find(
+      (review) =>
+        String(review.user.id) === botUserId &&
+        review.commit_id === headSha &&
+        review.body?.includes(marker),
+    );
     if (found) return BigInt(found.id);
     if (reviews.length < 100) return null;
   }
@@ -101,29 +160,137 @@ export async function findPublishedGitHubPullRequestReview(
 
 export async function readGitHubCommitCi(
   accessToken: string,
-  input: { repository: string; headSha: string },
+  input: {
+    repository: string;
+    pullRequestNumber: number;
+    baseSha: string;
+    headSha: string;
+  },
   options: Omit<GitHubAppClientOptions, 'now'> = {},
 ): Promise<GitHubCommitCi> {
   const repository = repositorySchema.parse(input.repository);
+  const pullRequestNumber = z
+    .number()
+    .int()
+    .positive()
+    .parse(input.pullRequestNumber);
+  const baseSha = shaSchema.parse(input.baseSha);
   const headSha = shaSchema.parse(input.headSha);
   const request = options.fetch ?? fetch;
-  const response = await request(`${(options.apiUrl ?? 'https://api.github.com').replace(/\/$/, '')}/repos/${repository}/commits/${headSha}/check-runs?per_page=100`, {
-    headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${accessToken}`,
-      'X-GitHub-Api-Version': '2022-11-28' },
-  });
-  if (!response.ok) return { status: 'unknown', details: 'CI status could not be read for this commit' };
-  let payload: z.infer<typeof checkRunsSchema>;
-  try { payload = checkRunsSchema.parse(await response.json()); }
-  catch { return { status: 'unknown', details: 'CI response could not be validated for this commit' }; }
-  if (payload.total_count > payload.check_runs.length) return {
-    status: 'unknown', details: 'CI results exceed the first page and are not fully known',
+  const baseUrl = `${(options.apiUrl ?? 'https://api.github.com').replace(/\/$/, '')}/repos/${repository}`;
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${accessToken}`,
+    'X-GitHub-Api-Version': '2022-11-28',
   };
-  const checks = payload.check_runs;
-  if (checks.length === 0) return { status: 'pending', details: 'No independent CI checks have reported for this commit' };
-  if (checks.some((check) => check.status === 'completed' && !['success', 'neutral', 'skipped'].includes(check.conclusion ?? '')))
-    return { status: 'failed', details: `${checks.length} CI checks reported; at least one failed` };
-  if (checks.some((check) => check.status !== 'completed')) return { status: 'pending', details: `${checks.length} CI checks reported; some are still running` };
-  return { status: 'passed', details: `${checks.length} independent CI checks completed` };
+  let response: Response;
+  try {
+    response = await request(
+      `${baseUrl}/actions/workflows/validate.yml/runs?event=pull_request&per_page=100`,
+      { headers },
+    );
+  } catch {
+    return {
+      status: 'unknown',
+      details: 'Validation workflow runs could not be read for this commit',
+    };
+  }
+  if (!response.ok)
+    return {
+      status: 'unknown',
+      details: 'Validation workflow runs could not be read for this commit',
+    };
+  let payload: z.infer<typeof workflowRunsSchema>;
+  try {
+    payload = workflowRunsSchema.parse(await response.json());
+  } catch {
+    return {
+      status: 'unknown',
+      details: 'Validation workflow response could not be verified',
+    };
+  }
+  if (payload.total_count > payload.workflow_runs.length)
+    return {
+      status: 'unknown',
+      details: 'Validation workflow runs exceed the first page',
+    };
+  const matching = payload.workflow_runs.filter((run) =>
+    run.pull_requests.some(
+      (pr) =>
+        pr.number === pullRequestNumber &&
+        pr.base.sha === baseSha &&
+        pr.head.sha === headSha,
+    ),
+  );
+  if (matching.length === 0)
+    return {
+      status: 'pending',
+      details: 'Validation workflow has not reported for this commit',
+    };
+  if (matching.length !== 1)
+    return {
+      status: 'unknown',
+      details: 'Validation workflow run is ambiguous for this commit',
+    };
+  const run = matching[0]!;
+  if (run.status !== 'completed')
+    return {
+      status: 'pending',
+      details: 'Validation workflow is still running',
+    };
+  if (run.conclusion !== 'success')
+    return { status: 'failed', details: 'Validation workflow did not succeed' };
+  try {
+    response = await request(
+      `${baseUrl}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`,
+      { headers },
+    );
+  } catch {
+    return {
+      status: 'unknown',
+      details: 'Validation workflow jobs could not be read',
+    };
+  }
+  if (!response.ok)
+    return {
+      status: 'unknown',
+      details: 'Validation workflow jobs could not be read',
+    };
+  let jobs: z.infer<typeof workflowJobsSchema>;
+  try {
+    jobs = workflowJobsSchema.parse(await response.json());
+  } catch {
+    return {
+      status: 'unknown',
+      details: 'Validation workflow jobs could not be verified',
+    };
+  }
+  if (jobs.total_count > jobs.jobs.length)
+    return {
+      status: 'unknown',
+      details: 'Validation workflow jobs exceed the first page',
+    };
+  const required = ['actionlint', 'workflow-boundary', 'validate'].map((name) =>
+    jobs.jobs.filter((job) => job.name === name),
+  );
+  if (required.some((matches) => matches.length !== 1))
+    return {
+      status: 'unknown',
+      details: 'Required Validation workflow jobs are missing or ambiguous',
+    };
+  if (
+    required.some(
+      ([job]) => job?.status !== 'completed' || job.conclusion !== 'success',
+    )
+  )
+    return {
+      status: 'failed',
+      details: 'At least one required Validation workflow job did not succeed',
+    };
+  return {
+    status: 'passed',
+    details: 'All required Validation workflow jobs succeeded on this commit',
+  };
 }
 
 async function git(checkoutDir: string, args: string[]): Promise<Buffer> {
@@ -146,7 +313,9 @@ async function git(checkoutDir: string, args: string[]): Promise<Buffer> {
   });
 }
 
-function parseRawFiles(raw: string): Array<{ path: string; submodule: boolean }> {
+function parseRawFiles(
+  raw: string,
+): Array<{ path: string; submodule: boolean }> {
   const records = raw.split('\0');
   if (records.at(-1) === '') records.pop();
   const files: Array<{ path: string; submodule: boolean }> = [];
@@ -172,7 +341,9 @@ function parseRawFiles(raw: string): Array<{ path: string; submodule: boolean }>
 }
 
 function splitDiffByFile(diff: string): string[] {
-  const starts = [...diff.matchAll(/^diff --git /gm)].map((match) => match.index);
+  const starts = [...diff.matchAll(/^diff --git /gm)].map(
+    (match) => match.index,
+  );
   const files: string[] = [];
   for (let index = 0; index < starts.length; index += 1) {
     const start = starts[index];
@@ -182,7 +353,9 @@ function splitDiffByFile(diff: string): string[] {
   return files;
 }
 
-function parseRightLineRanges(patch: string): Array<{ start: number; end: number }> {
+function parseRightLineRanges(
+  patch: string,
+): Array<{ start: number; end: number }> {
   const ranges: Array<{ start: number; end: number }> = [];
   const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm;
   for (const match of patch.matchAll(hunk)) {
@@ -223,7 +396,10 @@ export async function readGitHubPullRequestDiff(
   const rawFiles = parseRawFiles(decoder.decode(rawBytes));
   const fullPatches = splitDiffByFile(diff);
   const linePatches = splitDiffByFile(decoder.decode(lineBytes));
-  if (rawFiles.length !== fullPatches.length || rawFiles.length !== linePatches.length) {
+  if (
+    rawFiles.length !== fullPatches.length ||
+    rawFiles.length !== linePatches.length
+  ) {
     throw new Error('Git diff file manifests disagree');
   }
 
@@ -243,8 +419,7 @@ export async function readGitHubPullRequestDiff(
     files.push({
       path: rawFile.path,
       kind,
-      rightLineRanges:
-        kind === 'text' ? parseRightLineRanges(linePatch) : [],
+      rightLineRanges: kind === 'text' ? parseRightLineRanges(linePatch) : [],
     });
   }
 

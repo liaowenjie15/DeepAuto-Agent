@@ -10,8 +10,12 @@ const claimsSchema = z.object({
 });
 
 export async function issuePrReviewProxyToken(input: {
-  executionId: string; runId: bigint; runAttempt: number;
-  secret: string; expiresAt: Date; now?: Date;
+  executionId: string;
+  runId: bigint;
+  runAttempt: number;
+  secret: string;
+  expiresAt: Date;
+  now?: Date;
 }): Promise<string> {
   const claims = claimsSchema.parse({
     review_execution_id: input.executionId,
@@ -20,21 +24,30 @@ export async function issuePrReviewProxyToken(input: {
   });
   const secret = z.string().min(32).parse(input.secret);
   const now = input.now ?? new Date();
-  if (input.expiresAt <= now) throw new Error('Review proxy expiry must be in the future');
+  if (input.expiresAt <= now)
+    throw new Error('Review proxy expiry must be in the future');
   return new SignJWT(claims)
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-    .setIssuer(issuer).setAudience(audience).setSubject(input.executionId)
+    .setIssuer(issuer)
+    .setAudience(audience)
+    .setSubject(input.executionId)
     .setIssuedAt(Math.floor(now.getTime() / 1000))
     .setExpirationTime(Math.floor(input.expiresAt.getTime() / 1000))
     .sign(new TextEncoder().encode(secret));
 }
 
-export async function verifyPrReviewProxyToken(token: string, secret: string, now?: Date) {
+export async function verifyPrReviewProxyToken(
+  token: string,
+  secret: string,
+  now?: Date,
+) {
   const { payload } = await jwtVerify(
-    z.string().min(1).parse(token), new TextEncoder().encode(z.string().min(32).parse(secret)),
+    z.string().min(1).parse(token),
+    new TextEncoder().encode(z.string().min(32).parse(secret)),
     { issuer, audience, currentDate: now },
   );
   const claims = claimsSchema.parse(payload);
-  if (payload.sub !== claims.review_execution_id) throw new Error('Review proxy subject mismatch');
+  if (payload.sub !== claims.review_execution_id)
+    throw new Error('Review proxy subject mismatch');
   return claims;
 }

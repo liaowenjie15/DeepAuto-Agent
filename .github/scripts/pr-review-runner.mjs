@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
+import { containsSensitiveReviewContent as sensitive } from './pr-review-sensitive.mjs';
 
 const gateway = process.env.DEEPAUTO_GATEWAY_URL?.replace(/\/$/, '');
 const executionId = process.env.DEEPAUTO_REVIEW_EXECUTION_ID;
@@ -10,7 +11,6 @@ if (!gateway?.startsWith('https://') || !executionId) process.exit(1);
 const root = await mkdtemp(join(tmpdir(), 'deepauto-review-'));
 const checkout = process.cwd();
 const shaPattern = /^[a-f0-9]{40}$/i;
-const sensitive = /-----BEGIN [^-]*PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})\b|\b(?:password|api[_-]?key|secret|access[_-]?token)\s*[:=]\s*['"]?[^\s'";,]{8,}|\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i;
 
 async function run(command, args, options = {}) {
   const chunks = [];
@@ -121,7 +121,7 @@ async function stageRelatedSource(workspace, headSha) {
     try {
       const source = await run('git', ['show', `${headSha}:${path}`]);
       const text = new TextDecoder('utf-8', { fatal: true }).decode(source);
-      if (text.includes('\0') || sensitive.test(text)) continue;
+      if (text.includes('\0') || sensitive(text)) continue;
       const target = safePath(join(workspace, 'source'), path);
       await mkdir(dirname(target), { recursive: true, mode: 0o700 });
       await writeFile(target, text, { mode: 0o600 });
@@ -153,8 +153,8 @@ async function reviewChunk(workspace, path, chunk, part, total) {
   await rm(output, { force: true });
   if (parsed.incomplete === true || !Array.isArray(parsed.findings) ||
     !Array.isArray(parsed.testGaps) ||
-    parsed.findings.some((item) => item.path !== path || sensitive.test(JSON.stringify(item))) ||
-    parsed.testGaps.some((item) => item.path !== path || sensitive.test(JSON.stringify(item)))) {
+    parsed.findings.some((item) => item.path !== path || sensitive(JSON.stringify(item))) ||
+    parsed.testGaps.some((item) => item.path !== path || sensitive(JSON.stringify(item)))) {
     throw new Error('Review chunk result invalid');
   }
   return parsed;
@@ -174,7 +174,7 @@ try {
   const raw = parseRawFiles(await run('git', ['diff', '--raw', '-z', ...args]));
   const patches = splitPatches(diff);
   if (!raw.length || raw.length !== patches.length) throw new Error('Review diff manifest invalid');
-  if (raw.some((file) => sensitive.test(file.path))) {
+  if (raw.some((file) => sensitive(file.path))) {
     throw new Error('Review path contains sensitive content');
   }
   const subject = {
@@ -194,7 +194,7 @@ try {
     const patch = patches[index];
     const kind = file.submodule ? 'submodule'
       : /^Binary files .+ differ$/m.test(patch) ? 'binary'
-      : sensitive.test(patch) ? 'unavailable' : 'text';
+      : sensitive(patch) ? 'unavailable' : 'text';
     subject.changedFiles.push({ path: file.path, kind });
     if (kind !== 'text') {
       coverage.push({ path: file.path, status: 'not_reviewed', reason:

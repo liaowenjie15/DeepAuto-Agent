@@ -1,11 +1,16 @@
 import {
-  claimNextPrReview, findUnfinishedPrReviewRuns,
-  finishPrReviewWithoutCallback, recordPrReviewDispatchOutcome,
+  claimNextPrReview,
+  findUnfinishedPrReviewRuns,
+  finishPrReviewWithoutCallback,
   type PrismaClient,
+  recordPrReviewDispatchOutcome,
 } from '@deepauto/db';
-import type { GitHubActionsReviewExecutor } from '@deepauto/runner-manager';
 import type { GitHubAppCredentials } from '@deepauto/github';
-import { publishNextPrReview, reconcilePrReviewPublications } from './pr-review-publication';
+import type { GitHubActionsReviewExecutor } from '@deepauto/runner-manager';
+import {
+  publishNextPrReview,
+  reconcilePrReviewPublications,
+} from './pr-review-publication';
 
 export function startPrReviewRuntime(
   prisma: PrismaClient,
@@ -37,7 +42,11 @@ export function startPrReviewRuntime(
         // Leave the claim in an unknown state; never issue a second dispatch.
         await recordPrReviewDispatchOutcome(prisma, claimed.id, false);
       }
-    })().catch(() => {}).finally(() => { active = undefined; });
+    })()
+      .catch(() => {})
+      .finally(() => {
+        active = undefined;
+      });
   };
   const interval = setInterval(tick, intervalMilliseconds);
   const reconcile = () => {
@@ -58,23 +67,44 @@ export function startPrReviewRuntime(
           // Read-only reconciliation can retry at the next interval.
         }
       }
-    })().catch(() => {}).finally(() => { reconciling = undefined; });
+    })()
+      .catch(() => {})
+      .finally(() => {
+        reconciling = undefined;
+      });
   };
   const reconciliationInterval = setInterval(reconcile, 60_000);
-  const publicationConfig = publication ? {
-    ...publication, repository: executor.repository, repositoryId: executor.repositoryId,
-  } : undefined;
+  const publicationConfig = publication
+    ? {
+        ...publication,
+        repository: executor.repository,
+        repositoryId: executor.repositoryId,
+      }
+    : undefined;
   const publish = () => {
     if (closed || publishing || !publicationConfig) return;
-    publishing = publishNextPrReview(prisma, publicationConfig).catch(() => {}).finally(() => { publishing = undefined; });
+    publishing = publishNextPrReview(prisma, publicationConfig)
+      .catch(() => {})
+      .finally(() => {
+        publishing = undefined;
+      });
   };
   const reconcilePublication = () => {
     if (closed || checkingPublication || !publicationConfig) return;
-    checkingPublication = reconcilePrReviewPublications(prisma, publicationConfig)
-      .catch(() => {}).finally(() => { checkingPublication = undefined; });
+    checkingPublication = reconcilePrReviewPublications(
+      prisma,
+      publicationConfig,
+    )
+      .catch(() => {})
+      .finally(() => {
+        checkingPublication = undefined;
+      });
   };
   const publicationInterval = setInterval(publish, intervalMilliseconds);
-  const publicationReconciliationInterval = setInterval(reconcilePublication, 60_000);
+  const publicationReconciliationInterval = setInterval(
+    reconcilePublication,
+    60_000,
+  );
   tick();
   publish();
   return {

@@ -1,6 +1,7 @@
 import {
   executionEventSchema,
   executionResultSchema,
+  prReviewResultSchema,
 } from '@deepauto/contracts';
 import {
   acceptExecutionCallbackByExecutionId,
@@ -8,12 +9,12 @@ import {
   bindExecutionToExternalRun,
   consumeExecutionBootstrapCapability,
   consumeLarkOAuthState,
+  consumePrReviewBootstrap,
   type ExecutionBootstrap,
   type ExecutionCallbackByExecutionIdInput,
+  failPrReviewRun,
   getActiveExecutionBootstrap,
   getActivePrReviewRun,
-  failPrReviewRun,
-  consumePrReviewBootstrap,
   type LarkTokenCipher,
   type PrismaClient,
   saveLarkUserConnection,
@@ -32,11 +33,10 @@ import {
   issuePrReviewProxyToken,
   normalizeGitHubIssueComment,
   verifyExecutionProxyToken,
-  verifyPrReviewProxyToken,
   verifyGitHubActionsOidcToken,
   verifyGitHubWebhookSignature,
+  verifyPrReviewProxyToken,
 } from '@deepauto/github';
-import { prReviewResultSchema } from '@deepauto/contracts';
 import type { createLarkOAuthProvider } from '@deepauto/lark';
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -197,9 +197,12 @@ function configuredCodexProxy(configuration: CodexProxyConfiguration) {
 export function createGatewayApp(configuration: GatewayConfiguration) {
   if (configuration.githubReviewActions) {
     const policy = configuration.githubReviewActions.oidcTrustPolicy;
-    if (policy.workflowRef !==
-      `${policy.repository}/.github/workflows/deepauto-review.yml@refs/heads/main` ||
-      policy.ref !== 'refs/heads/main' || policy.eventName !== 'workflow_dispatch') {
+    if (
+      policy.workflowRef !==
+        `${policy.repository}/.github/workflows/deepauto-review.yml@refs/heads/main` ||
+      policy.ref !== 'refs/heads/main' ||
+      policy.eventName !== 'workflow_dispatch'
+    ) {
       throw new Error('GitHub review workflow OIDC policy is invalid');
     }
   }
@@ -503,85 +506,166 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     },
   );
 
-  app.post('/github/actions/pr-reviews/:executionId/bootstrap', async (context) => {
-    if (!configuration.githubReviewActions) return context.notFound();
-    const claims = await verifyActionsRequest(
-      context.req.header('authorization'), configuration.githubReviewActions,
-    );
-    if (!claims) return context.json({ error: 'invalid GitHub Actions OIDC token' }, 401);
-    const body = executionBootstrapSchema.safeParse(await context.req.json());
-    if (!body.success) return context.json({ error: 'invalid bootstrap payload' }, 400);
-    const bootstrap = await consumePrReviewBootstrap(configuration.prisma, {
-      executionId: context.req.param('executionId'),
-      capability: body.data.capability,
-      runId: BigInt(claims.run_id),
-      runAttempt: claims.run_attempt,
-      repositoryId: configuration.githubReviewActions.oidcTrustPolicy.repositoryId,
-    }, configuration.now?.());
-    return bootstrap
-      ? context.json(bootstrap)
-      : context.json({ error: 'review execution is unavailable' }, 404);
-  });
+  app.post(
+    '/github/actions/pr-reviews/:executionId/bootstrap',
+    async (context) => {
+      if (!configuration.githubReviewActions) return context.notFound();
+      const claims = await verifyActionsRequest(
+        context.req.header('authorization'),
+        configuration.githubReviewActions,
+      );
+      if (!claims)
+        return context.json(
+          { error: 'invalid GitHub Actions OIDC token' },
+          401,
+        );
+      const body = executionBootstrapSchema.safeParse(await context.req.json());
+      if (!body.success)
+        return context.json({ error: 'invalid bootstrap payload' }, 400);
+      const bootstrap = await consumePrReviewBootstrap(
+        configuration.prisma,
+        {
+          executionId: context.req.param('executionId'),
+          capability: body.data.capability,
+          runId: BigInt(claims.run_id),
+          runAttempt: claims.run_attempt,
+          repositoryId:
+            configuration.githubReviewActions.oidcTrustPolicy.repositoryId,
+        },
+        configuration.now?.(),
+      );
+      return bootstrap
+        ? context.json(bootstrap)
+        : context.json({ error: 'review execution is unavailable' }, 404);
+    },
+  );
 
-  app.post('/github/actions/pr-reviews/:executionId/codex/session', async (context) => {
-    if (!configuration.githubReviewActions || !codexProxy) return context.notFound();
-    const claims = await verifyActionsRequest(
-      context.req.header('authorization'), configuration.githubReviewActions,
-    );
-    if (!claims) return context.json({ error: 'invalid GitHub Actions OIDC token' }, 401);
-    const executionId = context.req.param('executionId');
-    const runId = BigInt(claims.run_id);
-    if (!(await getActivePrReviewRun(configuration.prisma, executionId, runId, claims.run_attempt))) {
-      return context.json({ error: 'review execution is unavailable' }, 404);
-    }
-    const now = configuration.now?.() ?? new Date();
-    const expiresAt = new Date(now.getTime() +
-      (codexProxy.sessionTtlMilliseconds ?? defaultCodexSessionTtlMilliseconds));
-    const accessToken = await issuePrReviewProxyToken({
-      executionId, runId, runAttempt: claims.run_attempt,
-      expiresAt, secret: codexProxy.sessionTokenSecret, now,
-    });
-    return context.json({ baseUrl: codexProxy.publicBaseUrl,
-      accessToken, expiresAt: expiresAt.toISOString() });
-  });
+  app.post(
+    '/github/actions/pr-reviews/:executionId/codex/session',
+    async (context) => {
+      if (!configuration.githubReviewActions || !codexProxy)
+        return context.notFound();
+      const claims = await verifyActionsRequest(
+        context.req.header('authorization'),
+        configuration.githubReviewActions,
+      );
+      if (!claims)
+        return context.json(
+          { error: 'invalid GitHub Actions OIDC token' },
+          401,
+        );
+      const executionId = context.req.param('executionId');
+      const runId = BigInt(claims.run_id);
+      if (
+        !(await getActivePrReviewRun(
+          configuration.prisma,
+          executionId,
+          runId,
+          claims.run_attempt,
+        ))
+      ) {
+        return context.json({ error: 'review execution is unavailable' }, 404);
+      }
+      const now = configuration.now?.() ?? new Date();
+      const expiresAt = new Date(
+        now.getTime() +
+          (codexProxy.sessionTtlMilliseconds ??
+            defaultCodexSessionTtlMilliseconds),
+      );
+      const accessToken = await issuePrReviewProxyToken({
+        executionId,
+        runId,
+        runAttempt: claims.run_attempt,
+        expiresAt,
+        secret: codexProxy.sessionTokenSecret,
+        now,
+      });
+      return context.json({
+        baseUrl: codexProxy.publicBaseUrl,
+        accessToken,
+        expiresAt: expiresAt.toISOString(),
+      });
+    },
+  );
 
-  app.post('/github/actions/pr-reviews/:executionId/repository/session', async (context) => {
-    if (!configuration.githubReviewActions || !configuration.githubReviewReadTokenProvider) {
-      return context.notFound();
-    }
-    const claims = await verifyActionsRequest(
-      context.req.header('authorization'), configuration.githubReviewActions,
-    );
-    if (!claims) return context.json({ error: 'invalid GitHub Actions OIDC token' }, 401);
-    const executionId = context.req.param('executionId');
-    if (!(await getActivePrReviewRun(configuration.prisma, executionId,
-      BigInt(claims.run_id), claims.run_attempt))) {
-      return context.json({ error: 'review execution is unavailable' }, 404);
-    }
-    const session = await configuration.githubReviewReadTokenProvider.issue(
-      configuration.githubReviewActions.oidcTrustPolicy.repository,
-    );
-    return context.json({ accessToken: session.token, expiresAt: session.expiresAt.toISOString() });
-  });
+  app.post(
+    '/github/actions/pr-reviews/:executionId/repository/session',
+    async (context) => {
+      if (
+        !configuration.githubReviewActions ||
+        !configuration.githubReviewReadTokenProvider
+      ) {
+        return context.notFound();
+      }
+      const claims = await verifyActionsRequest(
+        context.req.header('authorization'),
+        configuration.githubReviewActions,
+      );
+      if (!claims)
+        return context.json(
+          { error: 'invalid GitHub Actions OIDC token' },
+          401,
+        );
+      const executionId = context.req.param('executionId');
+      if (
+        !(await getActivePrReviewRun(
+          configuration.prisma,
+          executionId,
+          BigInt(claims.run_id),
+          claims.run_attempt,
+        ))
+      ) {
+        return context.json({ error: 'review execution is unavailable' }, 404);
+      }
+      const session = await configuration.githubReviewReadTokenProvider.issue(
+        configuration.githubReviewActions.oidcTrustPolicy.repository,
+      );
+      return context.json({
+        accessToken: session.token,
+        expiresAt: session.expiresAt.toISOString(),
+      });
+    },
+  );
 
-  app.post('/github/actions/pr-reviews/:executionId/callback', async (context) => {
-    if (!configuration.githubReviewActions) return context.notFound();
-    const claims = await verifyActionsRequest(
-      context.req.header('authorization'), configuration.githubReviewActions,
-    );
-    if (!claims) return context.json({ error: 'invalid GitHub Actions OIDC token' }, 401);
-    const body = prReviewCallbackSchema.safeParse(await context.req.json());
-    if (!body.success) return context.json({ error: 'invalid review result' }, 400);
-    const identity = {
-      executionId: context.req.param('executionId'),
-      runId: BigInt(claims.run_id), runAttempt: claims.run_attempt,
-    };
-    const accepted = 'workflowFailure' in body.data
-      ? await failPrReviewRun(configuration.prisma, identity, configuration.now?.())
-      : await acceptPrReviewCallback(configuration.prisma,
-          { ...identity, result: body.data.result }, configuration.now?.());
-    return context.json({ status: accepted ? 'accepted' : 'rejected' }, accepted ? 202 : 409);
-  });
+  app.post(
+    '/github/actions/pr-reviews/:executionId/callback',
+    async (context) => {
+      if (!configuration.githubReviewActions) return context.notFound();
+      const claims = await verifyActionsRequest(
+        context.req.header('authorization'),
+        configuration.githubReviewActions,
+      );
+      if (!claims)
+        return context.json(
+          { error: 'invalid GitHub Actions OIDC token' },
+          401,
+        );
+      const body = prReviewCallbackSchema.safeParse(await context.req.json());
+      if (!body.success)
+        return context.json({ error: 'invalid review result' }, 400);
+      const identity = {
+        executionId: context.req.param('executionId'),
+        runId: BigInt(claims.run_id),
+        runAttempt: claims.run_attempt,
+      };
+      const accepted =
+        'workflowFailure' in body.data
+          ? await failPrReviewRun(
+              configuration.prisma,
+              identity,
+              configuration.now?.(),
+            )
+          : await acceptPrReviewCallback(
+              configuration.prisma,
+              { ...identity, result: body.data.result },
+              configuration.now?.(),
+            );
+      return context.json(
+        { status: accepted ? 'accepted' : 'rejected' },
+        accepted ? 202 : 409,
+      );
+    },
+  );
 
   app.post('/codex/proxy/v1/responses', async (context) => {
     if (!codexProxy) {
@@ -599,17 +683,25 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         codexProxy.sessionTokenSecret,
         now,
       );
-      authorized = Boolean(await executionService.getActiveExecutionBootstrap(
-        configuration.prisma, claims.execution_id, now,
-      ));
+      authorized = Boolean(
+        await executionService.getActiveExecutionBootstrap(
+          configuration.prisma,
+          claims.execution_id,
+          now,
+        ),
+      );
     } catch {
       try {
         const review = await verifyPrReviewProxyToken(
-          token, codexProxy.sessionTokenSecret, now,
+          token,
+          codexProxy.sessionTokenSecret,
+          now,
         );
         authorized = await getActivePrReviewRun(
-          configuration.prisma, review.review_execution_id,
-          BigInt(review.run_id), review.run_attempt,
+          configuration.prisma,
+          review.review_execution_id,
+          BigInt(review.run_id),
+          review.run_attempt,
         );
         reviewSession = authorized;
       } catch {
@@ -622,7 +714,8 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     const contentLength = Number(context.req.header('content-length'));
     if (
       Number.isFinite(contentLength) &&
-      contentLength > maximumCodexRequestBytes && !reviewSession
+      contentLength > maximumCodexRequestBytes &&
+      !reviewSession
     ) {
       return context.json({ error: 'Codex request is too large' }, 413);
     }

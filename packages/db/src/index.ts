@@ -16,9 +16,9 @@ export * from './lark-pull-request';
 export * from './lark-token-cipher';
 export * from './lark-tool-operation';
 export * from './lark-write-confirmation';
+export * from './pr-review-dispatch';
 export * from './pr-review-execution';
 export * from './pr-review-publication';
-export * from './pr-review-dispatch';
 export * from './test-environment';
 
 export function createPrismaClient(databaseUrl: string): PrismaClient {

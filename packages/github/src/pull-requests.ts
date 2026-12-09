@@ -163,7 +163,11 @@ export function createGitHubAppPullRequestReviewReader(
         options,
         { pull_requests: 'read' },
       );
-      return getGitHubPullRequestReviewTarget(accessToken.token, input, options);
+      return getGitHubPullRequestReviewTarget(
+        accessToken.token,
+        input,
+        options,
+      );
     },
   };
 }

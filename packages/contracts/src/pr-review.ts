@@ -45,9 +45,7 @@ export const prReviewFileCoverageSchema = z.object({
   reason: reviewTextSchema.optional(),
 });
 
-export type PrReviewFileCoverage = z.infer<
-  typeof prReviewFileCoverageSchema
->;
+export type PrReviewFileCoverage = z.infer<typeof prReviewFileCoverageSchema>;
 
 export const prReviewFindingSchema = z
   .object({
@@ -218,13 +216,15 @@ export const prReviewResultSchema = z
     ) {
       context.addIssue({
         code: 'custom',
-        message: 'Completed reviews require every available text diff to be reviewed',
+        message:
+          'Completed reviews require every available text diff to be reviewed',
       });
     }
     if (result.status === 'completed' && result.statusReason) {
       context.addIssue({
         code: 'custom',
-        message: 'Completed reviews cannot have an incomplete or failure reason',
+        message:
+          'Completed reviews cannot have an incomplete or failure reason',
       });
     }
     if (result.status !== 'completed' && !result.statusReason) {

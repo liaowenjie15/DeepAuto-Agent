@@ -189,6 +189,17 @@ test('supplies an authorized private read result to the configured model', async
   expect(dataExecute).toHaveBeenCalledTimes(1);
 });
 
+test.each([
+  '不要读取这份文档 https://example.feishu.cn/docx/doc123456',
+  '请不要自动读取这份文档 https://example.feishu.cn/docx/doc123456',
+  'Do not read this document https://example.feishu.cn/docx/doc123456',
+  'Please do not automatically read this document https://example.feishu.cn/docx/doc123456',
+])('does not fetch a resource when the request negates reading: %s', async (instruction) => {
+  await runLarkChatAgent(prisma, configuration, { ...input, instruction });
+  expect(dataExecute).not.toHaveBeenCalled();
+  expect(capturedPrompt).not.toContain('私人文档正文');
+});
+
 test('does not fetch private content without an authorized user token', async () => {
   accessToken = undefined;
 

@@ -1,5 +1,8 @@
 import { z } from 'zod';
-import { codeTaskCheckSchema, codeTaskTestAssessmentSchema } from './code-task-validation';
+import {
+  codeTaskCheckSchema,
+  codeTaskTestAssessmentSchema,
+} from './code-task-validation';
 
 export * from './capability-registry';
 export * from './code-task-validation';
@@ -107,6 +110,7 @@ const sensitiveSummaryPatterns = [
   /\bAKIA[0-9A-Z]{16}\b/,
   /\bBearer\s+[A-Za-z0-9._~+/-]+=*/i,
   /\b(?:api[_-]?key|token|secret|password)\s*[=:]\s*\S+/i,
+  /(?:^|[^\d])(?:\+?86[\s-]?)?1[3-9]\d{9}(?!\d)/,
 ];
 
 export function isSafeExecutionSummary(value: string): boolean {
@@ -174,12 +178,15 @@ export const executionResultSchema = z
           message: 'Completed results cannot be failed or retryable',
         });
       }
-      if (result.checks?.some((check) => check.status === 'failed') ||
+      if (
+        result.checks?.some((check) => check.status === 'failed') ||
         result.testAssessment?.status === 'missing' ||
-        result.testAssessment?.status === 'not_assessed') {
+        result.testAssessment?.status === 'not_assessed'
+      ) {
         context.addIssue({
           code: 'custom',
-          message: 'Completed code tasks cannot report failed checks or unresolved test assessment',
+          message:
+            'Completed code tasks cannot report failed checks or unresolved test assessment',
         });
       }
       return;

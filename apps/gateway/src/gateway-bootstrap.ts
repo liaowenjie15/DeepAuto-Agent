@@ -208,8 +208,11 @@ export function parseGatewayConfiguration(
           },
         }
       : undefined;
-    if (githubReviewActions &&
-      githubReviewActions.oidcTrustPolicy.workflowRef === githubActions?.oidcTrustPolicy.workflowRef) {
+    if (
+      githubReviewActions &&
+      githubReviewActions.oidcTrustPolicy.workflowRef ===
+        githubActions?.oidcTrustPolicy.workflowRef
+    ) {
       throw new Error('Gateway review workflow OIDC policy is invalid');
     }
     const codexProxy = parseCodexProxyConfiguration(parsed.data);
@@ -281,10 +284,13 @@ export function parseGatewayConfiguration(
         githubReviewActions,
         githubReviewReadTokenProvider: githubAppCredentials
           ? {
-              issue: (repository) => createGitHubInstallationAccessToken(
-                githubAppCredentials, repository, {},
-                { contents: 'read', pull_requests: 'read' },
-              ),
+              issue: (repository) =>
+                createGitHubInstallationAccessToken(
+                  githubAppCredentials,
+                  repository,
+                  {},
+                  { contents: 'read', pull_requests: 'read' },
+                ),
             }
           : undefined,
         githubCommentReceiptPublisher: githubAppCredentials

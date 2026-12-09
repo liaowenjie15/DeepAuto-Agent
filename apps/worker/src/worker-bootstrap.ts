@@ -8,7 +8,10 @@ import {
 } from '@deepauto/db';
 import { createGitHubAppWorkflowController } from '@deepauto/github';
 import { createFeishuClient } from '@deepauto/lark';
-import { GitHubActionsExecutor, GitHubActionsReviewExecutor } from '@deepauto/runner-manager';
+import {
+  GitHubActionsExecutor,
+  GitHubActionsReviewExecutor,
+} from '@deepauto/runner-manager';
 import { config as loadEnvironmentFile } from 'dotenv';
 import type IORedis from 'ioredis';
 import { z } from 'zod';
@@ -211,10 +214,14 @@ export function startWorkerRuntime(
       },
       controller,
     ),
-    { botUserId: configuration.GITHUB_BOT_USER_ID,
-      credentials: { appId: configuration.GITHUB_APP_ID,
+    {
+      botUserId: configuration.GITHUB_BOT_USER_ID,
+      credentials: {
+        appId: configuration.GITHUB_APP_ID,
         installationId: configuration.GITHUB_APP_INSTALLATION_ID,
-        privateKey: configuration.GITHUB_APP_PRIVATE_KEY } },
+        privateKey: configuration.GITHUB_APP_PRIVATE_KEY,
+      },
+    },
   );
 
   const larkRuntime = larkConfiguration

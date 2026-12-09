@@ -81,7 +81,9 @@ test('rejects an invalid signature before PR lookup or persistence', async () =>
   );
   expect(response.status).toBe(401);
   expect(readCount).toBe(0);
-  expect(await prisma.prReviewExecution.count({ where: { workspaceId } })).toBe(0);
+  expect(await prisma.prReviewExecution.count({ where: { workspaceId } })).toBe(
+    0,
+  );
 });
 
 test('creates one pending review execution for a signed authorized fork PR command', async () => {
@@ -135,14 +137,19 @@ test('creates one pending review execution for a signed authorized fork PR comma
 
   expect(first.status).toBe(202);
   expect(await first.json()).toEqual({ status: 'accepted', created: true });
-  expect(await duplicate.json()).toEqual({ status: 'accepted', created: false });
+  expect(await duplicate.json()).toEqual({
+    status: 'accepted',
+    created: false,
+  });
   expect(await sameHead.json()).toEqual({ status: 'accepted', created: false });
   expect(await replayAfterUpdate.json()).toEqual({
     status: 'accepted',
     created: false,
   });
   expect(readCount).toBe(2);
-  expect(await prisma.prReviewExecution.findMany({ where: { workspaceId } })).toMatchObject([
+  expect(
+    await prisma.prReviewExecution.findMany({ where: { workspaceId } }),
+  ).toMatchObject([
     {
       actorId: member.id,
       providerRepositoryId: '42',
@@ -152,7 +159,9 @@ test('creates one pending review execution for a signed authorized fork PR comma
       status: 'PENDING',
     },
   ]);
-  expect(await prisma.job.count({ where: { invocation: { workspaceId } } })).toBe(0);
+  expect(
+    await prisma.job.count({ where: { invocation: { workspaceId } } }),
+  ).toBe(0);
 });
 
 test('rejects an unlinked sender before reading protected PR metadata', async () => {
@@ -179,7 +188,9 @@ test('rejects an unlinked sender before reading protected PR metadata', async ()
   );
   expect(response.status).toBe(403);
   expect(readCount).toBe(0);
-  expect(await prisma.prReviewExecution.count({ where: { workspaceId } })).toBe(0);
+  expect(await prisma.prReviewExecution.count({ where: { workspaceId } })).toBe(
+    0,
+  );
 });
 
 test('rejects a PR whose GitHub base repository ID differs from the allowlist', async () => {
@@ -210,5 +221,7 @@ test('rejects a PR whose GitHub base repository ID differs from the allowlist', 
     signedRequest(reviewPayload(), `${testPrefix}-repository-mismatch`),
   );
   expect(response.status).toBe(403);
-  expect(await prisma.prReviewExecution.count({ where: { workspaceId } })).toBe(0);
+  expect(await prisma.prReviewExecution.count({ where: { workspaceId } })).toBe(
+    0,
+  );
 });

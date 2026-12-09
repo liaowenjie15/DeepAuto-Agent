@@ -35,7 +35,8 @@ export function resultForState(
     return {
       status: 'FAILED',
       failureCategory: 'CALLBACK_REJECTED',
-      safeSummary: 'GitHub Actions finished without an accepted code task result.',
+      safeSummary:
+        'GitHub Actions finished without an accepted code task result.',
       retryable: false,
       artifacts: [],
       finishedAt: now.toISOString(),
