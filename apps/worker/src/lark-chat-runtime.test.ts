@@ -17,6 +17,8 @@ const finishLarkDelivery = mock(async () => undefined);
 
 const dependencies: LarkChatRuntimeDependencies = {
   createFeishuClient: mock(),
+  claimRepositoryAnalysisReceipt: mock(async () => null),
+  finishRepositoryAnalysisReceipt: mock(),
   claimLarkDelivery,
   claimNextLarkMessage: mock(async () => null),
   finishLarkDelivery,
@@ -106,4 +108,32 @@ test('delivers a persisted acknowledgement from the Worker', async () => {
     kind: 'acknowledgement',
     sent: true,
   });
+});
+
+test('delivery remains available without a model configuration and never claims model work', async () => {
+  const claim = mock(async () => null);
+  const generate = mock();
+  const client = { close: mock() };
+  const prisma = { larkMessage: { findMany: mock(async () => []) } } as never;
+  const runtime = startLarkChatRuntime(
+    prisma,
+    {
+      appId: configuration.appId,
+      appSecret: configuration.appSecret,
+      tenantKey: configuration.tenantKey,
+      workspaceId: configuration.workspaceId,
+      cipher: configuration.cipher,
+      repository: configuration.repository,
+    },
+    client as never,
+    {
+      ...dependencies,
+      claimNextLarkMessage: claim,
+      runLarkChatAgent: generate,
+    },
+  );
+  await runtime.close();
+  expect(claim).not.toHaveBeenCalled();
+  expect(generate).not.toHaveBeenCalled();
+  expect(client.close).toHaveBeenCalledTimes(1);
 });

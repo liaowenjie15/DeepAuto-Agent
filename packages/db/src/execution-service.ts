@@ -18,6 +18,7 @@ import {
   type Prisma,
   type PrismaClient,
 } from './generated/prisma/client';
+import type { LarkTokenCipher } from './lark-token-cipher';
 
 export type StartExecutionInput = {
   attemptId: string;
@@ -67,6 +68,7 @@ export type ExecutionBootstrap = {
   executionId: string;
   attemptId: string;
   instruction: string;
+  planBase?: { ref: string; sha: string };
 };
 
 export type ExecutionBootstrapCapability = {
@@ -108,6 +110,7 @@ export async function bindExecutionToExternalRun(
   const execution = await prisma.execution.findFirst({
     where: {
       id: executionId,
+      OR: [{ capabilityId: null }, { capabilityId: { not: 'repository.analyze.v1' } }],
       status: 'RUNNING',
       externalRunId,
       externalRunAttempt,
@@ -124,12 +127,14 @@ export async function consumeExecutionBootstrapCapability(
   externalRunId: bigint,
   externalRunAttempt: number,
   now = new Date(),
+  expectedCapability?: 'repository.analyze.v1',
 ): Promise<boolean> {
   const capabilityHash = hashExecutionBootstrapCapability(capability);
   return prisma.$transaction(async (transaction) => {
     const consumed = await transaction.execution.updateMany({
       where: {
         id: executionId,
+        ...(expectedCapability ? { capabilityId: expectedCapability } : { OR: [{ capabilityId: null }, { capabilityId: { not: 'repository.analyze.v1' } }] }),
         status: 'RUNNING',
         externalRunId: null,
         bootstrapCapabilityHash: capabilityHash,
@@ -148,6 +153,7 @@ export async function consumeExecutionBootstrapCapability(
     const execution = await transaction.execution.findFirst({
       where: {
         id: executionId,
+        ...(expectedCapability ? { capabilityId: expectedCapability } : { OR: [{ capabilityId: null }, { capabilityId: { not: 'repository.analyze.v1' } }] }),
         status: 'RUNNING',
         externalRunId,
         externalRunAttempt,
@@ -387,10 +393,12 @@ export async function getActiveExecutionBootstrap(
   prisma: PrismaClient,
   executionId: string,
   now = new Date(),
+  cipher?: LarkTokenCipher,
 ): Promise<ExecutionBootstrap | null> {
   const execution = await prisma.execution.findFirst({
     where: {
       id: executionId,
+      OR: [{ capabilityId: null }, { capabilityId: { not: 'repository.analyze.v1' } }],
       status: 'RUNNING',
       callbackClaim: { usedAt: null, expiresAt: { gt: now } },
       cancellationRequest: { is: null },
@@ -404,18 +412,44 @@ export async function getActiveExecutionBootstrap(
       attemptId: true,
       attempt: {
         select: {
-          job: { select: { invocation: { select: { instruction: true } } } },
+          job: {
+            select: {
+              id: true,
+              invocation: { select: { instruction: true, workspaceId: true } },
+              planConfirmation: {
+                select: {
+                  executionInstructionEncrypted: true,
+                  plan: { select: { baseRef: true, baseSha: true } },
+                },
+              },
+            },
+          },
         },
       },
     },
   });
 
   if (!execution) return null;
+  const job = execution.attempt.job;
+  if (job.planConfirmation && !cipher) return null;
 
   return {
     executionId: execution.id,
     attemptId: execution.attemptId,
-    instruction: execution.attempt.job.invocation.instruction,
+    instruction: job.planConfirmation
+      ? cipher!.decrypt(
+          job.planConfirmation.executionInstructionEncrypted,
+          `plan-execution:${job.invocation.workspaceId}:${job.id}`,
+        )
+      : job.invocation.instruction,
+    ...(job.planConfirmation
+      ? {
+          planBase: {
+            ref: job.planConfirmation.plan.baseRef,
+            sha: job.planConfirmation.plan.baseSha,
+          },
+        }
+      : {}),
   };
 }
 
@@ -550,6 +584,7 @@ async function acceptExecutionCallbackWithOptions(
       where: {
         id: options.executionId,
         attemptId: input.attemptId,
+        ...(result.status === 'COMPLETED' ? { OR: [{ capabilityId: null }, { capabilityId: { not: 'repository.analyze.v1' } }] } : {}),
         status: 'RUNNING',
         externalRunId: options.externalRunId,
         callbackClaim: {
@@ -563,6 +598,7 @@ async function acceptExecutionCallbackWithOptions(
         attemptId: true,
         externalRunId: true,
         cancellationRequest: { select: { id: true } },
+        capabilityId: true,
       },
     });
 
@@ -574,6 +610,7 @@ async function acceptExecutionCallbackWithOptions(
     });
     const retryScheduled =
       !execution.cancellationRequest &&
+      execution.capabilityId !== 'repository.analyze.v1' &&
       shouldScheduleRetry(result, attempt.number);
     const jobStatus = retryScheduled
       ? JobStatus.QUEUED

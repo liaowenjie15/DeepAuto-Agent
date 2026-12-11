@@ -21,6 +21,7 @@ enum InvocationAnchor {
 
 enum LarkDeliveryState {
   PENDING
+  SKIPPED
   CLAIMED
   SENT
   UNKNOWN
@@ -30,6 +31,7 @@ enum LarkProcessingState {
   QUEUED
   CLAIMED
   WAITING_PR
+  WAITING_ANALYSIS
   COMPLETED
   FAILED
   UNKNOWN
@@ -38,6 +40,18 @@ enum LarkProcessingState {
 enum LarkChatType {
   P2P
   GROUP
+}
+
+enum LarkMessageKind {
+  CHAT
+  GITHUB_AUTOMATION
+  TASK_CONTROL
+  PLAN_EXECUTION
+  CONVERSATION
+  PLAN_CONTROL
+  REPOSITORY_ANALYSIS
+  ATTACHMENT
+  ARTIFACT_CONTROL
 }
 
 enum LarkToolOperationState {
@@ -84,6 +98,26 @@ enum MemberRole {
 enum CredentialProvider {
   LARK_USER
   GITHUB_INSTALLATION
+}
+
+enum GitHubRepositoryPermission {
+  WRITE
+  MAINTAIN
+  ADMIN
+}
+
+enum GitHubAuthorizationSource {
+  FEISHU_OAUTH
+  GITHUB_WEBHOOK
+}
+
+enum GitHubAutomationTargetKind {
+  PULL_REQUEST
+  NEW_PULL_REQUEST
+}
+
+enum GitHubAutomationRequestState {
+  QUEUED
 }
 
 enum ExecutionStatus {
@@ -152,6 +186,53 @@ model Workspace {
   repositories WorkspaceRepository[]
 }
 
+enum LarkNotificationState {
+  PENDING
+  CLAIMED
+  SENT
+  UNKNOWN
+  SKIPPED
+}
+
+model ExecutionProgress {
+  id String @id @default(cuid())
+  executionId String
+  attemptId String
+  sequence Int
+  phase String
+  receivedAt DateTime @default(now())
+  execution Execution @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  @@unique([executionId, sequence])
+  @@index([executionId, receivedAt])
+}
+
+model LarkNotification {
+  id String @id @default(cuid())
+  messageId String
+  workspaceId String
+  kind String
+  version String
+  state LarkNotificationState @default(PENDING)
+  createdAt DateTime @default(now())
+  claimedAt DateTime?
+  sentAt DateTime?
+  providerMessageId String?
+  message LarkMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  @@unique([messageId, kind, version])
+  @@index([workspaceId, state, createdAt])
+  @@index([messageId, createdAt])
+}
+
+model LarkProgressPreference {
+  id String @id @default(cuid())
+  workspaceId String
+  actorId String
+  conversationKey String
+  enabled Boolean @default(true)
+  updatedAt DateTime @updatedAt
+  @@unique([workspaceId, actorId, conversationKey])
+}
+
 model WorkspaceMember {
   id           String     @id @default(cuid())
   workspaceId  String
@@ -164,12 +245,70 @@ model WorkspaceMember {
   workspace    Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   larkConnections LarkUserConnection[]
   larkOAuthStates LarkOAuthState[]
+  githubOAuthStates GitHubOAuthState[]
+  githubIdentityBinding GitHubIdentityBinding?
+  githubAuthorizationSnapshots GitHubAuthorizationSnapshot[]
+  githubAutomationRequests GitHubAutomationRequest[]
   larkWriteConfirmations LarkWriteConfirmation[]
   prReviewExecutions PrReviewExecution[]
 
   @@unique([id, workspaceId])
   @@unique([workspaceId, larkOpenId])
   @@unique([workspaceId, githubUserId])
+}
+
+model GitHubOAuthState {
+  stateHash          String   @id
+  workspaceId        String
+  actorId            String
+  expectedLarkOpenId String
+  expiresAt          DateTime
+  usedAt             DateTime?
+  createdAt          DateTime @default(now())
+  member             WorkspaceMember @relation(fields: [actorId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+
+  @@index([expiresAt])
+}
+
+model GitHubIdentityBinding {
+  id           String   @id @default(cuid())
+  workspaceId  String
+  actorId      String
+  githubUserId String
+  githubLogin  String
+  version      Int      @default(1)
+  invalidatedAt DateTime?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  member       WorkspaceMember @relation(fields: [actorId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  authorizationSnapshots GitHubAuthorizationSnapshot[]
+
+  @@unique([actorId, workspaceId])
+  @@unique([workspaceId, githubUserId])
+  @@index([workspaceId, githubUserId, invalidatedAt])
+}
+
+model GitHubAuthorizationSnapshot {
+  id                    String                   @id @default(cuid())
+  workspaceId           String
+  actorId               String
+  githubIdentityBindingId String?
+  bindingVersion        Int?
+  source                GitHubAuthorizationSource @default(FEISHU_OAUTH)
+  githubUserId          String
+  githubLogin           String
+  repository            String
+  repositoryId          String
+  permission            GitHubRepositoryPermission
+  checkedAt             DateTime
+  expiresAt             DateTime
+  createdAt             DateTime                 @default(now())
+  member                WorkspaceMember          @relation(fields: [actorId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  binding               GitHubIdentityBinding?   @relation(fields: [githubIdentityBindingId], references: [id], onDelete: Restrict)
+  automationRequests    GitHubAutomationRequest[]
+
+  @@index([workspaceId, actorId, repositoryId, expiresAt])
+  @@index([githubIdentityBindingId, createdAt])
 }
 
 model LarkOAuthState {
@@ -291,6 +430,7 @@ model Invocation {
   createdAt       DateTime         @default(now())
   job             Job?
   larkMessage     LarkMessage?
+  githubAutomationRequest GitHubAutomationRequest?
   larkToolOperations LarkToolOperation[]
 
   @@unique([source, sourceEventId], map: "invocations_source_event_id_key")
@@ -323,6 +463,8 @@ model LarkMessage {
   messageId          String
   senderOpenId       String
   chatType           LarkChatType
+  kind               LarkMessageKind @default(CHAT)
+  publicTaskId       String @unique @default(dbgenerated("('T_' || replace(gen_random_uuid()::text, '-', ''))"))
   acknowledgement    LarkDeliveryState @default(PENDING)
   acknowledgementAt  DateTime?
   finalReply         LarkDeliveryState @default(PENDING)
@@ -332,13 +474,78 @@ model LarkMessage {
   processingState    LarkProcessingState @default(QUEUED)
   processingStartedAt DateTime?
   processingFinishedAt DateTime?
+  cancelledAt        DateTime?
   createdAt          DateTime @default(now())
   invocation         Invocation        @relation(fields: [invocationId], references: [id], onDelete: Cascade)
+  inboundAttachments InboundAttachment[]
+  attachmentTurn     AttachmentTurn?
+  taskArtifacts      TaskArtifact[]
+  artifactDelivery   ArtifactDelivery?
+  taskControl        TaskControlRequest?
+  githubAutomationRequest GitHubAutomationRequest?
+  notifications      LarkNotification[]
+  progressScannedAt   DateTime @default(now())
+  contextSource      String @default("UNCLASSIFIED")
+  ingressSequence    BigInt @unique @default(autoincrement())
 
   @@unique([appId, tenantKey, messageId])
   @@index([appId, tenantKey, chatId])
   @@index([processingState, processingStartedAt])
   @@index([processingState, createdAt])
+  @@index([appId, tenantKey, kind, processingState, createdAt])
+  @@index([progressScannedAt, id])
+}
+
+// A durable Stage 2 admission record. Later execution stages consume this
+// immutable target rather than reparsing free-form message text.
+model GitHubAutomationRequest {
+  id                       String                       @id @default(cuid())
+  invocationId             String                       @unique
+  larkMessageId            String?                      @unique
+  workspaceId              String
+  actorId                  String
+  authorizationSnapshotId  String
+  repository               String
+  repositoryId             String
+  targetKind               GitHubAutomationTargetKind
+  pullRequestNumber        Int?
+  state                    GitHubAutomationRequestState @default(QUEUED)
+  createdAt                DateTime                     @default(now())
+  invocation               Invocation                   @relation(fields: [invocationId], references: [id], onDelete: Cascade)
+  larkMessage              LarkMessage?                 @relation(fields: [larkMessageId], references: [id], onDelete: Cascade)
+  member                   WorkspaceMember               @relation(fields: [actorId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  authorizationSnapshot    GitHubAuthorizationSnapshot   @relation(fields: [authorizationSnapshotId], references: [id], onDelete: Restrict)
+
+  @@index([workspaceId, actorId, state, createdAt])
+  @@index([repositoryId, targetKind, createdAt])
+}
+
+// Target, cancellation intent, audit, and encrypted reply commit together.
+// Delivery uses LarkMessage.finalReply and never replays this request.
+model TaskControlRequest {
+  id                  String @id @default(cuid())
+  messageId           String @unique
+  workspaceId         String
+  actorId             String
+  action              String
+  scope               String
+  publicTaskId        String?
+  page                Int @default(1)
+  notificationMode    String?
+  publicPlanId        String?
+  resultEncrypted     String?
+  receiptState        LarkDeliveryState @default(PENDING)
+  receiptClaimedAt    DateTime?
+  receiptMessageId    String?
+  targetTaskId        String?
+  targetAttemptNumber Int?
+  outcome             String?
+  createdAt           DateTime @default(now())
+  finishedAt          DateTime?
+  message             LarkMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, actorId, createdAt])
+  @@index([action, createdAt])
 }
 
 model Job {
@@ -357,9 +564,68 @@ model Job {
   invocation           Invocation @relation(fields: [invocationId], references: [id], onDelete: Cascade)
   attempts             JobAttempt[]
   outboxEvents         OutboxEvent[]
+  planConfirmation     PlanConfirmation?
+  repositoryAnalysis   RepositoryAnalysis?
 
   @@index([conversationKey, status])
   @@index([capabilityId])
+}
+
+model ConversationContext {
+  id String @id @default(cuid())
+  workspaceId String
+  appId String
+  tenantKey String
+  actorId String
+  senderOpenId String
+  conversationKey String
+  policyVersion String
+  version Int @default(0)
+  phase String @default("DISCUSSING")
+  stateEncrypted String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  plans ConversationPlan[]
+  @@unique([workspaceId, appId, tenantKey, actorId, conversationKey], map: "conversation_context_scope_key")
+}
+
+model ConversationPlan {
+  id String @id @default(cuid())
+  publicId String @unique @default(dbgenerated("('P_' || replace(gen_random_uuid()::text, '-', ''))"))
+  contextId String
+  version Int
+  sourceInvocationId String @unique
+  source String @default("WORK_STATE")
+  state String @default("AWAITING_EXECUTION")
+  repositoryId String
+  repository String
+  baseRef String
+  baseSha String
+  allowedAction String @default("repository.change-pr.v1")
+  risk String @default("high")
+  policyVersion String
+  contentEncrypted String
+  contentHash String
+  scopeHash String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  context ConversationContext @relation(fields: [contextId], references: [id], onDelete: Cascade)
+  confirmation PlanConfirmation?
+  @@unique([contextId, version])
+}
+
+model PlanConfirmation {
+  id String @id @default(cuid())
+  planId String @unique
+  confirmationInvocationId String @unique
+  jobId String @unique
+  actorId String
+  contentHash String
+  scopeHash String
+  executionInstructionEncrypted String
+  consumedAt DateTime @default(now())
+  plan ConversationPlan @relation(fields: [planId], references: [id], onDelete: Restrict)
+  job Job @relation(fields: [jobId], references: [id], onDelete: Restrict)
 }
 
 model JobAttempt {
@@ -408,6 +674,9 @@ model Execution {
   artifacts       ExecutionArtifact[]
   callbackClaim   ExecutionCallbackClaim?
   cancellationRequest ExecutionCancellationRequest?
+  progress          ExecutionProgress[]
+  remoteObservedAt DateTime?
+  remoteActive Boolean @default(false)
 
   @@index([status, startedAt])
   @@index([bootstrapExpiresAt])
@@ -505,4 +774,169 @@ model AuditEvent {
 
   @@index([workspaceId, createdAt])
   @@index([jobId, createdAt])
+}
+
+// Report/checkpoint content is encrypted separately from generic artifacts.
+model RepositoryAnalysis {
+  id                  String @id @default(cuid())
+  publicId            String @unique @default(dbgenerated("('A_' || replace(gen_random_uuid()::text, '-', ''))"))
+  jobId               String @unique
+  workspaceId         String
+  actorId             String
+  appId               String
+  tenantKey           String
+  senderOpenId        String
+  conversationKey     String
+  repositoryId        String
+  repository          String
+  fixedCommit         String
+  policyVersion       String
+  budgetHash          String
+  budget              Json
+  requestEncrypted    String
+  reportEncrypted     String?
+  viewEncrypted       String?
+  receiptState        LarkDeliveryState @default(PENDING)
+  receiptClaimedAt    DateTime?
+  checkpointEncrypted String?
+  resultStatus        String?
+  parentId            String? @unique
+  rootId              String
+  segment             Int @default(1)
+  inputReserved       Int @default(0)
+  outputReserved      Int @default(0)
+  modelCalls          Int @default(0)
+  softLimitReached    Boolean @default(false)
+  startedAt           DateTime?
+  createdAt           DateTime @default(now())
+  finishedAt          DateTime?
+  job                 Job @relation(fields: [jobId], references: [id], onDelete: Restrict)
+  reservations        AnalysisModelReservation[]
+
+  @@index([workspaceId, actorId, conversationKey, createdAt])
+  @@index([rootId])
+}
+
+// Failed or ambiguous requests retain their reservation; no blind retry credit.
+model AnalysisModelReservation {
+  id           String @id @default(cuid())
+  analysisId   String
+  inputTokens  Int
+  outputTokens Int
+  settledAt    DateTime?
+  createdAt    DateTime @default(now())
+  analysis     RepositoryAnalysis @relation(fields: [analysisId], references: [id], onDelete: Restrict)
+}
+
+
+// Immutable attachment identity; provider references and content never live in Invocation text.
+model InboundAttachment {
+  id String @id @default(cuid())
+  publicId String @unique @default(dbgenerated("('F_' || replace(gen_random_uuid()::text, '-', ''))"))
+  messageId String
+  workspaceId String
+  actorId String
+  index Int
+  kind String
+  referenceEncrypted String
+  state String @default("PENDING")
+  claimGeneration Int @default(0)
+  claimedAt DateTime?
+  objectKey String? @unique
+  detectedType String?
+  size Int?
+  sha256 String?
+  held Boolean @default(false)
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+  deletedAt DateTime?
+  message LarkMessage @relation(fields: [messageId], references: [id], onDelete: Restrict)
+  @@unique([messageId, index])
+  @@index([workspaceId, actorId, createdAt])
+  @@index([state, expiresAt])
+}
+
+model AttachmentTurn {
+  id String @id @default(cuid())
+  messageId String @unique
+  sourceMessageId String
+  attachmentIds Json @default("[]")
+  state String @default("CLAIMED")
+  claimedAt DateTime @default(now())
+  finishedAt DateTime?
+  message LarkMessage @relation(fields: [messageId], references: [id], onDelete: Restrict)
+}
+
+// Body is an encrypted immutable object. Public numbers never authorize reads.
+model TaskArtifact {
+  id String @id @default(cuid())
+  publicId String @unique @default(dbgenerated("('AR_' || replace(gen_random_uuid()::text, '-', ''))"))
+  messageId String
+  workspaceId String
+  actorId String
+  repositoryId String
+  sourceAnalysisId String?
+  jobId String?
+  attemptId String?
+  producerKey String @unique
+  name String
+  mediaType String
+  objectKey String @unique
+  size Int
+  sha256 String
+  state String @default("READY")
+  held Boolean @default(false)
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+  deletedAt DateTime?
+  message LarkMessage @relation(fields: [messageId], references: [id], onDelete: Restrict)
+  deliveries ArtifactDelivery[]
+  @@index([workspaceId, actorId, createdAt])
+  @@index([state, expiresAt])
+}
+
+// Upload and send are different effects. UNKNOWN is never automatically replayed.
+model ArtifactDelivery {
+  id String @id @default(cuid())
+  messageId String @unique
+  artifactId String
+  workspaceId String
+  actorId String
+  uploadState LarkDeliveryState @default(PENDING)
+  uploadClaimedAt DateTime?
+  providerKeyEncrypted String?
+  sendState LarkDeliveryState @default(PENDING)
+  sendClaimedAt DateTime?
+  providerMessageId String?
+  createdAt DateTime @default(now())
+  message LarkMessage @relation(fields: [messageId], references: [id], onDelete: Restrict)
+  artifact TaskArtifact @relation(fields: [artifactId], references: [id], onDelete: Restrict)
+  @@index([workspaceId, uploadState, sendState, createdAt])
+}
+
+model ArtifactTransferSession {
+  id String @id @default(cuid())
+  executionId String
+  attemptId String
+  workspaceId String
+  actorId String
+  messageId String
+  slot Int
+  tokenHash String @unique
+  manifest Json
+  state String @default("PENDING")
+  expiresAt DateTime
+  usedAt DateTime?
+  createdAt DateTime @default(now())
+  @@unique([executionId, slot])
+  @@index([workspaceId, state, expiresAt])
+}
+
+// Workspace-wide hold is the conservative first version. Changes take the same
+// workspace lock as cleanup; no arbitrary public hold/clear endpoint exists.
+model AttachmentRetentionPolicy {
+  workspaceId String @id
+  hold Boolean @default(true)
+  version Int @default(1)
+  updatedAt DateTime @updatedAt
 }

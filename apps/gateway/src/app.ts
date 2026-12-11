@@ -1,13 +1,18 @@
+import { mountArtifactRoutes, type ArtifactGatewayConfiguration } from './artifact-routes';
+import { admitGitHubAutomationComment } from './github-automation-ingress';
 import {
   executionEventSchema,
+  executionProgressRequestSchema,
   executionResultSchema,
   prReviewResultSchema,
 } from '@deepauto/contracts';
 import {
   acceptExecutionCallbackByExecutionId,
+  acceptExecutionProgress,
   acceptPrReviewCallback,
   bindExecutionToExternalRun,
   consumeExecutionBootstrapCapability,
+  consumeGitHubOAuthState,
   consumeLarkOAuthState,
   consumePrReviewBootstrap,
   type ExecutionBootstrap,
@@ -17,6 +22,7 @@ import {
   getActivePrReviewRun,
   type LarkTokenCipher,
   type PrismaClient,
+  saveGitHubIdentityBinding,
   saveLarkUserConnection,
 } from '@deepauto/db';
 import {
@@ -25,13 +31,18 @@ import {
   type GitHubActionsOidcTokenVerifier,
   type GitHubActionsOidcTrustPolicy,
   type GitHubIssueCommentPublisher,
+  type GitHubOAuthProvider,
   type GitHubPullRequestInspector,
   type GitHubPullRequestReviewReader,
+  type GitHubRepositoryPermissionReader,
   getGitHubIssueCommentReceiptTarget,
+  getGitHubPullRequestReviewCommentReceiptTarget,
   isGitHubIssueCommentFromActor,
+  isGitHubPullRequestReviewCommentFromActor,
   issueExecutionProxyToken,
   issuePrReviewProxyToken,
   normalizeGitHubIssueComment,
+  normalizeGitHubPullRequestReviewComment,
   verifyExecutionProxyToken,
   verifyGitHubActionsOidcToken,
   verifyGitHubWebhookSignature,
@@ -51,6 +62,10 @@ import {
   hasGitHubExecutionControlPrefix,
   parseGitHubExecutionControlCommand,
 } from './execution-control-command';
+import {
+  type AnalysisGatewayConfiguration,
+  mountRepositoryAnalysisRoutes,
+} from './repository-analysis-routes';
 
 const executionCallbackSchema = z.object({
   attemptId: z.string().trim().min(1),
@@ -122,6 +137,7 @@ export type GatewayExecutionService = {
     prisma: PrismaClient,
     executionId: string,
     now?: Date,
+    cipher?: LarkTokenCipher,
   ) => Promise<ExecutionBootstrap | null>;
   acceptExecutionCallbackByExecutionId: (
     prisma: PrismaClient,
@@ -133,6 +149,8 @@ export type GitHubCommentReceiptPublisher = GitHubIssueCommentPublisher;
 
 export type GatewayConfiguration = {
   prisma: PrismaClient;
+  attachments?: ArtifactGatewayConfiguration;
+  repositoryAnalysis?: Omit<AnalysisGatewayConfiguration, 'prisma'>;
   githubWebhookSecret: string;
   githubWorkspaceId: string;
   githubBotMention: string;
@@ -140,6 +158,7 @@ export type GatewayConfiguration = {
   githubPullRequestInspector?: GitHubPullRequestInspector;
   githubPullRequestReviewReader?: GitHubPullRequestReviewReader;
   githubActions?: GitHubActionsGatewayConfiguration;
+  executionProgressEnabled?: boolean;
   githubReviewActions?: GitHubActionsGatewayConfiguration;
   githubReviewReadTokenProvider?: {
     issue(repository: string): Promise<{ token: string; expiresAt: Date }>;
@@ -149,6 +168,14 @@ export type GatewayConfiguration = {
   pilotAdmission?: PilotAdmissionProvider;
   executionService?: GatewayExecutionService;
   now?: () => Date;
+  githubAutomation?: {
+    repository: string;
+    repositoryId: string;
+    permissionReader: GitHubRepositoryPermissionReader;
+  };
+  githubOAuth?: {
+    provider: GitHubOAuthProvider;
+  };
   larkOAuth?: {
     tenantKey: string;
     appId: string;
@@ -219,6 +246,13 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     ? configuredCodexProxy(configuration.codexProxy)
     : undefined;
 
+  if (configuration.attachments) mountArtifactRoutes(app, configuration.prisma, configuration.attachments);
+  if (configuration.repositoryAnalysis)
+    mountRepositoryAnalysisRoutes(app, {
+      ...configuration.repositoryAnalysis,
+      prisma: configuration.prisma,
+    });
+
   app.get('/healthz', (context) => context.json({ status: 'ok' }));
 
   app.get('/callback', async (context) => {
@@ -269,6 +303,51 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     }
   });
 
+  app.get('/github/oauth/callback', async (context) => {
+    if (!configuration.githubOAuth) return context.notFound();
+    const code = context.req.query('code');
+    const state = context.req.query('state');
+    if (!code || code.length > 256 || !state || state.length > 128) {
+      return context.text(
+        'GitHub authorization failed. Return to Feishu and retry.',
+        400,
+      );
+    }
+    try {
+      const claimed = await consumeGitHubOAuthState(
+        configuration.prisma,
+        state,
+        configuration.now?.(),
+      );
+      if (!claimed) {
+        return context.text(
+          'GitHub authorization failed. Return to Feishu and retry.',
+          400,
+        );
+      }
+      const identity =
+        await configuration.githubOAuth.provider.completeAuthorization(code);
+      const saved = await saveGitHubIdentityBinding(configuration.prisma, {
+        state: claimed,
+        githubUserId: identity.userId,
+        githubLogin: identity.login,
+        now: configuration.now?.(),
+      });
+      if (!saved) {
+        return context.text(
+          'GitHub authorization failed. Return to Feishu and retry.',
+          400,
+        );
+      }
+      return context.text('GitHub authorization completed. Return to Feishu.');
+    } catch {
+      return context.text(
+        'GitHub authorization failed. Return to Feishu and retry.',
+        400,
+      );
+    }
+  });
+
   app.post('/github/webhooks', async (context) => {
     const rawBody = await context.req.text();
     if (
@@ -281,7 +360,11 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       return context.json({ error: 'invalid signature' }, 401);
     }
 
-    if (context.req.header('x-github-event') !== 'issue_comment') {
+    const githubEvent = context.req.header('x-github-event');
+    if (
+      githubEvent !== 'issue_comment' &&
+      githubEvent !== 'pull_request_review_comment'
+    ) {
       return context.json({ status: 'ignored' }, 202);
     }
 
@@ -294,28 +377,42 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
 
     const deliveryId = context.req.header('x-github-delivery');
     if (!deliveryId) return context.json({ error: 'missing delivery ID' }, 400);
-    if (
-      configuration.githubBotUserId &&
-      isGitHubIssueCommentFromActor(payload, configuration.githubBotUserId)
-    ) {
-      return context.json({ status: 'ignored' }, 202);
-    }
+    const isBotComment = configuration.githubBotUserId
+      ? githubEvent === 'issue_comment'
+        ? isGitHubIssueCommentFromActor(payload, configuration.githubBotUserId)
+        : isGitHubPullRequestReviewCommentFromActor(
+            payload,
+            configuration.githubBotUserId,
+          )
+      : false;
+    if (isBotComment) return context.json({ status: 'ignored' }, 202);
 
-    const invocation = normalizeGitHubIssueComment(payload, {
+    const normalizationInput = {
       workspaceId: configuration.githubWorkspaceId,
       deliveryId,
       receivedAt: new Date().toISOString(),
       botMention: configuration.githubBotMention,
-    });
-    if (invocation && isPrReviewCommand(invocation.instruction)) {
-      const target = getGitHubIssueCommentReceiptTarget(payload);
+    };
+    const invocation =
+      githubEvent === 'issue_comment'
+        ? normalizeGitHubIssueComment(payload, normalizationInput)
+        : normalizeGitHubPullRequestReviewComment(payload, normalizationInput);
+    const receiptTarget =
+      githubEvent === 'issue_comment'
+        ? getGitHubIssueCommentReceiptTarget(payload)
+        : getGitHubPullRequestReviewCommentReceiptTarget(payload);
+    if (
+      !configuration.githubAutomation &&
+      invocation &&
+      isPrReviewCommand(invocation.instruction)
+    ) {
       const result = await dispatchPrReviewInvocation(
         configuration.prisma,
         invocation,
-        target
+        receiptTarget
           ? {
-              repository: target.repository,
-              pullRequestNumber: target.issueNumber,
+              repository: receiptTarget.repository,
+              pullRequestNumber: receiptTarget.issueNumber,
             }
           : null,
         configuration.githubPullRequestReviewReader,
@@ -354,21 +451,41 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       }
 
       const receipt = executionControlReceipt(result.result);
-      const target = getGitHubIssueCommentReceiptTarget(payload);
-      if (target && configuration.githubCommentReceiptPublisher) {
+      if (receiptTarget && configuration.githubCommentReceiptPublisher) {
         await configuration.githubCommentReceiptPublisher.publish({
-          ...target,
+          ...receiptTarget,
           body: `${receipt}\n\n${deepAutoReceiptMarker}`,
         });
       }
       return context.json({ status: 'controlled', receipt }, 202);
     }
 
+    if (configuration.githubAutomation) {
+      const automation = await admitGitHubAutomationComment(
+        configuration.prisma,
+        invocation,
+        receiptTarget,
+        {
+          workspaceId: configuration.githubWorkspaceId,
+          repository: configuration.githubAutomation.repository,
+          repositoryId: configuration.githubAutomation.repositoryId,
+          permissionReader: configuration.githubAutomation.permissionReader,
+          pullRequestInspector: configuration.githubPullRequestInspector,
+          receiptPublisher: configuration.githubCommentReceiptPublisher,
+        },
+      );
+      if (automation) {
+        return context.json(
+          automation,
+          automation.status === 'unauthorized' ? 403 : 202,
+        );
+      }
+    }
+
     const pullRequestAdmission =
-      invocation?.anchor === 'pull-request'
+      invocation?.anchor === 'pull-request' || invocation?.anchor === 'comment'
         ? async () => {
-            const target = getGitHubIssueCommentReceiptTarget(payload);
-            if (!target || !configuration.githubPullRequestInspector) {
+            if (!receiptTarget || !configuration.githubPullRequestInspector) {
               return {
                 accepted: false as const,
                 reason: 'pull_request_inspection_unavailable',
@@ -377,8 +494,8 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
             try {
               const pullRequest =
                 await configuration.githubPullRequestInspector.inspect({
-                  repository: target.repository,
-                  pullRequestNumber: target.issueNumber,
+                  repository: receiptTarget.repository,
+                  pullRequestNumber: receiptTarget.issueNumber,
                 });
               return pullRequest.isFork
                 ? {
@@ -403,6 +520,78 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     );
     return context.json(result, result.status === 'unauthorized' ? 403 : 202);
   });
+
+  app.post(
+    '/github/actions/executions/:executionId/progress',
+    async (context) => {
+      if (
+        !configuration.executionProgressEnabled ||
+        !configuration.githubActions
+      )
+        return context.notFound();
+      const claims = await verifyActionsRequest(
+        context.req.header('authorization'),
+        {
+          ...configuration.githubActions,
+          oidcTrustPolicy: {
+            ...configuration.githubActions.oidcTrustPolicy,
+            audience: 'deepauto-execution-progress-v1',
+          },
+        },
+      );
+      if (!claims) return context.json({ error: 'unauthorized' }, 401);
+      const length = context.req.header('content-length');
+      if (length && (!/^\d+$/.test(length) || Number(length) > 1024))
+        return context.json({ error: 'invalid payload' }, 413);
+      const reader = context.req.raw.body?.getReader();
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      if (reader) {
+        try {
+          while (true) {
+            const part = await reader.read();
+            if (part.done) break;
+            size += part.value.byteLength;
+            if (size > 1024) {
+              await reader.cancel();
+              return context.json({ error: 'invalid payload' }, 413);
+            }
+            chunks.push(part.value);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      }
+      const bytes = new Uint8Array(size);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      const raw = new TextDecoder().decode(bytes);
+      let data: unknown;
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        return context.json({ error: 'invalid payload' }, 400);
+      }
+      const request = executionProgressRequestSchema.safeParse(data);
+      if (!request.success)
+        return context.json({ error: 'invalid payload' }, 400);
+      const result = await acceptExecutionProgress(configuration.prisma, {
+        executionId: context.req.param('executionId'),
+        externalRunId: BigInt(claims.run_id),
+        externalRunAttempt: claims.run_attempt,
+        request: request.data,
+        now: configuration.now?.(),
+        repositoryId: configuration.githubActions.oidcTrustPolicy.repositoryId,
+      });
+      return context.json(
+        { status: result },
+        result === 'rejected' ? 409 : 202,
+      );
+    },
+  );
 
   app.post(
     '/github/actions/executions/:executionId/bootstrap',
@@ -443,6 +632,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         configuration.prisma,
         context.req.param('executionId'),
         configuration.now?.(),
+        configuration.larkOAuth?.cipher,
       );
       if (!bootstrap)
         return context.json({ error: 'execution is unavailable' }, 404);
@@ -483,6 +673,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         configuration.prisma,
         executionId,
         now,
+        configuration.larkOAuth?.cipher,
       );
       if (!bootstrap)
         return context.json({ error: 'execution is unavailable' }, 404);
@@ -688,6 +879,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
           configuration.prisma,
           claims.execution_id,
           now,
+          configuration.larkOAuth?.cipher,
         ),
       );
     } catch {

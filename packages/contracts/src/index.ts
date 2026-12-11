@@ -5,7 +5,11 @@ import {
 } from './code-task-validation';
 
 export * from './capability-registry';
+export * from './repository-analysis';
+export * from './attachments';
 export * from './code-task-validation';
+export * from './execution-progress';
+export * from './conversation-context';
 export * from './pr-review';
 
 export const invocationSchema = z.object({

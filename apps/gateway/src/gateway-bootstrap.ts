@@ -9,7 +9,10 @@ import {
   createGitHubAppIssueCommentPublisher,
   createGitHubAppPullRequestInspector,
   createGitHubAppPullRequestReviewReader,
+  createGitHubAppRepositoryPermissionReader,
+  createGitHubAppWorkflowController,
   createGitHubInstallationAccessToken,
+  createGitHubOAuthProvider,
   type GitHubAppCredentials,
 } from '@deepauto/github';
 import { createFeishuClient, createLarkOAuthProvider } from '@deepauto/lark';
@@ -35,6 +38,9 @@ const optionalUrl = z.preprocess(
   z.url().optional(),
 );
 
+const firstPhaseAutomationRepository = 'liaowenjie15/DeepAuto-Agent';
+const firstPhaseAutomationRepositoryId = '1423344804';
+
 const gatewayConfigurationSchema = z.object({
   DATABASE_URL: z.url(),
   REDIS_URL: optionalUrl,
@@ -48,12 +54,33 @@ const gatewayConfigurationSchema = z.object({
   GITHUB_APP_PRIVATE_KEY: optionalText.transform((value) =>
     value?.replace(/\\n/g, '\n'),
   ),
+  DEEPAUTO_GITHUB_REPOSITORY: optionalText,
+  DEEPAUTO_GITHUB_REPOSITORY_ID: optionalText,
+  DEEPAUTO_GITHUB_AUTOMATION_ENABLED: z
+    .enum(['true', 'false'])
+    .default('false'),
+  DEEPAUTO_GITHUB_AUTOMATION_REPOSITORY: optionalText,
+  DEEPAUTO_GITHUB_AUTOMATION_REPOSITORY_ID: optionalText,
+  GITHUB_OAUTH_CLIENT_ID: optionalText,
+  GITHUB_OAUTH_CLIENT_SECRET: optionalText,
+  GITHUB_OAUTH_CALLBACK_URL: optionalUrl,
+  DEEPAUTO_GITHUB_OAUTH_LOOPBACK_ENABLED: z
+    .enum(['true', 'false'])
+    .default('false'),
   LARK_APP_ID: optionalText,
   LARK_APP_SECRET: optionalText,
   LARK_TENANT_KEY: optionalText,
   LARK_BOT_OPEN_ID: optionalText,
   LARK_WORKSPACE_ID: optionalText,
   LARK_ALLOWED_GROUP_CHAT_IDS: optionalText,
+  LARK_TASK_CONTROL_ENABLED: z.enum(['true', 'false']).default('false'),
+  LARK_CONVERSATION_ENABLED: z.enum(['true', 'false']).default('false'),
+  LARK_ATTACHMENTS_ENABLED: z.enum(['true', 'false']).default('false'),
+  DEEPAUTO_ARTIFACT_STORAGE_ROOT: optionalText.default('/var/lib/deepauto/artifacts'),
+  LARK_REPOSITORY_ANALYSIS_ENABLED: z.enum(['true', 'false']).default('false'),
+  DEEPAUTO_EXECUTION_PROGRESS_ENABLED: z
+    .enum(['true', 'false'])
+    .default('false'),
   LARK_OAUTH_REDIRECT_URI: optionalText,
   LARK_TOKEN_ENCRYPTION_KEY: optionalText,
   DEEPAUTO_GATEWAY_HOST: optionalText.default('127.0.0.1'),
@@ -84,6 +111,15 @@ type ParsedGatewayEnvironment = z.infer<typeof gatewayConfigurationSchema>;
 export type GatewayRuntimeConfiguration = {
   host: string;
   port: number;
+  githubAutomation?: {
+    repository: string;
+    repositoryId: string;
+    oauth: {
+      clientId: string;
+      clientSecret: string;
+      callbackUrl: string;
+    };
+  };
   appConfiguration: GatewayConfiguration;
   lark?: {
     appId: string;
@@ -92,6 +128,10 @@ export type GatewayRuntimeConfiguration = {
     workspaceId: string;
     botOpenId: string;
     allowedGroupChatIds: string[];
+    taskControlEnabled?: boolean;
+    conversationEnabled?: boolean;
+    attachmentsEnabled?: boolean;
+    attachmentCipher?: import('@deepauto/db').LarkTokenCipher;
     redisUrl: string;
   };
 };
@@ -145,6 +185,70 @@ function parseCodexProxyConfiguration(environment: ParsedGatewayEnvironment) {
     sessionTokenSecret: environment.DEEPAUTO_CODEX_SESSION_TOKEN_SECRET,
   });
   return configuration;
+}
+
+function parseGitHubAutomationConfiguration(
+  environment: ParsedGatewayEnvironment,
+  appCredentials: GitHubAppCredentials | undefined,
+) {
+  const target = requireCompleteGroup({
+    repository: environment.DEEPAUTO_GITHUB_AUTOMATION_REPOSITORY,
+    repositoryId: environment.DEEPAUTO_GITHUB_AUTOMATION_REPOSITORY_ID,
+  });
+  const oauth = requireCompleteGroup({
+    clientId: environment.GITHUB_OAUTH_CLIENT_ID,
+    clientSecret: environment.GITHUB_OAUTH_CLIENT_SECRET,
+    callbackUrl: environment.GITHUB_OAUTH_CALLBACK_URL,
+  });
+
+  if (environment.DEEPAUTO_GITHUB_AUTOMATION_ENABLED === 'false') {
+    return undefined;
+  }
+  if (
+    !target ||
+    !oauth ||
+    !appCredentials ||
+    !environment.GITHUB_BOT_USER_ID ||
+    !environment.GITHUB_BOT_LOGIN ||
+    target.repository !== firstPhaseAutomationRepository ||
+    target.repositoryId !== firstPhaseAutomationRepositoryId ||
+    (environment.DEEPAUTO_GITHUB_REPOSITORY &&
+      environment.DEEPAUTO_GITHUB_REPOSITORY !== target.repository) ||
+    (environment.DEEPAUTO_GITHUB_REPOSITORY_ID &&
+      environment.DEEPAUTO_GITHUB_REPOSITORY_ID !== target.repositoryId)
+  ) {
+    throw new Error('Gateway GitHub automation configuration is invalid');
+  }
+
+  const callbackUrl = new URL(oauth.callbackUrl);
+  const hasSafeCallbackShape =
+    callbackUrl.pathname === '/github/oauth/callback' &&
+    !callbackUrl.search &&
+    !callbackUrl.hash &&
+    !callbackUrl.username &&
+    !callbackUrl.password;
+  const hasPublicHttpsCallback =
+    callbackUrl.protocol === 'https:' &&
+    callbackUrl.hostname !== 'localhost' &&
+    callbackUrl.hostname !== '127.0.0.1';
+  const hasExplicitLoopbackCallback =
+    environment.DEEPAUTO_GITHUB_OAUTH_LOOPBACK_ENABLED === 'true' &&
+    callbackUrl.protocol === 'http:' &&
+    callbackUrl.hostname === '127.0.0.1' &&
+    Number(callbackUrl.port || 80) === environment.DEEPAUTO_GATEWAY_PORT;
+
+  if (
+    !hasSafeCallbackShape ||
+    (!hasPublicHttpsCallback && !hasExplicitLoopbackCallback)
+  ) {
+    throw new Error('Gateway GitHub automation configuration is invalid');
+  }
+
+  return {
+    repository: target.repository,
+    repositoryId: target.repositoryId,
+    oauth,
+  };
 }
 
 function pilotConfiguration(
@@ -216,6 +320,10 @@ export function parseGatewayConfiguration(
       throw new Error('Gateway review workflow OIDC policy is invalid');
     }
     const codexProxy = parseCodexProxyConfiguration(parsed.data);
+    const githubAutomation = parseGitHubAutomationConfiguration(
+      parsed.data,
+      githubAppCredentials,
+    );
     const lark = requireCompleteGroup({
       appId: parsed.data.LARK_APP_ID,
       appSecret: parsed.data.LARK_APP_SECRET,
@@ -225,6 +333,14 @@ export function parseGatewayConfiguration(
       redirectUri: parsed.data.LARK_OAUTH_REDIRECT_URI,
       encryptionKey: parsed.data.LARK_TOKEN_ENCRYPTION_KEY,
     });
+    if (
+      parsed.data.LARK_REPOSITORY_ANALYSIS_ENABLED === 'true' &&
+      (!githubActions || !githubAppCredentials || !lark || !codexProxy)
+    )
+      throw new Error(
+        'Gateway repository analysis configuration is incomplete',
+      );
+    if (parsed.data.LARK_ATTACHMENTS_ENABLED === 'true' && (!lark || !githubActions || !githubAppCredentials || !codexProxy)) throw new Error('Gateway attachment configuration is incomplete');
     const redisUrl = parsed.data.REDIS_URL;
     if (lark && !redisUrl) {
       throw new Error('Gateway configuration is invalid');
@@ -251,6 +367,7 @@ export function parseGatewayConfiguration(
     return {
       host: parsed.data.DEEPAUTO_GATEWAY_HOST,
       port: parsed.data.DEEPAUTO_GATEWAY_PORT,
+      githubAutomation,
       lark:
         lark && redisUrl
           ? {
@@ -259,6 +376,12 @@ export function parseGatewayConfiguration(
               tenantKey: lark.tenantKey,
               workspaceId: lark.workspaceId,
               botOpenId: lark.botOpenId,
+              conversationEnabled:
+                parsed.data.LARK_CONVERSATION_ENABLED === 'true',
+              attachmentsEnabled: parsed.data.LARK_ATTACHMENTS_ENABLED === 'true',
+              attachmentCipher: createLarkTokenCipher(lark.encryptionKey),
+              taskControlEnabled:
+                parsed.data.LARK_TASK_CONTROL_ENABLED === 'true',
               allowedGroupChatIds: (
                 parsed.data.LARK_ALLOWED_GROUP_CHAT_IDS ?? ''
               )
@@ -269,11 +392,40 @@ export function parseGatewayConfiguration(
             }
           : undefined,
       appConfiguration: {
+        attachments: lark && githubActions && githubAppCredentials ? {
+          enabled: parsed.data.LARK_ATTACHMENTS_ENABLED === 'true', workspaceId: lark.workspaceId, appId: lark.appId, tenantKey: lark.tenantKey,
+          repositoryId: githubActions.oidcTrustPolicy.repositoryId,
+          allowedGroupChatIds: (parsed.data.LARK_ALLOWED_GROUP_CHAT_IDS ?? '').split(',').map(value => value.trim()).filter(Boolean),
+          cipher: createLarkTokenCipher(lark.encryptionKey), storageRoot: parsed.data.DEEPAUTO_ARTIFACT_STORAGE_ROOT,
+          oidcTrustPolicy: githubActions.oidcTrustPolicy, controller: createGitHubAppWorkflowController(githubAppCredentials),
+        } : undefined,
+        executionProgressEnabled:
+          parsed.data.DEEPAUTO_EXECUTION_PROGRESS_ENABLED === 'true',
         prisma: createPrismaClient(parsed.data.DATABASE_URL),
         githubWebhookSecret: parsed.data.GITHUB_WEBHOOK_SECRET,
         githubWorkspaceId: parsed.data.GITHUB_WORKSPACE_ID,
         githubBotMention: parsed.data.GITHUB_BOT_MENTION,
         githubBotUserId: parsed.data.GITHUB_BOT_USER_ID,
+        githubAutomation:
+          githubAutomation && githubAppCredentials
+            ? {
+                repository: githubAutomation.repository,
+                repositoryId: githubAutomation.repositoryId,
+                permissionReader:
+                  createGitHubAppRepositoryPermissionReader(
+                    githubAppCredentials,
+                  ),
+              }
+            : undefined,
+        githubOAuth: githubAutomation
+          ? {
+              provider: createGitHubOAuthProvider({
+                ...githubAutomation.oauth,
+                allowLoopbackCallback:
+                  parsed.data.DEEPAUTO_GITHUB_OAUTH_LOOPBACK_ENABLED === 'true',
+              }),
+            }
+          : undefined,
         githubPullRequestInspector: githubAppCredentials
           ? createGitHubAppPullRequestInspector(githubAppCredentials)
           : undefined,
@@ -282,6 +434,32 @@ export function parseGatewayConfiguration(
           : undefined,
         githubActions,
         githubReviewActions,
+        repositoryAnalysis:
+          githubActions && githubAppCredentials && lark && codexProxy
+            ? {
+                enabled:
+                  parsed.data.LARK_REPOSITORY_ANALYSIS_ENABLED === 'true',
+                cipher: createLarkTokenCipher(lark.encryptionKey),
+                oidcTrustPolicy: {
+                  ...githubActions.oidcTrustPolicy,
+                  workflowRef:
+                    githubActions.oidcTrustPolicy.workflowRef.replace(
+                      '/deepauto-execute.yml@',
+                      '/deepauto-analyze.yml@',
+                    ),
+                },
+                controller:
+                  createGitHubAppWorkflowController(githubAppCredentials),
+                issueReadToken: () =>
+                  createGitHubInstallationAccessToken(
+                    githubAppCredentials,
+                    githubActions.oidcTrustPolicy.repository,
+                    {},
+                    { contents: 'read' },
+                  ),
+                proxy: codexProxy,
+              }
+            : undefined,
         githubReviewReadTokenProvider: githubAppCredentials
           ? {
               issue: (repository) =>
@@ -312,7 +490,17 @@ export function parseGatewayConfiguration(
           : undefined,
       },
     };
-  } catch {
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      [
+        'Gateway GitHub automation configuration is invalid',
+        'Gateway review workflow OIDC policy is invalid',
+        'Gateway repository analysis configuration is incomplete',
+      ].includes(error.message)
+    ) {
+      throw error;
+    }
     throw new Error('Gateway configuration is invalid');
   }
 }
@@ -350,6 +538,15 @@ export async function startGatewayRuntime(
                 {
                   ...larkConfiguration,
                   client: createFeishuClient(larkConfiguration),
+                  githubAutomation:
+                    configuration.appConfiguration.githubAutomation &&
+                    configuration.appConfiguration.githubOAuth
+                      ? {
+                          ...configuration.appConfiguration.githubAutomation,
+                          oauthProvider:
+                            configuration.appConfiguration.githubOAuth.provider,
+                        }
+                      : undefined,
                 },
                 undefined,
                 canAccept,

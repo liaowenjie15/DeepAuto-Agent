@@ -1,11 +1,14 @@
 import {
   claimLarkDelivery,
+  claimRepositoryAnalysisReceipt, finishRepositoryAnalysisReceipt,
   claimNextLarkMessage,
   finishLarkDelivery,
   finishLarkProcessing,
   markStaleLarkDeliveriesUnknown,
   markStaleLarkMessagesUnknown,
   type PrismaClient,
+  type ConversationConfiguration,
+  analysisAAD,
 } from '@deepauto/db';
 import { createFeishuClient, type FeishuClient } from '@deepauto/lark';
 import {
@@ -14,6 +17,15 @@ import {
 } from './lark-chat-agent';
 
 export type LarkChatRuntime = { close(): Promise<void> };
+type LarkDeliveryConfiguration = {
+  allowedGroupChatIds?: readonly string[];
+  appId: string;
+  appSecret: string;
+  tenantKey: string;
+  workspaceId: string;
+  cipher: LarkChatConfiguration['cipher'];
+  conversation?: ConversationConfiguration;
+};
 
 export type LarkChatFailureCategory =
   | 'workspace_mismatch'
@@ -25,6 +37,8 @@ export type LarkChatFailureCategory =
 
 export type LarkChatRuntimeDependencies = {
   createFeishuClient: typeof createFeishuClient;
+  claimRepositoryAnalysisReceipt: typeof claimRepositoryAnalysisReceipt;
+  finishRepositoryAnalysisReceipt: typeof finishRepositoryAnalysisReceipt;
   claimLarkDelivery: typeof claimLarkDelivery;
   claimNextLarkMessage: typeof claimNextLarkMessage;
   finishLarkDelivery: typeof finishLarkDelivery;
@@ -36,6 +50,7 @@ export type LarkChatRuntimeDependencies = {
 
 const defaultDependencies: LarkChatRuntimeDependencies = {
   createFeishuClient,
+  claimRepositoryAnalysisReceipt, finishRepositoryAnalysisReceipt,
   claimLarkDelivery,
   claimNextLarkMessage,
   finishLarkDelivery,
@@ -67,7 +82,9 @@ export function larkChatFailureCategory(
 
 export function startLarkChatRuntime(
   prisma: PrismaClient,
-  configuration: LarkChatConfiguration & { repository: string },
+  configuration: (LarkChatConfiguration | LarkDeliveryConfiguration) & {
+    repository: string;
+  },
   preparedClient?: FeishuClient,
   dependencies: LarkChatRuntimeDependencies = defaultDependencies,
 ): LarkChatRuntime {
@@ -75,6 +92,7 @@ export function startLarkChatRuntime(
     preparedClient ?? dependencies.createFeishuClient(configuration);
   let stopped = false;
   let active: Promise<void> | undefined;
+  let queuedActive: Promise<void> | undefined;
 
   function replyContext(workspaceId: string, invocationId: string): string {
     return `lark-reply:${workspaceId}:${invocationId}`;
@@ -116,7 +134,10 @@ export function startLarkChatRuntime(
       },
       select: {
         senderOpenId: true,
-        invocation: { select: { actorId: true } },
+        kind: true,
+        chatType: true,
+        chatId: true,
+        invocation: { select: { actorId: true, repositoryId: true } },
       },
     });
     if (!message) return;
@@ -130,6 +151,10 @@ export function startLarkChatRuntime(
       select: { id: true },
     });
     if (!member) return;
+    if (message.kind === 'REPOSITORY_ANALYSIS') {
+      if (message.chatType === 'GROUP' && !configuration.allowedGroupChatIds?.includes(message.chatId)) return;
+      if (message.invocation.repositoryId && !await prisma.workspaceRepository.findFirst({ where: { workspaceId, providerRepositoryId: message.invocation.repositoryId, enabled: true }, select: { id: true } })) return;
+    }
     const anchor = await dependencies.claimLarkDelivery(prisma, {
       workspaceId,
       invocationId,
@@ -167,7 +192,10 @@ export function startLarkChatRuntime(
       },
       select: {
         senderOpenId: true,
-        invocation: { select: { actorId: true } },
+        kind: true,
+        chatType: true,
+        chatId: true,
+        invocation: { select: { actorId: true, repositoryId: true } },
       },
     });
     if (!message) return;
@@ -201,12 +229,22 @@ export function startLarkChatRuntime(
     }
   }
 
+  async function deliverAnalysisReceipts(): Promise<void> {
+    const receipt = await dependencies.claimRepositoryAnalysisReceipt(prisma, configuration);
+    if (!receipt) return;
+    let sent = false;
+    try { await client.reply(receipt.anchor, receipt.text, `lark-analysis-accepted:${receipt.publicId}`); sent = true; }
+    finally { await dependencies.finishRepositoryAnalysisReceipt(prisma, configuration, receipt.publicId, sent); }
+  }
+
   async function processAcknowledgements(): Promise<void> {
+    await deliverAnalysisReceipts();
     const messages = await prisma.larkMessage.findMany({
       where: {
         appId: configuration.appId,
         tenantKey: configuration.tenantKey,
         acknowledgement: 'PENDING',
+        kind: { in: ['CHAT', 'CONVERSATION', 'PLAN_EXECUTION', 'REPOSITORY_ANALYSIS'] },
         invocation: { workspaceId: configuration.workspaceId },
       },
       orderBy: { createdAt: 'asc' },
@@ -222,6 +260,8 @@ export function startLarkChatRuntime(
   }
 
   async function processQueued(): Promise<void> {
+    // The persisted ACK/final delivery pump also runs without a model provider.
+    if (!('responsesUrl' in configuration)) return;
     const message = await dependencies.claimNextLarkMessage(
       prisma,
       configuration,
@@ -239,12 +279,14 @@ export function startLarkChatRuntime(
           conversationKey: message.conversationKey,
           chatType: message.chatType,
           instruction: message.instruction,
+          conversationProtocol: message.conversationProtocol,
+          legacyPullRequestAllowed: message.legacyPullRequestAllowed,
         },
       );
       await dependencies.finishLarkProcessing(prisma, {
         id: message.id,
         workspaceId: message.workspaceId,
-        state: result.waitingPr ? 'WAITING_PR' : 'COMPLETED',
+        state: result.waitingAnalysis ? 'WAITING_ANALYSIS' : result.waitingPr ? 'WAITING_PR' : 'COMPLETED',
         finalText: result.waitingPr
           ? undefined
           : protectReply(
@@ -253,6 +295,9 @@ export function startLarkChatRuntime(
               result.text,
             ),
       });
+      if (result.waitingAnalysis && 'repositoryAnalysis' in configuration && configuration.repositoryAnalysis) {
+        await deliverAnalysisReceipts();
+      }
       if (!result.waitingPr) {
         await deliver(message.invocationId, message.workspaceId, result.text);
       }
@@ -277,14 +322,14 @@ export function startLarkChatRuntime(
               source: 'FEISHU',
             },
           },
-          select: { id: true },
+          select: { id: true, capabilityId: true },
         })
         .catch(() => null);
       await dependencies
         .finishLarkProcessing(prisma, {
           id: message.id,
           workspaceId: message.workspaceId,
-          state: prJob ? 'WAITING_PR' : 'UNKNOWN',
+          state: prJob?.capabilityId === 'repository.analyze.v1' ? 'WAITING_ANALYSIS' : prJob ? 'WAITING_PR' : 'UNKNOWN',
         })
         .catch(() => undefined);
       if (!prJob) {
@@ -302,13 +347,21 @@ export function startLarkChatRuntime(
       id: true,
       invocationId: true,
       processingState: true,
+      senderOpenId: true,
+      chatType: true,
+      chatId: true,
+      taskArtifacts: { where: { state: 'READY', deletedAt: null }, select: { publicId: true } },
       finalText: true,
       invocation: {
         select: {
           workspaceId: true,
+          actorId: true,
+          conversationKey: true,
           job: {
             select: {
               status: true,
+              capabilityId: true,
+              repositoryAnalysis: true,
               attempts: {
                 orderBy: { number: 'desc' },
                 take: 1,
@@ -330,6 +383,16 @@ export function startLarkChatRuntime(
       },
     } as const;
     const scope = {
+      kind: {
+        in: [
+          'CHAT' as const,
+          'CONVERSATION' as const,
+          'PLAN_EXECUTION' as const,
+          'ATTACHMENT' as const,
+          'ARTIFACT_CONTROL' as const,
+          'REPOSITORY_ANALYSIS' as const,
+        ],
+      },
       appId: configuration.appId,
       tenantKey: configuration.tenantKey,
       invocation: { workspaceId: configuration.workspaceId },
@@ -338,6 +401,7 @@ export function startLarkChatRuntime(
     const terminals = await prisma.larkMessage.findMany({
       where: {
         ...scope,
+        kind: { in: ['CHAT','CONVERSATION','PLAN_EXECUTION','REPOSITORY_ANALYSIS'] },
         processingState: { in: ['COMPLETED', 'FAILED', 'UNKNOWN'] },
       },
       orderBy: { createdAt: 'asc' },
@@ -345,7 +409,7 @@ export function startLarkChatRuntime(
       select,
     });
     const pendingPrs = await prisma.larkMessage.findMany({
-      where: { ...scope, processingState: 'WAITING_PR' },
+      where: { ...scope, processingState: { in: ['WAITING_PR', 'WAITING_ANALYSIS'] } },
       orderBy: { createdAt: 'asc' },
       take: 20,
       select,
@@ -366,10 +430,18 @@ export function startLarkChatRuntime(
         }
         continue;
       }
-      if (message.processingState === 'WAITING_PR') {
+      if (['WAITING_PR', 'WAITING_ANALYSIS'].includes(message.processingState)) {
         const job = message.invocation.job;
         if (!job || !['COMPLETED', 'FAILED', 'CANCELLED'].includes(job.status))
           continue;
+        if (configuration.conversation) {
+          const { closeConversationExecution } = await import('@deepauto/db');
+          await closeConversationExecution(
+            prisma,
+            configuration,
+            message.invocationId,
+          );
+        }
         const artifact = job.attempts[0]?.execution?.artifacts[0]?.value;
         const prefix = `https://github.com/${configuration.repository}/pull/`;
         const prUrl =
@@ -377,14 +449,28 @@ export function startLarkChatRuntime(
           /^\d+$/.test(artifact.slice(prefix.length))
             ? artifact
             : null;
-        const text =
+        let text =
           job.status === 'COMPLETED'
             ? prUrl
               ? `PR 已创建：${prUrl}`
               : '代码任务已完成，但没有收到可验证的 PR 链接，请查看执行记录。'
             : `代码任务${job.status === 'CANCELLED' ? '已取消' : '失败'}，未交付 PR。`;
+        if (job.capabilityId === 'repository.analyze.v1') {
+          const report = job.repositoryAnalysis;
+          const authorized = report && (message.chatType !== 'GROUP' || configuration.allowedGroupChatIds?.includes(message.chatId)) && report.workspaceId === message.invocation.workspaceId && report.actorId === message.invocation.actorId && report.conversationKey === message.invocation.conversationKey && report.senderOpenId === message.senderOpenId && report.appId === configuration.appId && report.tenantKey === configuration.tenantKey &&
+            await prisma.workspaceMember.findFirst({ where: { id: report.actorId, workspaceId: report.workspaceId, larkOpenId: report.senderOpenId, active: true }, select: { id: true } }) &&
+            await prisma.workspaceRepository.findFirst({ where: { workspaceId: report.workspaceId, providerRepositoryId: report.repositoryId, enabled: true }, select: { id: true } });
+          if (!authorized) continue;
+          text = report?.reportEncrypted
+            ? (() => {
+                const result = JSON.parse(configuration.cipher.decrypt(report.reportEncrypted!, analysisAAD(report, 'report')));
+                return `只读分析 ${result.status}：${report.publicId}\n版本：${report.fixedCommit}\n${String(result.safeSummary).slice(0, 1800)}\n计入额度（结算或保守预留）：输入 ${result.usedBudget?.inputTokens ?? 0} / 输出 ${result.usedBudget?.outputTokens ?? 0} token，文件 ${result.usedBudget?.files ?? 0}，源码 ${result.usedBudget?.sourceBytes ?? 0} 字节。\n详情：/analysis ${report.publicId}\n${result.status === 'incomplete' ? `确认追加预算续接：/analyze continue ${report.publicId} medium` : ''}`;
+              })()
+            : `只读分析${job.status === 'CANCELLED' ? '已取消' : '未能交付报告'}。`;
+        }
+        if (message.taskArtifacts.length) text += `\n登记产物：${message.taskArtifacts.map(item => `/artifact ${item.publicId}`).join('；')}`;
         const updated = await prisma.larkMessage.updateMany({
-          where: { id: message.id, processingState: 'WAITING_PR' },
+          where: { id: message.id, processingState: message.processingState },
           data: {
             processingState:
               job.status === 'COMPLETED' ? 'COMPLETED' : 'FAILED',
@@ -406,7 +492,7 @@ export function startLarkChatRuntime(
         if (message.processingState === 'UNKNOWN' && message.invocation.job) {
           await prisma.larkMessage.updateMany({
             where: { id: message.id, processingState: 'UNKNOWN' },
-            data: { processingState: 'WAITING_PR', processingFinishedAt: null },
+            data: { processingState: message.invocation.job.capabilityId === 'repository.analyze.v1' ? 'WAITING_ANALYSIS' : 'WAITING_PR', processingFinishedAt: null },
           });
           continue;
         }
@@ -431,12 +517,14 @@ export function startLarkChatRuntime(
     if (stopped || active) return;
     active = (async () => {
       await dependencies.markStaleLarkDeliveriesUnknown(prisma, {
+        kind: { in: ['CHAT', 'CONVERSATION', 'PLAN_EXECUTION', 'REPOSITORY_ANALYSIS'] },
         appId: configuration.appId,
         tenantKey: configuration.tenantKey,
         workspaceId: configuration.workspaceId,
         before: new Date(Date.now() - 10 * 60_000),
       });
       await dependencies.markStaleLarkMessagesUnknown(prisma, {
+        kind: { in: ['CHAT', 'CONVERSATION', 'PLAN_EXECUTION', 'REPOSITORY_ANALYSIS'] },
         appId: configuration.appId,
         tenantKey: configuration.tenantKey,
         workspaceId: configuration.workspaceId,
@@ -444,7 +532,6 @@ export function startLarkChatRuntime(
       });
       await processAcknowledgements();
       await processFinals();
-      await processQueued();
     })();
     try {
       await active?.catch(() => undefined);
@@ -455,13 +542,25 @@ export function startLarkChatRuntime(
 
   const timer = setInterval(() => {
     void tick().catch(() => undefined);
+    void tickQueued();
   }, 1_000);
+  async function tickQueued(): Promise<void> {
+    if (stopped || queuedActive) return;
+    queuedActive = processQueued();
+    try {
+      await queuedActive.catch(() => undefined);
+    } finally {
+      queuedActive = undefined;
+    }
+  }
   void tick().catch(() => undefined);
+  void tickQueued();
   return {
     async close() {
       stopped = true;
       clearInterval(timer);
       await active;
+      await queuedActive;
       client.close();
     },
   };

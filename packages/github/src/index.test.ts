@@ -3,7 +3,9 @@ import { createHmac } from 'node:crypto';
 import {
   deepAutoReceiptMarker,
   getGitHubIssueCommentReceiptTarget,
+  getGitHubPullRequestReviewCommentReceiptTarget,
   normalizeGitHubIssueComment,
+  normalizeGitHubPullRequestReviewComment,
   verifyGitHubWebhookSignature,
 } from './index';
 
@@ -77,4 +79,66 @@ test('returns a receipt target only for a signed issue comment repository name',
     }),
   ).toEqual({ repository: 'owner/repository', issueNumber: 7 });
   expect(getGitHubIssueCommentReceiptTarget(payload)).toBeNull();
+});
+
+test('normalizes a GitHub PR inline comment using its PR target and distinct idempotency key', () => {
+  const inlinePayload = {
+    action: 'created',
+    repository: { id: 42, full_name: 'owner/repository' },
+    pull_request: { number: 7, head: { sha: 'a'.repeat(40) } },
+    comment: {
+      id: 100,
+      body: '@deepauto fix this null access and push',
+      user: { id: 8 },
+      path: 'apps/gateway/src/app.ts',
+      side: 'RIGHT',
+      line: 42,
+      commit_id: 'b'.repeat(40),
+    },
+  };
+  const input = {
+    workspaceId: 'workspace-1',
+    deliveryId: 'delivery-inline-1',
+    receivedAt: '2026-10-20T00:00:00.000Z',
+    botMention: '@deepauto',
+  };
+
+  expect(
+    normalizeGitHubPullRequestReviewComment(inlinePayload, input),
+  ).toMatchObject({
+    source: 'github',
+    anchor: 'comment',
+    conversationKey: 'github:42:7',
+    instruction: 'fix this null access and push',
+    idempotencyKey: 'github:review-comment:100',
+  });
+  expect(getGitHubPullRequestReviewCommentReceiptTarget(inlinePayload)).toEqual({
+    repository: 'owner/repository',
+    issueNumber: 7,
+  });
+});
+
+test('rejects inline comments with a receipt marker or incomplete PR context', () => {
+  const inlinePayload = {
+    action: 'created',
+    repository: { id: 42 },
+    pull_request: { number: 7, head: { sha: 'a'.repeat(40) } },
+    comment: {
+      id: 100,
+      body: `@deepauto fix this\n${deepAutoReceiptMarker}`,
+      user: { id: 8 },
+      path: 'apps/gateway/src/app.ts',
+      commit_id: 'b'.repeat(40),
+    },
+  };
+
+  expect(
+    normalizeGitHubPullRequestReviewComment(inlinePayload, {
+      workspaceId: 'workspace-1',
+      deliveryId: 'delivery-inline-1',
+      receivedAt: '2026-10-20T00:00:00.000Z',
+      botMention: '@deepauto',
+    }),
+  ).toBeNull();
+  expect(getGitHubPullRequestReviewCommentReceiptTarget(inlinePayload)).toBeNull();
 });

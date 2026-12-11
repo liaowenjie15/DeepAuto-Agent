@@ -4,7 +4,7 @@
 
 **进行中。** `feat/github-event-security-protocol` 的提交 `b7eb1ac` 已为 GitHub 评论控制入口增加固定回执 marker、机器人 user ID 过滤与中英文精确控制命令；带 marker 的回执不会再次标准化为 Invocation，且受控回执发布时强制附加该 marker。
 
-当前未提交增量新增 GitHub App 的仓库限定评论发布器（仅申请 `issues:write`）与 PR 检查器（仅申请 `pull_requests:read`）。已确认保留“已映射成员在 allowlist 仓库直接 `@DeepAuto <任务>`”入口；普通 Issue 评论照常进入既有授权、幂等与队列链路。PR 评论则在授权通过、创建 Job 前检查其 `head.repo.fork`：检查器未配置、查询失败、head 仓库不可用或明确为 fork 时均默认拒绝，不发布回执。拒绝仅审计 delivery ID、comment ID、仓库 ID、Issue/PR anchor、fork 判定和原因，不保存正文或原始 webhook payload。
+当前未提交增量新增 GitHub App 的仓库限定评论发布器（仅申请 `issues:write`）与 PR 检查器（仅申请 `pull_requests:read`）。已确认保留“已映射成员在 allowlist 仓库直接 `@deepauto <任务>`”入口；普通 Issue 评论照常进入既有授权、幂等与队列链路。PR 评论则在授权通过、创建 Job 前检查其 `head.repo.fork`：检查器未配置、查询失败、head 仓库不可用或明确为 fork 时均默认拒绝，不发布回执。拒绝仅审计 delivery ID、comment ID、仓库 ID、Issue/PR anchor、fork 判定和原因，不保存正文或原始 webhook payload。
 
 GitHub App 已获 `issues:read:write`；实际应用组装须注入已有的 bot numeric user ID、`createGitHubAppIssueCommentPublisher(...)` 和 `createGitHubAppPullRequestInspector(...)`。相关单元与集成用例已补充，但因项目验证暂停，尚未运行测试、lint、typecheck 或 build。
 
