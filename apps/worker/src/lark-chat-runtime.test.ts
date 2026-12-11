@@ -1,4 +1,3 @@
-import type { LarkReactionEmoji } from '@deepauto/lark';
 import { expect, mock, test } from 'bun:test';
 import type { LarkChatConfiguration } from './lark-chat-agent';
 import {
@@ -200,7 +199,7 @@ test('uses one contextual reaction for pilot messages and records an uncertain s
   );
 });
 
-const reactionCases: [string, LarkReactionEmoji][] = [
+const reactionCases: [string, ReturnType<typeof selectLarkReaction>][] = [
   ['你好！', 'WAVE'],
   ['请帮我建个表，谢谢！', 'OnIt'],
   ['这个表怎么打开？', 'THINKING'],
