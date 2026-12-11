@@ -179,7 +179,7 @@ bitable:app
 | `sheets:spreadsheet` | 创建和修改电子表格 |
 | `bitable:app` | 创建和修改多维表格、字段和记录 |
 
-若支持“在文档评论区 @DeepAuto 召唤 Agent”，还需要：
+若支持“在文档评论区 @核动力牛马 召唤 Agent”，还需要：
 
 ```text
 docs:event:subscribe

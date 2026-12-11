@@ -4,6 +4,47 @@ import {
   markStaleLarkDeliveriesUnknown,
 } from './lark-message';
 
+test('persists an automation-group conversation outside the legacy CHAT PR path', async () => {
+  const create = mock(async () => ({
+    id: 'invocation-1',
+    larkMessage: { id: 'message-1' },
+  }));
+  const prisma = { invocation: { create } } as never;
+
+  await createOrGetLarkMessage(prisma, {
+    authorized: {
+      source: 'feishu',
+      workspaceId: 'workspace-1',
+      actorId: 'member-1',
+      memberRole: 'MEMBER',
+      conversationKey: 'feishu:cli_test_app:tenant_test:chat-1:root',
+      anchor: 'message',
+      instruction: '你在执行吗',
+      sourceEventId: 'cli_test_app:tenant_test:om_message',
+      receivedAt: '2026-11-07T00:00:00.000Z',
+    },
+    anchor: {
+      appId: 'cli_test_app',
+      tenantKey: 'tenant_test',
+      chatId: 'chat-1',
+      messageId: 'om_message',
+    },
+    senderOpenId: 'ou-user',
+    chatType: 'group',
+    githubAutomationGroup: true,
+  });
+
+  expect(create).toHaveBeenCalledWith(
+    expect.objectContaining({
+      data: expect.objectContaining({
+        larkMessage: {
+          create: expect.objectContaining({ kind: 'CONVERSATION' }),
+        },
+      }),
+    }),
+  );
+});
+
 test('returns the existing invocation for a repeated Lark event', async () => {
   const invocation = {
     create: mock(async () => {
@@ -15,6 +56,7 @@ test('returns the existing invocation for a repeated Lark event', async () => {
       chatId: 'chat-1',
       senderOpenId: 'ou-user',
       chatType: 'P2P',
+      id: 'message-1',
       invocationId: 'invocation-1',
       invocation: {
         workspaceId: 'workspace-1',
@@ -48,7 +90,11 @@ test('returns the existing invocation for a repeated Lark event', async () => {
       senderOpenId: 'ou-user',
       chatType: 'p2p',
     }),
-  ).resolves.toEqual({ invocationId: 'invocation-1', created: false });
+  ).resolves.toEqual({
+    invocationId: 'invocation-1',
+    larkMessageId: 'message-1',
+    created: false,
+  });
   expect(invocation.create).toHaveBeenCalledTimes(1);
   expect(larkMessage.findUnique).toHaveBeenCalledTimes(1);
 });

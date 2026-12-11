@@ -336,3 +336,5 @@ export async function runCliHarness(
   }
   return { status: 'completed', events, artifacts };
 }
+
+export { GitHubActionsAnalysisExecutor } from './github-actions-analysis-executor';

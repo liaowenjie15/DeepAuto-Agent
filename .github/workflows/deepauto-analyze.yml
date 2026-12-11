@@ -1,0 +1,73 @@
+name: DeepAuto Repository Analysis
+run-name: DeepAuto analysis ${{ inputs.execution_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      execution_id:
+        description: Already-authorized analysis execution
+        required: true
+        type: string
+      bootstrap_capability:
+        description: One-time bootstrap capability
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: deepauto-analysis-${{ inputs.execution_id }}
+  cancel-in-progress: false
+jobs:
+  analyze:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      DEEPAUTO_GATEWAY_URL: ${{ vars.DEEPAUTO_GATEWAY_URL }}
+      DEEPAUTO_ARTIFACTS_ENABLED: ${{ vars.DEEPAUTO_ARTIFACTS_ENABLED }}
+      DEEPAUTO_ANALYSIS_EXECUTION_ID: ${{ inputs.execution_id }}
+    steps:
+      - name: Checkout trusted workflow implementation only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          sparse-checkout: |
+            .github/scripts
+            .github/prompts
+      - name: Bind analysis through OIDC
+        env:
+          DEEPAUTO_BOOTSTRAP_CAPABILITY: ${{ inputs.bootstrap_capability }}
+        run: |
+          node --input-type=module <<'JS'
+          import { writeFile } from 'node:fs/promises';
+          const gateway = process.env.DEEPAUTO_GATEWAY_URL?.replace(/\/$/, '');
+          if (!gateway?.startsWith('https://')) process.exit(1);
+          const oidcResponse = await fetch(`${process.env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=deepauto-actions`, {
+            headers: { Authorization: `bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` },
+          });
+          if (!oidcResponse.ok) process.exit(1);
+          const { value } = await oidcResponse.json();
+          const response = await fetch(`${gateway}/github/actions/analyses/${encodeURIComponent(process.env.DEEPAUTO_ANALYSIS_EXECUTION_ID)}/bootstrap`, {
+            method: 'POST', redirect: 'error', headers: { authorization: `Bearer ${value}`, 'content-type': 'application/json' },
+            body: JSON.stringify({ capability: process.env.DEEPAUTO_BOOTSTRAP_CAPABILITY }),
+          });
+          if (!response.ok) process.exit(1);
+          await writeFile(`${process.env.RUNNER_TEMP}/deepauto-analysis-bootstrap.json`, JSON.stringify(await response.json()), { mode: 0o600 });
+          JS
+      - name: Prepare trusted isolated model image
+        run: docker build --quiet --file .github/scripts/repository-analysis-model.Dockerfile --tag deepauto-analysis-model:local .github/scripts
+      - name: Read fixed snapshot and analyze without repository execution
+        run: node .github/scripts/repository-analysis-runner.mjs
+      - name: Safely close a bound failed analysis
+        if: failure()
+        run: node .github/scripts/repository-analysis-failure.mjs
+      - name: Remove temporary bootstrap context
+        if: always()
+        run: |
+          node --input-type=module <<'JS'
+          import { unlink } from 'node:fs/promises';
+          await unlink(`${process.env.RUNNER_TEMP}/deepauto-analysis-bootstrap.json`).catch(() => {});
+          JS

@@ -1,4 +1,5 @@
 import { expect, mock, test } from 'bun:test';
+import { parseLarkSdkMessage as parseFeishuEvent } from '@deepauto/lark';
 import {
   createLarkIngress,
   type LarkIngressDependencies,
@@ -45,6 +46,11 @@ const parseLarkSdkMessage = mock(() => ({
 const dependencies: LarkIngressDependencies = {
   authorizeInboundInvocation: authorizeInboundInvocation as never,
   createOrGetLarkMessage: createOrGetLarkMessage as never,
+  getActiveGitHubIdentityBinding: mock() as never,
+  createGitHubAuthorizationSnapshot: mock() as never,
+  createOrGetGitHubAutomationRequest: mock() as never,
+  createGitHubOAuthBindingUrl: mock() as never,
+  parseGitHubAutomationTarget: mock() as never,
   parseLarkSdkMessage: parseLarkSdkMessage as never,
 };
 
@@ -73,4 +79,658 @@ test('persists an authorized message without waiting for a Feishu reaction', asy
   expect(authorizeInboundInvocation).toHaveBeenCalledTimes(1);
   expect(createOrGetLarkMessage).toHaveBeenCalledTimes(1);
   expect(client.react).not.toHaveBeenCalled();
+});
+
+test('routes ordinary mentions and task controls separately from GitHub automation', async () => {
+  const repository = 'liaowenjie15/DeepAuto-Agent';
+  const prUrl = `https://github.com/${repository}/pull/7`;
+  const client = { replyStatusCard: mock(async () => 'status-card-reply') };
+  const createMessage = mock();
+  const parseTarget = mock();
+  const lookupBinding = mock();
+  const ingress = createLarkIngress(
+    {} as never,
+    {
+      appId: 'cli_test_app',
+      tenantKey: 'tenant_test',
+      workspaceId: 'workspace-1',
+      botOpenId: 'ou_bot',
+      allowedGroupChatIds: ['chat-allowed'],
+      taskControlEnabled: true,
+      conversationEnabled: true,
+      client: client as never,
+      githubAutomation: {
+        repository,
+        repositoryId: '1423344804',
+        permissionReader: { read: mock() } as never,
+        oauthProvider: {} as never,
+      },
+    },
+    {
+      ...dependencies,
+      authorizeInboundInvocation: async (_prisma, invocation) => ({
+        ...invocation,
+        actorId: 'member-1',
+        memberRole: 'MEMBER',
+      }),
+      createOrGetLarkMessage: createMessage as never,
+      getActiveGitHubIdentityBinding: lookupBinding as never,
+      parseGitHubAutomationTarget: parseTarget as never,
+      parseLarkSdkMessage: parseFeishuEvent,
+    },
+  );
+  const ordinaryInstructions = [
+    '创建一个飞书多维表格',
+    `创建一个飞书多维表格，参考 ${prUrl}`,
+    `请创建一个文档，参考 ${prUrl}`,
+    `更新这张项目多维表格，参考 ${prUrl}`,
+    `请修改周末会议邀请，参考这个 PR ${prUrl}`,
+    `请修改周末会议邀请 参考这个 PR ${prUrl}`,
+    '你在执行吗',
+    `请总结这个 PR ${prUrl}`,
+    `这个 PR 修复了吗 ${prUrl}`,
+    `修改这个 PR 的原因是什么 ${prUrl}`,
+    `审查这个 PR 的目的是什么 ${prUrl}`,
+    `修改这个 PR 会有什么影响 ${prUrl}`,
+    `审查这个 PR 的历史记录，不要发布评论 ${prUrl}`,
+    `审查这个 PR ${prUrl}?tab=files，不要发布评论`,
+    prUrl,
+    '/status',
+    '/tasks',
+    '/cancel',
+  ];
+  for (const [index, instruction] of ordinaryInstructions.entries()) {
+    await ingress.handle(feishuGroupMention(`om-${index}`, instruction));
+
+    expect(createMessage).toHaveBeenNthCalledWith(
+      index + 1,
+      expect.anything(),
+      expect.objectContaining({
+        authorized: expect.objectContaining({ instruction }),
+        chatType: 'group',
+        githubAutomationGroup: true,
+      }),
+    );
+  }
+  expect(parseTarget).not.toHaveBeenCalled();
+  expect(lookupBinding).not.toHaveBeenCalled();
+  expect(client.replyStatusCard).not.toHaveBeenCalled();
+
+  await ingress.handle(
+    feishuGroupMention('om-plan', `/execute P_${'a'.repeat(32)}`),
+  );
+  expect(createMessage).toHaveBeenCalledTimes(ordinaryInstructions.length);
+  expect(client.replyStatusCard).toHaveBeenCalledWith(
+    expect.anything(),
+    expect.objectContaining({ title: '请指定 GitHub 执行目标' }),
+    expect.any(String),
+  );
+});
+
+function feishuGroupMention(messageId: string, instruction: string) {
+  return {
+    app_id: 'cli_test_app',
+    tenant_key: 'tenant_test',
+    sender: { sender_type: 'user', sender_id: { open_id: 'ou_user' } },
+    message: {
+      message_id: messageId,
+      chat_id: 'chat-allowed',
+      chat_type: 'group',
+      message_type: 'text',
+      content: JSON.stringify({ text: `@_user_1 ${instruction}` }),
+      create_time: '1790000000000',
+      mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' } }],
+    },
+  };
+}
+
+test('requires a current user-specific GitHub OAuth binding before queueing an authorized group request', async () => {
+  const client = {
+    react: mock(),
+    reply: mock(),
+    replyStatusCard: mock(async () => 'status-card-reply'),
+    replyCard: mock(async () => 'card-reply'),
+    start: mock(),
+    close: mock(),
+  };
+  const authorize = mock(async () => ({
+    source: 'feishu' as const,
+    workspaceId: 'workspace-1',
+    actorId: 'member-1',
+    memberRole: 'MEMBER',
+    conversationKey: 'feishu:tenant_test:chat-1:root',
+    anchor: 'message' as const,
+    instruction:
+      'https://github.com/liaowenjie15/DeepAuto-Agent/pull/7 修复测试',
+    sourceEventId: 'event-automation-1',
+    receivedAt: '2026-12-10T00:00:00.000Z',
+  }));
+  const request = mock();
+  const ingress = createLarkIngress(
+    {} as never,
+    {
+      appId: 'cli_test_app',
+      tenantKey: 'tenant_test',
+      workspaceId: 'workspace-1',
+      botOpenId: 'ou_bot',
+      allowedGroupChatIds: ['chat-allowed'],
+      client: client as never,
+      githubAutomation: {
+        repository: 'liaowenjie15/DeepAuto-Agent',
+        repositoryId: '1423344804',
+        permissionReader: { read: mock() } as never,
+        oauthProvider: {} as never,
+      },
+    },
+    {
+      authorizeInboundInvocation: authorize as never,
+      createOrGetLarkMessage: mock() as never,
+      getActiveGitHubIdentityBinding: mock(async () => null) as never,
+      createGitHubAuthorizationSnapshot: mock() as never,
+      createOrGetGitHubAutomationRequest: request as never,
+      createGitHubOAuthBindingUrl: mock(
+        async () => 'https://github.com/login/oauth/authorize?state=opaque',
+      ) as never,
+      parseGitHubAutomationTarget: (await import('./github-automation-target'))
+        .parseGitHubAutomationTarget as never,
+      parseLarkSdkMessage: parseFeishuEvent,
+    },
+  );
+
+  await ingress.handle(
+    feishuGroupMention(
+      'om-automation-1',
+      'https://github.com/liaowenjie15/DeepAuto-Agent/pull/7 修复测试',
+    ),
+  );
+
+  expect(client.replyCard).toHaveBeenCalledTimes(1);
+  expect(request).not.toHaveBeenCalled();
+});
+
+test('stores a single bounded automation request after binding and current write permission pass', async () => {
+  const client = {
+    react: mock(),
+    reply: mock(async () => 'reply'),
+    replyStatusCard: mock(async () => 'status-card-reply'),
+    replyCard: mock(),
+    start: mock(),
+    close: mock(),
+  };
+  const createMessage = mock(async () => ({
+    invocationId: 'invocation-automation-2',
+    larkMessageId: 'lark-message-automation-2',
+    created: true,
+  }));
+  const createRequest = mock(async () => ({ id: 'request-1', created: true }));
+  const parse = mock(() => ({
+    invocation: {
+      source: 'feishu',
+      workspaceId: 'workspace-1',
+      actorId: 'ou_user',
+      providerActorId: 'ou_user',
+      conversationKey: 'feishu:tenant_test:chat-allowed:root',
+      anchor: 'message',
+      instruction:
+        'https://github.com/liaowenjie15/DeepAuto-Agent 新增发布说明',
+      sourceEventId: 'event-automation-2',
+      idempotencyKey: 'feishu:message:automation-2',
+      receivedAt: '2026-12-10T00:00:00.000Z',
+    },
+    anchor: {
+      appId: 'cli_test_app',
+      tenantKey: 'tenant_test',
+      chatId: 'chat-allowed',
+      messageId: 'om-automation-2',
+    },
+    chatType: 'group' as const,
+    senderOpenId: 'ou_user',
+  }));
+  const authorize = mock(async () => ({
+    source: 'feishu' as const,
+    workspaceId: 'workspace-1',
+    actorId: 'member-1',
+    memberRole: 'MEMBER',
+    conversationKey: 'feishu:tenant_test:chat-allowed:root',
+    anchor: 'message' as const,
+    instruction: 'https://github.com/liaowenjie15/DeepAuto-Agent 新增发布说明',
+    sourceEventId: 'event-automation-2',
+    receivedAt: '2026-12-10T00:00:00.000Z',
+  }));
+  const ingress = createLarkIngress(
+    {} as never,
+    {
+      appId: 'cli_test_app',
+      tenantKey: 'tenant_test',
+      workspaceId: 'workspace-1',
+      botOpenId: 'ou_bot',
+      allowedGroupChatIds: ['chat-allowed'],
+      client: client as never,
+      githubAutomation: {
+        repository: 'liaowenjie15/DeepAuto-Agent',
+        repositoryId: '1423344804',
+        permissionReader: { read: mock() } as never,
+        oauthProvider: {} as never,
+      },
+    },
+    {
+      authorizeInboundInvocation: authorize as never,
+      createOrGetLarkMessage: createMessage as never,
+      getActiveGitHubIdentityBinding: mock(async () => ({
+        id: 'binding-1',
+      })) as never,
+      createGitHubAuthorizationSnapshot: mock(async () => ({
+        id: 'snapshot-1',
+      })) as never,
+      createOrGetGitHubAutomationRequest: createRequest as never,
+      createGitHubOAuthBindingUrl: mock() as never,
+      parseGitHubAutomationTarget: (await import('./github-automation-target'))
+        .parseGitHubAutomationTarget as never,
+      parseLarkSdkMessage: parse as never,
+    },
+  );
+
+  await ingress.handle({});
+
+  expect(createMessage).toHaveBeenCalledWith(
+    expect.anything(),
+    expect.objectContaining({ githubAutomation: true }),
+  );
+  expect(createRequest).toHaveBeenCalledWith(
+    expect.anything(),
+    expect.objectContaining({
+      larkMessageId: 'lark-message-automation-2',
+      authorizationSnapshotId: 'snapshot-1',
+      target: { kind: 'NEW_PULL_REQUEST' },
+    }),
+  );
+  expect(client.replyStatusCard).toHaveBeenCalledWith(
+    expect.anything(),
+    { title: '请求已排队', text: '请求已受理并排队。', status: 'success' },
+    expect.any(String),
+  );
+});
+
+test('does not route a P2P GitHub target into automation or ordinary message persistence', async () => {
+  const client = {
+    react: mock(),
+    reply: mock(),
+    replyStatusCard: mock(async () => 'status-card-reply'),
+    replyCard: mock(),
+    start: mock(),
+    close: mock(),
+  };
+  const createMessage = mock();
+  const request = mock();
+  const ingress = createLarkIngress(
+    {} as never,
+    {
+      appId: 'cli_test_app',
+      tenantKey: 'tenant_test',
+      workspaceId: 'workspace-1',
+      botOpenId: 'ou_bot',
+      allowedGroupChatIds: ['chat-allowed'],
+      client: client as never,
+      githubAutomation: {
+        repository: 'liaowenjie15/DeepAuto-Agent',
+        repositoryId: '1423344804',
+        permissionReader: { read: mock() } as never,
+        oauthProvider: {} as never,
+      },
+    },
+    {
+      authorizeInboundInvocation: mock(async () => ({
+        source: 'feishu' as const,
+        workspaceId: 'workspace-1',
+        actorId: 'member-1',
+        memberRole: 'MEMBER',
+        conversationKey: 'feishu:tenant_test:chat-direct:root',
+        anchor: 'message' as const,
+        instruction:
+          'https://github.com/liaowenjie15/DeepAuto-Agent/pull/7 修复测试',
+        sourceEventId: 'event-direct-github',
+        receivedAt: '2026-12-10T00:00:00.000Z',
+      })) as never,
+      createOrGetLarkMessage: createMessage as never,
+      getActiveGitHubIdentityBinding: mock() as never,
+      createGitHubAuthorizationSnapshot: mock() as never,
+      createOrGetGitHubAutomationRequest: request as never,
+      createGitHubOAuthBindingUrl: mock() as never,
+      parseGitHubAutomationTarget: (await import('./github-automation-target'))
+        .parseGitHubAutomationTarget as never,
+      parseLarkSdkMessage: mock(() => ({
+        invocation: {} as never,
+        anchor: {
+          appId: 'cli_test_app',
+          tenantKey: 'tenant_test',
+          chatId: 'chat-direct',
+          messageId: 'om-direct-github',
+        },
+        chatType: 'p2p' as const,
+        senderOpenId: 'ou_user',
+      })) as never,
+    },
+  );
+
+  await ingress.handle({});
+
+  expect(createMessage).not.toHaveBeenCalled();
+  expect(request).not.toHaveBeenCalled();
+  expect(client.reply).not.toHaveBeenCalled();
+});
+
+test('does not admit a GitHub task outside the group allowlist', async () => {
+  const client = {
+    react: mock(),
+    reply: mock(),
+    replyStatusCard: mock(async () => 'status-card-reply'),
+    replyCard: mock(),
+    start: mock(),
+    close: mock(),
+  };
+  const authorize = mock();
+  const createMessage = mock();
+  const ingress = createLarkIngress(
+    {} as never,
+    {
+      appId: 'cli_test_app',
+      tenantKey: 'tenant_test',
+      workspaceId: 'workspace-1',
+      botOpenId: 'ou_bot',
+      allowedGroupChatIds: ['chat-allowed'],
+      client: client as never,
+      githubAutomation: {
+        repository: 'liaowenjie15/DeepAuto-Agent',
+        repositoryId: '1423344804',
+        permissionReader: { read: mock() } as never,
+        oauthProvider: {} as never,
+      },
+    },
+    {
+      authorizeInboundInvocation: authorize as never,
+      createOrGetLarkMessage: createMessage as never,
+      getActiveGitHubIdentityBinding: mock() as never,
+      createGitHubAuthorizationSnapshot: mock() as never,
+      createOrGetGitHubAutomationRequest: mock() as never,
+      createGitHubOAuthBindingUrl: mock() as never,
+      parseGitHubAutomationTarget: (await import('./github-automation-target'))
+        .parseGitHubAutomationTarget as never,
+      parseLarkSdkMessage: mock(() => ({
+        invocation: {} as never,
+        anchor: {
+          appId: 'cli_test_app',
+          tenantKey: 'tenant_test',
+          chatId: 'chat-other',
+          messageId: 'om-other-github',
+        },
+        chatType: 'group' as const,
+        senderOpenId: 'ou_user',
+      })) as never,
+    },
+  );
+
+  await ingress.handle({});
+
+  expect(authorize).not.toHaveBeenCalled();
+  expect(createMessage).not.toHaveBeenCalled();
+  expect(client.reply).not.toHaveBeenCalled();
+});
+
+test('returns stable rejection receipts for malformed first-phase group targets', async () => {
+  const cases = [
+    [
+      '请修一下这个 PR',
+      '请提供唯一的 GitHub PR URL，或唯一的仓库 URL 加上新 PR 任务说明。',
+    ],
+    [
+      'https://github.com/liaowenjie15/DeepAuto-Agent/pull/1 https://github.com/liaowenjie15/DeepAuto-Agent/pull/2 修复',
+      '请求中包含多个 GitHub URL，请只保留一个目标后重新提交。',
+    ],
+    [
+      'https://github.com/other/repository 修复',
+      '该目标仓库不在当前自动化范围内。',
+    ],
+    [
+      'https://github.com/liaowenjie15/DeepAuto-Agent/issues/7 修复',
+      'GitHub URL 无法定位到 PR 或仓库，请检查后重新提交。',
+    ],
+  ] as const;
+
+  for (const [index, [instruction, receipt]] of cases.entries()) {
+    const client = {
+      react: mock(),
+      reply: mock(async () => 'reply'),
+      replyStatusCard: mock(async () => 'status-card-reply'),
+      replyCard: mock(),
+      start: mock(),
+      close: mock(),
+    };
+    const createMessage = mock();
+    const request = mock();
+    const eventId = `event-rejected-${index}`;
+    const ingress = createLarkIngress(
+      {} as never,
+      {
+        appId: 'cli_test_app',
+        tenantKey: 'tenant_test',
+        workspaceId: 'workspace-1',
+        botOpenId: 'ou_bot',
+        allowedGroupChatIds: ['chat-allowed'],
+        client: client as never,
+        githubAutomation: {
+          repository: 'liaowenjie15/DeepAuto-Agent',
+          repositoryId: '1423344804',
+          permissionReader: { read: mock() } as never,
+          oauthProvider: {} as never,
+        },
+      },
+      {
+        authorizeInboundInvocation: mock(async () => ({
+          source: 'feishu' as const,
+          workspaceId: 'workspace-1',
+          actorId: 'member-1',
+          memberRole: 'MEMBER',
+          conversationKey: 'feishu:tenant_test:chat-allowed:root',
+          anchor: 'message' as const,
+          instruction,
+          sourceEventId: eventId,
+          receivedAt: '2026-12-10T00:00:00.000Z',
+        })) as never,
+        createOrGetLarkMessage: createMessage as never,
+        getActiveGitHubIdentityBinding: mock() as never,
+        createGitHubAuthorizationSnapshot: mock() as never,
+        createOrGetGitHubAutomationRequest: request as never,
+        createGitHubOAuthBindingUrl: mock() as never,
+        parseGitHubAutomationTarget: (
+          await import('./github-automation-target')
+        ).parseGitHubAutomationTarget as never,
+        parseLarkSdkMessage: mock(() => ({
+          invocation: {} as never,
+          anchor: {
+            appId: 'cli_test_app',
+            tenantKey: 'tenant_test',
+            chatId: 'chat-allowed',
+            messageId: `om-${eventId}`,
+          },
+          chatType: 'group' as const,
+          senderOpenId: 'ou_user',
+        })) as never,
+      },
+    );
+
+    await ingress.handle({});
+
+    expect(createMessage).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    expect(client.replyStatusCard).toHaveBeenCalledWith(
+      expect.anything(),
+      { title: '请求未受理', text: receipt, status: 'warning' },
+      `github-automation:${eventId}:rejected`,
+    );
+  }
+});
+
+test('does not persist a task when the current GitHub authorization snapshot is denied', async () => {
+  const client = {
+    react: mock(),
+    reply: mock(async () => 'reply'),
+    replyStatusCard: mock(async () => 'status-card-reply'),
+    replyCard: mock(),
+    start: mock(),
+    close: mock(),
+  };
+  const createMessage = mock();
+  const request = mock();
+  const ingress = createLarkIngress(
+    {} as never,
+    {
+      appId: 'cli_test_app',
+      tenantKey: 'tenant_test',
+      workspaceId: 'workspace-1',
+      botOpenId: 'ou_bot',
+      allowedGroupChatIds: ['chat-allowed'],
+      client: client as never,
+      githubAutomation: {
+        repository: 'liaowenjie15/DeepAuto-Agent',
+        repositoryId: '1423344804',
+        permissionReader: { read: mock() } as never,
+        oauthProvider: {} as never,
+      },
+    },
+    {
+      authorizeInboundInvocation: mock(async () => ({
+        source: 'feishu' as const,
+        workspaceId: 'workspace-1',
+        actorId: 'member-1',
+        memberRole: 'MEMBER',
+        conversationKey: 'feishu:tenant_test:chat-allowed:root',
+        anchor: 'message' as const,
+        instruction: 'https://github.com/liaowenjie15/DeepAuto-Agent 修复测试',
+        sourceEventId: 'event-denied',
+        receivedAt: '2026-12-10T00:00:00.000Z',
+      })) as never,
+      createOrGetLarkMessage: createMessage as never,
+      getActiveGitHubIdentityBinding: mock(async () => ({
+        id: 'binding-1',
+      })) as never,
+      createGitHubAuthorizationSnapshot: mock(async () => null) as never,
+      createOrGetGitHubAutomationRequest: request as never,
+      createGitHubOAuthBindingUrl: mock() as never,
+      parseGitHubAutomationTarget: (await import('./github-automation-target'))
+        .parseGitHubAutomationTarget as never,
+      parseLarkSdkMessage: mock(() => ({
+        invocation: {} as never,
+        anchor: {
+          appId: 'cli_test_app',
+          tenantKey: 'tenant_test',
+          chatId: 'chat-allowed',
+          messageId: 'om-denied',
+        },
+        chatType: 'group' as const,
+        senderOpenId: 'ou_user',
+      })) as never,
+    },
+  );
+
+  await ingress.handle({});
+
+  expect(createMessage).not.toHaveBeenCalled();
+  expect(request).not.toHaveBeenCalled();
+  expect(client.replyStatusCard).toHaveBeenCalledWith(
+    expect.anything(),
+    {
+      title: '权限校验未通过',
+      text: '当前 GitHub 权限不足或身份校验失败，未创建任务。',
+      status: 'error',
+    },
+    'github-automation:event-denied:denied',
+  );
+});
+
+test('uses the idempotent acceptance receipt when a repeated message reuses its request', async () => {
+  const client = {
+    react: mock(),
+    reply: mock(async () => 'reply'),
+    replyStatusCard: mock(async () => 'status-card-reply'),
+    replyCard: mock(),
+    start: mock(),
+    close: mock(),
+  };
+  let snapshot = 0;
+  const createRequest = mock(async () => ({
+    id: 'request-1',
+    created: snapshot++ === 0,
+  }));
+  const ingress = createLarkIngress(
+    {} as never,
+    {
+      appId: 'cli_test_app',
+      tenantKey: 'tenant_test',
+      workspaceId: 'workspace-1',
+      botOpenId: 'ou_bot',
+      allowedGroupChatIds: ['chat-allowed'],
+      client: client as never,
+      githubAutomation: {
+        repository: 'liaowenjie15/DeepAuto-Agent',
+        repositoryId: '1423344804',
+        permissionReader: { read: mock() } as never,
+        oauthProvider: {} as never,
+      },
+    },
+    {
+      authorizeInboundInvocation: mock(async () => ({
+        source: 'feishu' as const,
+        workspaceId: 'workspace-1',
+        actorId: 'member-1',
+        memberRole: 'MEMBER',
+        conversationKey: 'feishu:tenant_test:chat-allowed:root',
+        anchor: 'message' as const,
+        instruction: 'https://github.com/liaowenjie15/DeepAuto-Agent 修复测试',
+        sourceEventId: 'event-repeat',
+        receivedAt: '2026-12-10T00:00:00.000Z',
+      })) as never,
+      createOrGetLarkMessage: mock(async () => ({
+        invocationId: 'invocation-repeat',
+        larkMessageId: 'message-repeat',
+      })) as never,
+      getActiveGitHubIdentityBinding: mock(async () => ({
+        id: 'binding-1',
+      })) as never,
+      createGitHubAuthorizationSnapshot: mock(async () => ({
+        id: `snapshot-${snapshot + 1}`,
+      })) as never,
+      createOrGetGitHubAutomationRequest: createRequest as never,
+      createGitHubOAuthBindingUrl: mock() as never,
+      parseGitHubAutomationTarget: (await import('./github-automation-target'))
+        .parseGitHubAutomationTarget as never,
+      parseLarkSdkMessage: mock(() => ({
+        invocation: {} as never,
+        anchor: {
+          appId: 'cli_test_app',
+          tenantKey: 'tenant_test',
+          chatId: 'chat-allowed',
+          messageId: 'om-repeat',
+        },
+        chatType: 'group' as const,
+        senderOpenId: 'ou_user',
+      })) as never,
+    },
+  );
+
+  await ingress.handle({});
+  await ingress.handle({});
+
+  expect(createRequest).toHaveBeenCalledTimes(2);
+  expect(client.replyStatusCard).toHaveBeenNthCalledWith(
+    1,
+    expect.anything(),
+    { title: '请求已排队', text: '请求已受理并排队。', status: 'success' },
+    'github-automation:event-repeat:accepted',
+  );
+  expect(client.replyStatusCard).toHaveBeenNthCalledWith(
+    2,
+    expect.anything(),
+    { title: '请求已排队', text: '该请求已受理并排队。', status: 'success' },
+    'github-automation:event-repeat:accepted',
+  );
 });

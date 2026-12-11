@@ -4,9 +4,13 @@ import {
   codeTaskTestAssessmentSchema,
 } from './code-task-validation';
 
+export * from './attachments';
 export * from './capability-registry';
 export * from './code-task-validation';
+export * from './conversation-context';
+export * from './execution-progress';
 export * from './pr-review';
+export * from './repository-analysis';
 
 export const invocationSchema = z.object({
   source: z.enum(['feishu', 'github']),

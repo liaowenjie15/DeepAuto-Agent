@@ -11,6 +11,7 @@ export {
   createGitHubAppWorkflowController,
   createGitHubAppWorkflowDispatcher,
   createGitHubInstallationAccessToken,
+  createGitHubRepositoryLatestPullRequestReader,
   dispatchGitHubWorkflow,
   type GitHubAppClientOptions,
   type GitHubAppCredentials,
@@ -45,6 +46,15 @@ export {
   verifyExecutionProxyToken,
 } from './execution-proxy-token';
 export {
+  createGitHubAppRepositoryPermissionReader,
+  createGitHubOAuthProvider,
+  type GitHubOAuthIdentity,
+  type GitHubOAuthProvider,
+  type GitHubRepositoryPermission,
+  type GitHubRepositoryPermissionReader,
+  getGitHubRepositoryPermission,
+} from './oauth';
+export {
   createGitHubAppPullRequestReviewPublisher,
   findPublishedGitHubPullRequestReview,
   type GitHubCommitCi,
@@ -70,6 +80,15 @@ export {
   getGitHubPullRequest,
   getGitHubPullRequestReviewTarget,
 } from './pull-requests';
+export {
+  issueRepositoryAnalysisProxyToken,
+  verifyRepositoryAnalysisProxyToken,
+} from './repository-analysis-proxy-token';
+export * from './repository-base';
+
+const githubCommentUserSchema = z.object({
+  id: z.union([z.string(), z.number()]),
+});
 
 const issueCommentSchema = z.object({
   action: z.literal('created'),
@@ -84,9 +103,48 @@ const issueCommentSchema = z.object({
   comment: z.object({
     id: z.union([z.string(), z.number()]),
     body: z.string(),
-    user: z.object({ id: z.union([z.string(), z.number()]) }),
+    user: githubCommentUserSchema,
   }),
 });
+
+const pullRequestReviewCommentSchema = z.object({
+  action: z.literal('created'),
+  repository: z.object({
+    id: z.union([z.string(), z.number()]),
+    full_name: z.string().trim().min(1).optional(),
+  }),
+  pull_request: z.object({
+    number: z.number().int().positive(),
+    head: z.object({ sha: z.string().trim().min(1) }),
+  }),
+  comment: z.object({
+    id: z.union([z.string(), z.number()]),
+    body: z.string(),
+    user: githubCommentUserSchema,
+    path: z.string().trim().min(1),
+    side: z.enum(['LEFT', 'RIGHT']).optional(),
+    line: z.number().int().positive().optional(),
+    commit_id: z.string().trim().min(1),
+  }),
+});
+
+type GitHubCommentNormalizationInput = {
+  workspaceId: string;
+  deliveryId: string;
+  receivedAt: string;
+  botMention: string;
+};
+
+function instructionFromGitHubComment(
+  body: string,
+  mentionInput: string,
+): string | null {
+  if (body.includes(deepAutoReceiptMarker)) return null;
+  const mention = mentionInput.trim();
+  if (!mention || !body.includes(mention)) return null;
+  const instruction = body.replace(mention, '').trim();
+  return instruction || null;
+}
 
 export const deepAutoReceiptMarker = '<!-- deepauto-receipt -->';
 
@@ -119,22 +177,15 @@ export function verifyGitHubWebhookSignature(
 
 export function normalizeGitHubIssueComment(
   payload: unknown,
-  input: {
-    workspaceId: string;
-    deliveryId: string;
-    receivedAt: string;
-    botMention: string;
-  },
+  input: GitHubCommentNormalizationInput,
 ): InboundInvocation | null {
   const parsed = issueCommentSchema.safeParse(payload);
   if (!parsed.success) return null;
-  if (parsed.data.comment.body.includes(deepAutoReceiptMarker)) return null;
-
-  const mention = input.botMention.trim();
-  const instruction = parsed.data.comment.body.replace(mention, '').trim();
-  if (!mention || !parsed.data.comment.body.includes(mention) || !instruction) {
-    return null;
-  }
+  const instruction = instructionFromGitHubComment(
+    parsed.data.comment.body,
+    input.botMention,
+  );
+  if (!instruction) return null;
 
   const repositoryId = String(parsed.data.repository.id);
   const issueNumber = parsed.data.issue.number;
@@ -155,10 +206,57 @@ export function normalizeGitHubIssueComment(
   });
 }
 
+export function isGitHubPullRequestReviewCommentFromActor(
+  payload: unknown,
+  actorId: string,
+): boolean {
+  const parsed = pullRequestReviewCommentSchema.safeParse(payload);
+  return parsed.success && String(parsed.data.comment.user.id) === actorId;
+}
+
+export function normalizeGitHubPullRequestReviewComment(
+  payload: unknown,
+  input: GitHubCommentNormalizationInput,
+): InboundInvocation | null {
+  const parsed = pullRequestReviewCommentSchema.safeParse(payload);
+  if (!parsed.success) return null;
+  const instruction = instructionFromGitHubComment(
+    parsed.data.comment.body,
+    input.botMention,
+  );
+  if (!instruction) return null;
+
+  const repositoryId = String(parsed.data.repository.id);
+  const pullRequestNumber = parsed.data.pull_request.number;
+  return inboundInvocationSchema.parse({
+    source: 'github',
+    workspaceId: input.workspaceId,
+    actorId: String(parsed.data.comment.user.id),
+    providerActorId: String(parsed.data.comment.user.id),
+    repositoryId,
+    conversationKey: `github:${repositoryId}:${pullRequestNumber}`,
+    anchor: 'comment',
+    instruction,
+    sourceEventId: input.deliveryId,
+    idempotencyKey: `github:review-comment:${parsed.data.comment.id}`,
+    receivedAt: input.receivedAt,
+  });
+}
+
 export type GitHubIssueCommentReceiptTarget = {
   repository: string;
   issueNumber: number;
 };
+
+export function getGitHubPullRequestReviewCommentReceiptTarget(
+  payload: unknown,
+): GitHubIssueCommentReceiptTarget | null {
+  const parsed = pullRequestReviewCommentSchema.safeParse(payload);
+  if (!parsed.success) return null;
+  const repository = parsed.data.repository.full_name?.trim();
+  if (!repository) return null;
+  return { repository, issueNumber: parsed.data.pull_request.number };
+}
 
 export function getGitHubIssueCommentReceiptTarget(
   payload: unknown,
