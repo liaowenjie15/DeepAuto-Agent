@@ -5,6 +5,7 @@ import {
   larkChatFailureCategory,
   startLarkChatRuntime,
 } from './lark-chat-runtime';
+import { selectLarkReaction } from './lark-reaction';
 
 const anchor = {
   appId: 'cli_test_app',
@@ -136,4 +137,78 @@ test('delivery remains available without a model configuration and never claims 
   expect(claim).not.toHaveBeenCalled();
   expect(generate).not.toHaveBeenCalled();
   expect(client.close).toHaveBeenCalledTimes(1);
+});
+
+test('uses one contextual reaction for pilot messages and records an uncertain send', async () => {
+  const write = mock(async () => {
+    throw new Error('Feishu transport interrupted');
+  });
+  const claim = mock(async () => anchor);
+  const finish = mock(async () => {});
+  const claimMessage = mock(async () => null);
+  const prisma = {
+    larkMessage: {
+      findMany: mock(async (query: { where: { acknowledgement?: string } }) =>
+        query.where.acknowledgement === 'PENDING'
+          ? [
+              {
+                invocationId: 'invocation-1',
+                invocation: { workspaceId: 'workspace-1' },
+              },
+            ]
+          : [],
+      ),
+      findFirst: mock(async () => ({
+        senderOpenId: 'ou_user',
+        chatType: 'GROUP',
+        chatId: anchor.chatId,
+        kind: 'CONVERSATION',
+        invocation: { actorId: 'member-1' },
+      })),
+    },
+    workspaceMember: { findFirst: mock(async () => ({ id: 'member-1' })) },
+    invocation: {
+      findFirst: mock(async () => ({ instruction: '太感谢了！' })),
+    },
+  } as never;
+  const runtime = startLarkChatRuntime(
+    prisma,
+    {
+      ...configuration,
+      reactionPilotChatId: anchor.chatId,
+      allowedGroupChatIds: [anchor.chatId],
+    },
+    { react: write, close: mock() } as never,
+    {
+      ...dependencies,
+      claimLarkDelivery: claim,
+      claimNextLarkMessage: claimMessage,
+      finishLarkDelivery: finish,
+    },
+  );
+  await expect(runtime.close()).rejects.toThrow('Feishu transport interrupted');
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(write).toHaveBeenCalledWith(anchor, 'THANKS');
+  expect(finish).toHaveBeenCalledWith(
+    prisma,
+    expect.objectContaining({ kind: 'acknowledgement', sent: false }),
+  );
+  expect(claimMessage).toHaveBeenCalledWith(
+    prisma,
+    expect.objectContaining({ workspaceId: 'workspace-1' }),
+  );
+});
+
+const reactionCases: [string, ReturnType<typeof selectLarkReaction>][] = [
+  ['你好！', 'WAVE'],
+  ['请帮我建个表，谢谢！', 'OnIt'],
+  ['这个表怎么打开？', 'THINKING'],
+  ['收到', 'OK'],
+  ['谢谢'.repeat(1_024), 'OK'],
+];
+
+test.each(
+  reactionCases,
+)('chooses a local reaction for text %s', (text, emoji) => {
+  expect(selectLarkReaction(text)).toBe(emoji);
 });

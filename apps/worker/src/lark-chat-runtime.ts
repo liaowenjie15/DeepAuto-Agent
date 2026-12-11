@@ -16,6 +16,7 @@ import {
   type LarkChatConfiguration,
   runLarkChatAgent,
 } from './lark-chat-agent';
+import { selectLarkReaction } from './lark-reaction';
 
 export type LarkChatRuntime = { close(): Promise<void> };
 type LarkDeliveryConfiguration = {
@@ -86,6 +87,7 @@ export function startLarkChatRuntime(
   prisma: PrismaClient,
   configuration: (LarkChatConfiguration | LarkDeliveryConfiguration) & {
     repository: string;
+    reactionPilotChatId?: string;
   },
   preparedClient?: FeishuClient,
   dependencies: LarkChatRuntimeDependencies = defaultDependencies,
@@ -95,6 +97,7 @@ export function startLarkChatRuntime(
   let stopped = false;
   let active: Promise<void> | undefined;
   let queuedActive: Promise<void> | undefined;
+  const reactionPilotChatId = configuration.reactionPilotChatId;
 
   function replyContext(workspaceId: string, invocationId: string): string {
     return `lark-reply:${workspaceId}:${invocationId}`;
@@ -212,10 +215,16 @@ export function startLarkChatRuntime(
         kind: true,
         chatType: true,
         chatId: true,
-        invocation: { select: { actorId: true, repositoryId: true } },
+        invocation: { select: { actorId: true } },
       },
     });
     if (!message) return;
+    const useDynamicReaction =
+      !!reactionPilotChatId &&
+      message.chatType === 'GROUP' &&
+      message.chatId === reactionPilotChatId &&
+      configuration.allowedGroupChatIds?.includes(message.chatId) &&
+      (message.kind === 'CHAT' || message.kind === 'CONVERSATION');
     const member = await prisma.workspaceMember.findFirst({
       where: {
         id: message.invocation.actorId,
@@ -234,7 +243,16 @@ export function startLarkChatRuntime(
     if (!anchor) return;
     let sent = false;
     try {
-      await client.react(anchor);
+      if (useDynamicReaction) {
+        const invocation = await prisma.invocation.findFirst({
+          where: { id: invocationId, workspaceId, actorId: member.id },
+          select: { instruction: true },
+        });
+        if (!invocation) return;
+        await client.react(anchor, selectLarkReaction(invocation.instruction));
+      } else {
+        await client.react(anchor);
+      }
       sent = true;
     } finally {
       await dependencies.finishLarkDelivery(prisma, {

@@ -11,8 +11,19 @@ const silentLogger = {
   trace() {},
 };
 
+export type LarkReactionEmoji =
+  | 'OK'
+  | 'OnIt'
+  | 'THANKS'
+  | 'WAVE'
+  | 'THINKING'
+  | 'THUMBSUP'
+  | 'PARTY'
+  | 'LAUGH'
+  | 'HUG';
+
 export type FeishuClient = {
-  react(anchor: LarkMessageAnchor): Promise<void>;
+  react(anchor: LarkMessageAnchor, emoji?: LarkReactionEmoji): Promise<void>;
   reply(
     anchor: LarkMessageAnchor,
     text: string,
@@ -79,11 +90,11 @@ export function createFeishuClient(configuration: {
   }
 
   return {
-    async react(anchor) {
+    async react(anchor, emoji = 'OK') {
       assertTenant(anchor);
       const result = await client.im.messageReaction.create({
         path: { message_id: anchor.messageId },
-        data: { reaction_type: { emoji_type: 'OK' } },
+        data: { reaction_type: { emoji_type: emoji } },
       });
       if (result.code !== 0) {
         throw new Error('Lark acknowledgement was rejected');
