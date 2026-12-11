@@ -2,8 +2,8 @@ import {
   claimLarkNotification,
   createNextLarkNotification,
   finishLarkNotification,
-  markStaleLarkNotificationsUnknown,
   type LarkProgressScope,
+  markStaleLarkNotificationsUnknown,
   type PrismaClient,
 } from '@deepauto/db';
 import type { FeishuClient } from '@deepauto/lark';

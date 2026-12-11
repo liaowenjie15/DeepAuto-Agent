@@ -15,10 +15,15 @@ export type GitHubAutomationTargetParseResult =
   | { ok: true; target: GitHubAutomationTarget }
   | {
       ok: false;
-      reason: 'missing_url' | 'ambiguous_url' | 'invalid_url' | 'wrong_repository' | 'missing_instruction';
+      reason:
+        | 'missing_url'
+        | 'ambiguous_url'
+        | 'invalid_url'
+        | 'wrong_repository'
+        | 'missing_instruction';
     };
 
-const urlPattern = /https:\/\/github\.com\/[^\s<>()\[\]{}]+/giu;
+const urlPattern = /https:\/\/github\.com\/[^\s<>()[\]{}]+/giu;
 const githubContext = /\b(?:github|pr|pull requests?)\b|拉取请求|合并请求/iu;
 const requestPrefix =
   /^(?:(?:请(?:你|帮我)?|帮我|帮忙|麻烦(?:你|帮我)?|能否|能不能|可以(?:帮我)?|please\b|(?:can|could|would) you\b)[\s，,]*)+/iu;
@@ -38,16 +43,18 @@ const feishuResourceAction =
   /^(?:创建|新建|新增|添加|更新|修改|删除|发起|发送|修复)\s*(?:[一这该][个张份条场]?\s*)?(?:飞书\s*)?(?:[^\s，,。！？：:；;]{0,12}(?:多维表格|云?文档|电子表格|数据表|知识库)|飞书消息|飞书日历|飞书任务|飞书会议|base\s*(?:数据表|表|记录|字段|视图)?|docx)(?=$|[\s，,。！？：:；;]|名为|叫)/iu;
 
 function primaryGitHubRequest(instruction: string): string {
-  return instruction.split(
-    /(?:[，,。；;]|\s+)\s*(?:参考|参照|作为参考|仅供参考|(?:for reference|see also)\b)/iu,
-    1,
-  )[0] ?? '';
+  return (
+    instruction.split(
+      /(?:[，,。；;]|\s+)\s*(?:参考|参照|作为参考|仅供参考|(?:for reference|see also)\b)/iu,
+      1,
+    )[0] ?? ''
+  );
 }
 
 export function isGitHubAutomationRequest(instruction: string): boolean {
   const primaryRequest = primaryGitHubRequest(instruction);
   const request = primaryRequest
-    .replace(/<?https?:\/\/[^\s<>()\[\]{}]+>?/giu, ' ')
+    .replace(/<?https?:\/\/[^\s<>()[\]{}]+>?/giu, ' ')
     .replace(/^[\s:：,，;；]+/u, '')
     .replace(requestPrefix, '');
   const action = request.replace(
@@ -61,6 +68,7 @@ export function isGitHubAutomationRequest(instruction: string): boolean {
     !feishuResourceAction.test(action) &&
     !statusQuestion.test(action) &&
     !readOnlyRequest.test(instruction) &&
+    !readOnlyRequest.test(instruction.replace(urlPattern, ' ')) &&
     (directAction.test(action) || objectFirstAction.test(action)) &&
     (explicitGitHubContext ||
       repositoryAction.test(action) ||
@@ -72,7 +80,9 @@ function withoutTrailingPunctuation(url: string): string {
   return url.replace(/[.,;:!?]+$/u, '');
 }
 
-function parseTargetUrl(value: string):
+function parseTargetUrl(
+  value: string,
+):
   | { repository: string; kind: 'PULL_REQUEST'; pullRequestNumber: number }
   | { repository: string; kind: 'NEW_PULL_REQUEST' }
   | null {
@@ -117,7 +127,10 @@ export function parseGitHubAutomationTarget(
   if (!target) return { ok: false, reason: 'invalid_url' };
   if (target.repository !== allowedRepository)
     return { ok: false, reason: 'wrong_repository' };
-  const naturalLanguage = instruction.replace(urls[0] ?? '', ' ').replace(/\s+/gu, ' ').trim();
+  const naturalLanguage = instruction
+    .replace(urls[0] ?? '', ' ')
+    .replace(/\s+/gu, ' ')
+    .trim();
   if (!naturalLanguage) return { ok: false, reason: 'missing_instruction' };
   return {
     ok: true,

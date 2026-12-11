@@ -1,5 +1,3 @@
-import { mountArtifactRoutes, type ArtifactGatewayConfiguration } from './artifact-routes';
-import { admitGitHubAutomationComment } from './github-automation-ingress';
 import {
   executionEventSchema,
   executionProgressRequestSchema,
@@ -52,6 +50,10 @@ import type { createLarkOAuthProvider } from '@deepauto/lark';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import {
+  type ArtifactGatewayConfiguration,
+  mountArtifactRoutes,
+} from './artifact-routes';
+import {
   dispatchExecutionControl,
   dispatchInboundInvocation,
   dispatchPrReviewInvocation,
@@ -62,6 +64,7 @@ import {
   hasGitHubExecutionControlPrefix,
   parseGitHubExecutionControlCommand,
 } from './execution-control-command';
+import { admitGitHubAutomationComment } from './github-automation-ingress';
 import {
   type AnalysisGatewayConfiguration,
   mountRepositoryAnalysisRoutes,
@@ -246,7 +249,8 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     ? configuredCodexProxy(configuration.codexProxy)
     : undefined;
 
-  if (configuration.attachments) mountArtifactRoutes(app, configuration.prisma, configuration.attachments);
+  if (configuration.attachments)
+    mountArtifactRoutes(app, configuration.prisma, configuration.attachments);
   if (configuration.repositoryAnalysis)
     mountRepositoryAnalysisRoutes(app, {
       ...configuration.repositoryAnalysis,

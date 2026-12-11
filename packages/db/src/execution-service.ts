@@ -110,7 +110,10 @@ export async function bindExecutionToExternalRun(
   const execution = await prisma.execution.findFirst({
     where: {
       id: executionId,
-      OR: [{ capabilityId: null }, { capabilityId: { not: 'repository.analyze.v1' } }],
+      OR: [
+        { capabilityId: null },
+        { capabilityId: { not: 'repository.analyze.v1' } },
+      ],
       status: 'RUNNING',
       externalRunId,
       externalRunAttempt,
@@ -134,7 +137,14 @@ export async function consumeExecutionBootstrapCapability(
     const consumed = await transaction.execution.updateMany({
       where: {
         id: executionId,
-        ...(expectedCapability ? { capabilityId: expectedCapability } : { OR: [{ capabilityId: null }, { capabilityId: { not: 'repository.analyze.v1' } }] }),
+        ...(expectedCapability
+          ? { capabilityId: expectedCapability }
+          : {
+              OR: [
+                { capabilityId: null },
+                { capabilityId: { not: 'repository.analyze.v1' } },
+              ],
+            }),
         status: 'RUNNING',
         externalRunId: null,
         bootstrapCapabilityHash: capabilityHash,
@@ -153,7 +163,14 @@ export async function consumeExecutionBootstrapCapability(
     const execution = await transaction.execution.findFirst({
       where: {
         id: executionId,
-        ...(expectedCapability ? { capabilityId: expectedCapability } : { OR: [{ capabilityId: null }, { capabilityId: { not: 'repository.analyze.v1' } }] }),
+        ...(expectedCapability
+          ? { capabilityId: expectedCapability }
+          : {
+              OR: [
+                { capabilityId: null },
+                { capabilityId: { not: 'repository.analyze.v1' } },
+              ],
+            }),
         status: 'RUNNING',
         externalRunId,
         externalRunAttempt,
@@ -398,7 +415,10 @@ export async function getActiveExecutionBootstrap(
   const execution = await prisma.execution.findFirst({
     where: {
       id: executionId,
-      OR: [{ capabilityId: null }, { capabilityId: { not: 'repository.analyze.v1' } }],
+      OR: [
+        { capabilityId: null },
+        { capabilityId: { not: 'repository.analyze.v1' } },
+      ],
       status: 'RUNNING',
       callbackClaim: { usedAt: null, expiresAt: { gt: now } },
       cancellationRequest: { is: null },
@@ -584,7 +604,14 @@ async function acceptExecutionCallbackWithOptions(
       where: {
         id: options.executionId,
         attemptId: input.attemptId,
-        ...(result.status === 'COMPLETED' ? { OR: [{ capabilityId: null }, { capabilityId: { not: 'repository.analyze.v1' } }] } : {}),
+        ...(result.status === 'COMPLETED'
+          ? {
+              OR: [
+                { capabilityId: null },
+                { capabilityId: { not: 'repository.analyze.v1' } },
+              ],
+            }
+          : {}),
         status: 'RUNNING',
         externalRunId: options.externalRunId,
         callbackClaim: {

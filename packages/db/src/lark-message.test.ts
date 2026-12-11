@@ -34,13 +34,15 @@ test('persists an automation-group conversation outside the legacy CHAT PR path'
     githubAutomationGroup: true,
   });
 
-  expect(create).toHaveBeenCalledWith(expect.objectContaining({
-    data: expect.objectContaining({
-      larkMessage: {
-        create: expect.objectContaining({ kind: 'CONVERSATION' }),
-      },
+  expect(create).toHaveBeenCalledWith(
+    expect.objectContaining({
+      data: expect.objectContaining({
+        larkMessage: {
+          create: expect.objectContaining({ kind: 'CONVERSATION' }),
+        },
+      }),
     }),
-  }));
+  );
 });
 
 test('returns the existing invocation for a repeated Lark event', async () => {
@@ -88,7 +90,11 @@ test('returns the existing invocation for a repeated Lark event', async () => {
       senderOpenId: 'ou-user',
       chatType: 'p2p',
     }),
-  ).resolves.toEqual({ invocationId: 'invocation-1', larkMessageId: 'message-1', created: false });
+  ).resolves.toEqual({
+    invocationId: 'invocation-1',
+    larkMessageId: 'message-1',
+    created: false,
+  });
   expect(invocation.create).toHaveBeenCalledTimes(1);
   expect(larkMessage.findUnique).toHaveBeenCalledTimes(1);
 });

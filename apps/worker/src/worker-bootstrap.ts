@@ -1,7 +1,9 @@
-import { startLarkAttachmentRuntime } from './lark-attachment-runtime';
-import { attachmentPolicySchema } from '@deepauto/contracts';
 import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
+import {
+  attachmentPolicySchema,
+  larkProgressPolicySchema,
+} from '@deepauto/contracts';
 import {
   createLarkTokenCipher,
   createPrismaClient,
@@ -15,8 +17,8 @@ import {
 } from '@deepauto/github';
 import { createFeishuClient } from '@deepauto/lark';
 import {
-  GitHubActionsExecutor,
   GitHubActionsAnalysisExecutor,
+  GitHubActionsExecutor,
   GitHubActionsReviewExecutor,
 } from '@deepauto/runner-manager';
 import { config as loadEnvironmentFile } from 'dotenv';
@@ -30,14 +32,14 @@ import {
   type GitHubActionsWorkerRuntime,
   startGitHubActionsWorkerRuntime,
 } from './github-actions-worker-runtime';
+import { startLarkAttachmentRuntime } from './lark-attachment-runtime';
 import {
   type LarkChatRuntime,
   startLarkChatRuntime,
 } from './lark-chat-runtime';
-import { startPrReviewRuntime } from './pr-review-runtime';
-import { startLarkTaskControlRuntime } from './lark-task-control-runtime';
 import { startLarkProgressRuntime } from './lark-progress-runtime';
-import { larkProgressPolicySchema } from '@deepauto/contracts';
+import { startLarkTaskControlRuntime } from './lark-task-control-runtime';
+import { startPrReviewRuntime } from './pr-review-runtime';
 
 const optionalText = z.preprocess(
   (value) =>
@@ -73,7 +75,9 @@ const workerConfigurationSchema = z.object({
   LARK_ALLOWED_GROUP_CHAT_IDS: optionalText,
   LARK_CONVERSATION_ENABLED: z.enum(['true', 'false']).default('false'),
   LARK_ATTACHMENTS_ENABLED: z.enum(['true', 'false']).default('false'),
-  DEEPAUTO_ARTIFACT_STORAGE_ROOT: optionalText.default('/var/lib/deepauto/artifacts'),
+  DEEPAUTO_ARTIFACT_STORAGE_ROOT: optionalText.default(
+    '/var/lib/deepauto/artifacts',
+  ),
   LARK_REPOSITORY_ANALYSIS_ENABLED: z.enum(['true', 'false']).default('false'),
   LARK_PLAN_TTL_MS: z.coerce
     .number()
@@ -166,8 +170,18 @@ export function parseWorkerConfiguration(
   ) {
     throw new Error('Worker Lark chat configuration is incomplete');
   }
-  if (parsed.data.LARK_REPOSITORY_ANALYSIS_ENABLED === 'true' && (!larkFields.every(Boolean) || !chatFields.every(Boolean))) throw new Error('Worker repository analysis requires complete Lark and model configuration');
-  if (parsed.data.LARK_ATTACHMENTS_ENABLED === 'true' && (!larkFields.every(Boolean) || !chatFields.every(Boolean))) throw new Error('Worker attachment configuration is incomplete');
+  if (
+    parsed.data.LARK_REPOSITORY_ANALYSIS_ENABLED === 'true' &&
+    (!larkFields.every(Boolean) || !chatFields.every(Boolean))
+  )
+    throw new Error(
+      'Worker repository analysis requires complete Lark and model configuration',
+    );
+  if (
+    parsed.data.LARK_ATTACHMENTS_ENABLED === 'true' &&
+    (!larkFields.every(Boolean) || !chatFields.every(Boolean))
+  )
+    throw new Error('Worker attachment configuration is incomplete');
   return parsed.data;
 }
 
@@ -230,7 +244,32 @@ export function startWorkerRuntime(
       ? {
           ...larkBaseConfiguration,
           conversation,
-          repositoryAnalysis: { enabled: configuration.LARK_REPOSITORY_ANALYSIS_ENABLED === 'true', repositoryId: larkBaseConfiguration.repositoryId, repository: larkBaseConfiguration.repository, cipher: larkBaseConfiguration.cipher, allowedGroupChatIds: larkBaseConfiguration.allowedGroupChatIds, readBase: createGitHubRepositoryBaseReader({ appId: configuration.GITHUB_APP_ID, installationId: configuration.GITHUB_APP_INSTALLATION_ID, privateKey: configuration.GITHUB_APP_PRIVATE_KEY }, larkBaseConfiguration.repository, larkBaseConfiguration.repositoryId), readLatestPullRequest: createGitHubRepositoryLatestPullRequestReader({ appId: configuration.GITHUB_APP_ID, installationId: configuration.GITHUB_APP_INSTALLATION_ID, privateKey: configuration.GITHUB_APP_PRIVATE_KEY }, larkBaseConfiguration.repository, larkBaseConfiguration.repositoryId) },
+          repositoryAnalysis: {
+            enabled: configuration.LARK_REPOSITORY_ANALYSIS_ENABLED === 'true',
+            repositoryId: larkBaseConfiguration.repositoryId,
+            repository: larkBaseConfiguration.repository,
+            cipher: larkBaseConfiguration.cipher,
+            allowedGroupChatIds: larkBaseConfiguration.allowedGroupChatIds,
+            readBase: createGitHubRepositoryBaseReader(
+              {
+                appId: configuration.GITHUB_APP_ID,
+                installationId: configuration.GITHUB_APP_INSTALLATION_ID,
+                privateKey: configuration.GITHUB_APP_PRIVATE_KEY,
+              },
+              larkBaseConfiguration.repository,
+              larkBaseConfiguration.repositoryId,
+            ),
+            readLatestPullRequest:
+              createGitHubRepositoryLatestPullRequestReader(
+                {
+                  appId: configuration.GITHUB_APP_ID,
+                  installationId: configuration.GITHUB_APP_INSTALLATION_ID,
+                  privateKey: configuration.GITHUB_APP_PRIVATE_KEY,
+                },
+                larkBaseConfiguration.repository,
+                larkBaseConfiguration.repositoryId,
+              ),
+          },
           redirectUri: configuration.LARK_OAUTH_REDIRECT_URI,
           responsesUrl: configuration.DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL,
           apiKey: configuration.DEEPAUTO_CODEX_UPSTREAM_API_KEY,
@@ -268,7 +307,13 @@ export function startWorkerRuntime(
     },
     controller,
   );
-  const analysisExecutor = new GitHubActionsAnalysisExecutor({ repository: configuration.DEEPAUTO_GITHUB_REPOSITORY, repositoryId: configuration.DEEPAUTO_GITHUB_REPOSITORY_ID }, controller);
+  const analysisExecutor = new GitHubActionsAnalysisExecutor(
+    {
+      repository: configuration.DEEPAUTO_GITHUB_REPOSITORY,
+      repositoryId: configuration.DEEPAUTO_GITHUB_REPOSITORY_ID,
+    },
+    controller,
+  );
   const workerId =
     dependencies.workerId ??
     configuration.DEEPAUTO_WORKER_ID ??
@@ -284,7 +329,8 @@ export function startWorkerRuntime(
       redis,
       githubActionsExecutor: executor,
       analysisExecutor,
-      analysisEnabled: configuration.LARK_REPOSITORY_ANALYSIS_ENABLED === 'true',
+      analysisEnabled:
+        configuration.LARK_REPOSITORY_ANALYSIS_ENABLED === 'true',
       larkTrust: larkBaseConfiguration
         ? {
             appId: larkBaseConfiguration.appId,
@@ -295,13 +341,20 @@ export function startWorkerRuntime(
     },
   );
   const selectControlExecutor = async (executionId: string) => {
-    const execution = await prisma.execution.findUnique({ where: { id: executionId }, select: { capabilityId: true } });
+    const execution = await prisma.execution.findUnique({
+      where: { id: executionId },
+      select: { capabilityId: true },
+    });
     if (!execution) throw new Error('Execution unavailable');
-    return execution.capabilityId === 'repository.analyze.v1' ? analysisExecutor : executor;
+    return execution.capabilityId === 'repository.analyze.v1'
+      ? analysisExecutor
+      : executor;
   };
   const controlExecutor = {
-    getStatus: async (request: Parameters<typeof executor.getStatus>[0]) => (await selectControlExecutor(request.executionId)).getStatus(request),
-    cancel: async (request: Parameters<typeof executor.cancel>[0]) => (await selectControlExecutor(request.executionId)).cancel(request),
+    getStatus: async (request: Parameters<typeof executor.getStatus>[0]) =>
+      (await selectControlExecutor(request.executionId)).getStatus(request),
+    cancel: async (request: Parameters<typeof executor.cancel>[0]) =>
+      (await selectControlExecutor(request.executionId)).cancel(request),
   };
   const controlRuntime = startExecutionControlWorkerRuntime(
     {
@@ -369,10 +422,21 @@ export function startWorkerRuntime(
         )
       : undefined;
 
-  const attachmentRuntime = larkConfiguration && larkClient ? startLarkAttachmentRuntime(prisma, {
-    ...larkConfiguration, enabled: configuration.LARK_ATTACHMENTS_ENABLED === 'true',
-    policy: attachmentPolicySchema.parse({ enabled: configuration.LARK_ATTACHMENTS_ENABLED === 'true', storageRoot: configuration.DEEPAUTO_ARTIFACT_STORAGE_ROOT }),
-  }, larkClient) : undefined;
+  const attachmentRuntime =
+    larkConfiguration && larkClient
+      ? startLarkAttachmentRuntime(
+          prisma,
+          {
+            ...larkConfiguration,
+            enabled: configuration.LARK_ATTACHMENTS_ENABLED === 'true',
+            policy: attachmentPolicySchema.parse({
+              enabled: configuration.LARK_ATTACHMENTS_ENABLED === 'true',
+              storageRoot: configuration.DEEPAUTO_ARTIFACT_STORAGE_ROOT,
+            }),
+          },
+          larkClient,
+        )
+      : undefined;
 
   return createWorkerRuntime(
     executionRuntime,

@@ -74,7 +74,16 @@ export async function cancelConversationExecutionTarget(
         larkMessage: {
           appId: input.appId,
           tenantKey: input.tenantKey,
-          kind: { in: ['CHAT', 'CONVERSATION', 'PLAN_EXECUTION', 'REPOSITORY_ANALYSIS', 'ATTACHMENT', 'ARTIFACT_CONTROL'] },
+          kind: {
+            in: [
+              'CHAT',
+              'CONVERSATION',
+              'PLAN_EXECUTION',
+              'REPOSITORY_ANALYSIS',
+              'ATTACHMENT',
+              'ARTIFACT_CONTROL',
+            ],
+          },
         },
       },
     },

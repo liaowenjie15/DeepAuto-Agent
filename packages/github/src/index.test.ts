@@ -112,10 +112,12 @@ test('normalizes a GitHub PR inline comment using its PR target and distinct ide
     instruction: 'fix this null access and push',
     idempotencyKey: 'github:review-comment:100',
   });
-  expect(getGitHubPullRequestReviewCommentReceiptTarget(inlinePayload)).toEqual({
-    repository: 'owner/repository',
-    issueNumber: 7,
-  });
+  expect(getGitHubPullRequestReviewCommentReceiptTarget(inlinePayload)).toEqual(
+    {
+      repository: 'owner/repository',
+      issueNumber: 7,
+    },
+  );
 });
 
 test('rejects inline comments with a receipt marker or incomplete PR context', () => {
@@ -140,5 +142,7 @@ test('rejects inline comments with a receipt marker or incomplete PR context', (
       botMention: '@deepauto',
     }),
   ).toBeNull();
-  expect(getGitHubPullRequestReviewCommentReceiptTarget(inlinePayload)).toBeNull();
+  expect(
+    getGitHubPullRequestReviewCommentReceiptTarget(inlinePayload),
+  ).toBeNull();
 });

@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'bun:test';
 import {
-  startLarkTaskControlRuntime,
   type LarkTaskControlRuntimeDependencies,
+  startLarkTaskControlRuntime,
 } from './lark-task-control-runtime';
 
 const configuration = {

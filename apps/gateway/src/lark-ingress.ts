@@ -11,12 +11,12 @@ import type {
   GitHubRepositoryPermissionReader,
 } from '@deepauto/github';
 import { type FeishuClient, parseLarkSdkMessage } from '@deepauto/lark';
-import { createGitHubOAuthBindingUrl } from './github-oauth';
 import {
+  type GitHubAutomationTargetParseResult,
   isGitHubAutomationRequest,
   parseGitHubAutomationTarget,
-  type GitHubAutomationTargetParseResult,
 } from './github-automation-target';
+import { createGitHubOAuthBindingUrl } from './github-oauth';
 import { parseLarkTaskControlCommand } from './lark-task-control-command';
 
 export type LarkIngressConfiguration = {
@@ -108,7 +108,9 @@ export function createLarkIngress(
 
   async function handleGitHubAutomation(
     message: NonNullable<ReturnType<typeof dependencies.parseLarkSdkMessage>>,
-    authorized: Awaited<ReturnType<typeof dependencies.authorizeInboundInvocation>>,
+    authorized: Awaited<
+      ReturnType<typeof dependencies.authorizeInboundInvocation>
+    >,
   ): Promise<boolean> {
     const automation = configuration.githubAutomation;
     if (!automation || !authorized) return false;
@@ -188,7 +190,8 @@ export function createLarkIngress(
         expectedLarkOpenId: message.senderOpenId,
         repository: automation.repository,
         repositoryId: automation.repositoryId,
-        readPermission: (identity) => automation.permissionReader.read(identity),
+        readPermission: (identity) =>
+          automation.permissionReader.read(identity),
       },
     );
     if (!snapshot) {
@@ -265,7 +268,11 @@ export function createLarkIngress(
       reportRejected,
     );
     if (!message) return;
-    if (message.attachments?.length && (!configuration.attachmentsEnabled || !configuration.attachmentCipher)) return;
+    if (
+      message.attachments?.length &&
+      (!configuration.attachmentsEnabled || !configuration.attachmentCipher)
+    )
+      return;
     if (
       message.chatType === 'group' &&
       !allowedGroups.has(message.anchor.chatId)
@@ -283,7 +290,9 @@ export function createLarkIngress(
       return;
     }
 
-    const attachmentRequest = Boolean(message.attachments?.length) || /^\/(?:attachment|artifact)(?:\s|$)/i.test(authorized.instruction);
+    const attachmentRequest =
+      Boolean(message.attachments?.length) ||
+      /^\/(?:attachment|artifact)(?:\s|$)/i.test(authorized.instruction);
     if (attachmentRequest && !configuration.attachmentsEnabled) return;
 
     const command = parseLarkTaskControlCommand(authorized.instruction);
@@ -316,7 +325,7 @@ export function createLarkIngress(
     if (
       !attachmentRequest &&
       !command &&
-      await handleGitHubAutomation(message, authorized)
+      (await handleGitHubAutomation(message, authorized))
     )
       return;
 

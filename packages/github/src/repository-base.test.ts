@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { generateKeyPairSync } from 'node:crypto';
-import { createGitHubRepositoryBaseReader } from './repository-base';
 import type { GitHubFetch } from './actions';
+import { createGitHubRepositoryBaseReader } from './repository-base';
 
 test('plan baseline reads only the configured repository with contents read permission', async () => {
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });

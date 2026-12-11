@@ -126,7 +126,9 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
   constructor(
     configuration: GitHubActionsExecutorConfig,
     private readonly controller: GitHubWorkflowController,
-    private readonly capabilityId: 'repository.change-pr.v1' | 'repository.analyze.v1' = 'repository.change-pr.v1',
+    private readonly capabilityId:
+      | 'repository.change-pr.v1'
+      | 'repository.analyze.v1' = 'repository.change-pr.v1',
   ) {
     this.#configuration =
       githubActionsExecutorConfigSchema.parse(configuration);
@@ -184,7 +186,12 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
           runId: toGitHubRunId(parsedRequest.externalRunId),
         })
       : null;
-    if (workflowRun && this.capabilityId === 'repository.analyze.v1' && workflowRun.displayTitle !== `DeepAuto analysis ${parsedRequest.executionId}`) {
+    if (
+      workflowRun &&
+      this.capabilityId === 'repository.analyze.v1' &&
+      workflowRun.displayTitle !==
+        `DeepAuto analysis ${parsedRequest.executionId}`
+    ) {
       throw new Error('Analysis workflow run identity mismatch');
     }
     return {
@@ -208,7 +215,12 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
           runId: toGitHubRunId(parsedRequest.externalRunId),
         })
       : null;
-    if (workflowRun && this.capabilityId === 'repository.analyze.v1' && workflowRun.displayTitle !== `DeepAuto analysis ${parsedRequest.executionId}`) {
+    if (
+      workflowRun &&
+      this.capabilityId === 'repository.analyze.v1' &&
+      workflowRun.displayTitle !==
+        `DeepAuto analysis ${parsedRequest.executionId}`
+    ) {
       throw new Error('Analysis workflow run identity mismatch');
     }
     const state = executionStateForWorkflowRun(workflowRun);

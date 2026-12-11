@@ -92,7 +92,8 @@ test('repository permission checks immutable repository identity and only admits
       });
     }
     return Response.json({
-      permission: 'maintain', user: { id: 42 },
+      permission: 'maintain',
+      user: { id: 42 },
     });
   };
 
@@ -132,7 +133,8 @@ test('repository permission rejects a collaborator whose numeric identity differ
           full_name: 'liaowenjie15/DeepAuto-Agent',
         })
       : Response.json({
-          permission: 'write', user: { id: 99 },
+          permission: 'write',
+          user: { id: 99 },
         });
 
   await expect(
@@ -157,7 +159,8 @@ test('repository permission denies read and unavailable collaborators', async ()
           full_name: 'liaowenjie15/DeepAuto-Agent',
         })
       : Response.json({
-          permission: 'read', user: { id: 42 },
+          permission: 'read',
+          user: { id: 42 },
         });
   await expect(
     getGitHubRepositoryPermission(

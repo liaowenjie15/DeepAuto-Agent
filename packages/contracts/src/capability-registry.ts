@@ -66,16 +66,26 @@ export const executionCapabilitySchema = z.discriminatedUnion('id', [
 
 export type ExecutionCapability = z.infer<typeof executionCapabilitySchema>;
 
-export const executionCapabilitySnapshotSchema = z.object({
-  id: capabilityIdSchema,
-  policyHash: z.string().regex(/^[a-f0-9]{64}$/),
-  policy: executionCapabilitySchema,
-}).superRefine((snapshot, context) => {
-  const expected = createHash('sha256').update(canonicalize(snapshot.policy)).digest('hex');
-  if (snapshot.id !== snapshot.policy.id || snapshot.policyHash !== expected) {
-    context.addIssue({ code: 'custom', message: 'Capability snapshot binding is invalid' });
-  }
-});
+export const executionCapabilitySnapshotSchema = z
+  .object({
+    id: capabilityIdSchema,
+    policyHash: z.string().regex(/^[a-f0-9]{64}$/),
+    policy: executionCapabilitySchema,
+  })
+  .superRefine((snapshot, context) => {
+    const expected = createHash('sha256')
+      .update(canonicalize(snapshot.policy))
+      .digest('hex');
+    if (
+      snapshot.id !== snapshot.policy.id ||
+      snapshot.policyHash !== expected
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Capability snapshot binding is invalid',
+      });
+    }
+  });
 
 export type ExecutionCapabilitySnapshot = z.infer<
   typeof executionCapabilitySnapshotSchema
@@ -191,5 +201,5 @@ export function allowsExecutionCapabilitySource(
   capability: ExecutionCapability,
   source: string,
 ): boolean {
-  return capability.allowedSources.some(allowed => allowed === source);
+  return capability.allowedSources.some((allowed) => allowed === source);
 }

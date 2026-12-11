@@ -29,7 +29,12 @@ export type FeishuClient = {
   ): Promise<string>;
   replyCard(
     anchor: LarkMessageAnchor,
-    card: { title: string; text: string; buttonText: string; buttonUrl: string },
+    card: {
+      title: string;
+      text: string;
+      buttonText: string;
+      buttonUrl: string;
+    },
     deliveryKey: string,
   ): Promise<string>;
   start(onMessage: (event: unknown) => Promise<void>): Promise<void>;

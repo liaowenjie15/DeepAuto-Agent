@@ -1,7 +1,9 @@
 import {
   allowsExecutionCapabilitySource,
+  createExecutionCapabilitySnapshot,
   executionCapabilitySnapshotSchema,
-  createExecutionCapabilitySnapshot, resolveExecutionCapability, isCurrentRepositoryAnalysisBudget,
+  isCurrentRepositoryAnalysisBudget,
+  resolveExecutionCapability,
 } from '@deepauto/contracts';
 import {
   acceptExecutionCallback,
@@ -89,7 +91,10 @@ export type ExecuteQueuedGitHubActionsJobDependencies = Omit<
     'start' | 'getStatus' | 'isConfiguredForRepository'
   >;
   analysisEnabled?: boolean;
-  analysisExecutor?: Pick<GitHubActionsExecutor, 'start' | 'getStatus' | 'isConfiguredForRepository'>;
+  analysisExecutor?: Pick<
+    GitHubActionsExecutor,
+    'start' | 'getStatus' | 'isConfiguredForRepository'
+  >;
   larkTrust?: { appId: string; tenantKey: string; workspaceId: string };
 };
 
@@ -271,9 +276,15 @@ export async function executeQueuedGitHubActionsJob(
   });
   if (!job) return { status: 'skipped' };
   const isAnalysis = job.capabilityId === 'repository.analyze.v1';
-  const selectedExecutor = isAnalysis ? dependencies.analysisExecutor : dependencies.githubActionsExecutor;
+  const selectedExecutor = isAnalysis
+    ? dependencies.analysisExecutor
+    : dependencies.githubActionsExecutor;
   if (!selectedExecutor || (isAnalysis && !dependencies.analysisEnabled)) {
-    return rejectQueuedGitHubActionsJob(input.jobId, 'Repository analysis is disabled.', dependencies);
+    return rejectQueuedGitHubActionsJob(
+      input.jobId,
+      'Repository analysis is disabled.',
+      dependencies,
+    );
   }
 
   const ownsConversation = await tryClaimConversation(
@@ -300,9 +311,7 @@ export async function executeQueuedGitHubActionsJob(
     const repositoryId = job.invocation.repositoryId;
     if (
       !repositoryId ||
-      !selectedExecutor.isConfiguredForRepository(
-        repositoryId,
-      )
+      !selectedExecutor.isConfiguredForRepository(repositoryId)
     ) {
       return rejectQueuedGitHubActionsJob(
         input.jobId,
@@ -374,7 +383,12 @@ export async function executeQueuedGitHubActionsJob(
           id: job.invocation.actorId,
           workspaceId: trust.workspaceId,
           larkOpenId: anchor.senderOpenId,
-          ...(isAnalysis ? {} : { githubUserId: { not: null }, role: { in: ['OPERATOR' as const, 'ADMIN' as const] } }),
+          ...(isAnalysis
+            ? {}
+            : {
+                githubUserId: { not: null },
+                role: { in: ['OPERATOR' as const, 'ADMIN' as const] },
+              }),
           active: true,
         },
         select: { id: true },
@@ -388,9 +402,20 @@ export async function executeQueuedGitHubActionsJob(
       }
     }
 
-    if (isAnalysis && (!job.repositoryAnalysis || !isCurrentRepositoryAnalysisBudget(job.repositoryAnalysis.budget) ||
-      parsedCapabilitySnapshot.data.policyHash !== createExecutionCapabilitySnapshot(resolveExecutionCapability('repository.analyze.v1')).policyHash)) {
-      return rejectQueuedGitHubActionsJob(input.jobId, 'Analysis policy is no longer admitted.', dependencies);
+    if (
+      isAnalysis &&
+      (!job.repositoryAnalysis ||
+        !isCurrentRepositoryAnalysisBudget(job.repositoryAnalysis.budget) ||
+        parsedCapabilitySnapshot.data.policyHash !==
+          createExecutionCapabilitySnapshot(
+            resolveExecutionCapability('repository.analyze.v1'),
+          ).policyHash)
+    ) {
+      return rejectQueuedGitHubActionsJob(
+        input.jobId,
+        'Analysis policy is no longer admitted.',
+        dependencies,
+      );
     }
     const attempt = await beginJobAttempt(dependencies.prisma, input.jobId);
     if (!attempt) return { status: 'skipped' };
@@ -457,7 +482,11 @@ export async function executeQueuedGitHubActionsJob(
         // Dispatch may have succeeded despite a lost response. Retain the
         // execution/lease for bootstrap or expiry; never issue another run.
         releaseConversation = false;
-        return { status: 'dispatched', attemptId: attempt.id, executionId: execution.id };
+        return {
+          status: 'dispatched',
+          attemptId: attempt.id,
+          executionId: execution.id,
+        };
       }
       const retryable = !isAnalysis && isRetryableExecutorStartError(error);
       const callback = await acceptExecutionCallback(dependencies.prisma, {

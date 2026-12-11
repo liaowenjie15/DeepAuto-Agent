@@ -498,7 +498,19 @@ test('online phases bind run, repository, attempt and independent sequence space
 });
 
 test('obsolete queued notifications are skipped and UNKNOWN delivery stops later phase generation', async () => {
-  const running = await task({ jobStatus: 'QUEUED', state: 'WAITING_PR' });
+  await prisma.workspaceRepository.create({
+    data: { workspaceId, providerRepositoryId: configuration.repositoryId },
+  });
+  async function createQueuedTask() {
+    const queued = await task({ jobStatus: 'QUEUED', state: 'WAITING_PR' });
+    await prisma.invocation.update({
+      where: { id: queued.invocationId },
+      data: { repositoryId: configuration.repositoryId },
+    });
+    return queued;
+  }
+
+  const running = await createQueuedTask();
   await createNextLarkNotification(prisma, configuration);
   expect(
     await prisma.larkNotification.count({ where: { messageId: running.id } }),
@@ -515,7 +527,7 @@ test('obsolete queued notifications are skipped and UNKNOWN delivery stops later
       })
     ).state,
   ).toBe('SKIPPED');
-  const queued = await task({ jobStatus: 'QUEUED', state: 'WAITING_PR' });
+  const queued = await createQueuedTask();
   await createNextLarkNotification(prisma, configuration);
   const claimed = await claimLarkNotification(prisma, configuration);
   expect(claimed).not.toBeNull();

@@ -35,14 +35,7 @@ const repositoryIdentitySchema = z.object({
   full_name: z.string().trim().min(1),
 });
 const repositoryPermissionSchema = z.object({
-  permission: z.enum([
-    'admin',
-    'maintain',
-    'write',
-    'triage',
-    'read',
-    'none',
-  ]),
+  permission: z.enum(['admin', 'maintain', 'write', 'triage', 'read', 'none']),
   user: z.object({
     id: z.union([z.number().int().positive(), z.string().regex(/^\d+$/)]),
   }),

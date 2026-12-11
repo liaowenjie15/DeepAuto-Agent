@@ -276,19 +276,16 @@ test('creates or safely reuses a durable GitHub invocation by verified comment i
 test('rejects an unverified GitHub durable invocation idempotency key', async () => {
   const invocation = { create: mock() };
   await expect(
-    createOrGetGitHubAutomationInvocation(
-      { invocation } as never,
-      {
-        workspaceId: 'workspace-1',
-        actorId: 'member-1',
-        repositoryId: '1423344804',
-        conversationKey: 'github:repository:1423344804:pr:7',
-        anchor: 'comment',
-        instruction: '@deepauto 修一下',
-        idempotencyKey: 'delivery-1',
-        receivedAt: '2026-12-10T00:00:00.000Z',
-      },
-    ),
+    createOrGetGitHubAutomationInvocation({ invocation } as never, {
+      workspaceId: 'workspace-1',
+      actorId: 'member-1',
+      repositoryId: '1423344804',
+      conversationKey: 'github:repository:1423344804:pr:7',
+      anchor: 'comment',
+      instruction: '@deepauto 修一下',
+      idempotencyKey: 'delivery-1',
+      receivedAt: '2026-12-10T00:00:00.000Z',
+    }),
   ).resolves.toBeNull();
   expect(invocation.create).not.toHaveBeenCalled();
 });

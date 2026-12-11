@@ -1,5 +1,8 @@
-import { inboundAttachmentReferenceSchema, type InboundAttachmentReference } from '@deepauto/contracts';
 import type { InboundInvocation } from '@deepauto/contracts';
+import {
+  type InboundAttachmentReference,
+  inboundAttachmentReferenceSchema,
+} from '@deepauto/contracts';
 import { z } from 'zod';
 import { normalizeLarkMessage } from './normalize-message';
 
@@ -135,14 +138,22 @@ export function parseLarkSdkMessage(
   let attachments: InboundAttachmentReference[] = [];
   let instruction: string | null = null;
   if (message.message_type === 'image' || message.message_type === 'file') {
-    const reference = message.message_type === 'image'
-      ? z.object({ image_key: z.string().min(1).max(512) }).safeParse(content)
-      : z.object({ file_key: z.string().min(1).max(512), file_name: z.string().min(1).max(255) }).safeParse(content);
+    const reference =
+      message.message_type === 'image'
+        ? z.object({ image_key: z.string().min(1).max(512) }).safeParse(content)
+        : z
+            .object({
+              file_key: z.string().min(1).max(512),
+              file_name: z.string().min(1).max(255),
+            })
+            .safeParse(content);
     if (!reference.success) return reject(onRejected, 'invalid_content');
     const value = reference.data;
-    const attachment = inboundAttachmentReferenceSchema.safeParse('image_key' in value
-      ? { kind: 'image', resourceKey: value.image_key }
-      : { kind: 'file', resourceKey: value.file_key, name: value.file_name });
+    const attachment = inboundAttachmentReferenceSchema.safeParse(
+      'image_key' in value
+        ? { kind: 'image', resourceKey: value.image_key }
+        : { kind: 'file', resourceKey: value.file_key, name: value.file_name },
+    );
     if (!attachment.success) return reject(onRejected, 'invalid_content');
     attachments = [attachment.data];
   } else {
@@ -154,12 +165,22 @@ export function parseLarkSdkMessage(
       // representation instead of mixing attachment identity across locales.
       const locales = Object.values(post.data);
       if (locales.length !== 1) return reject(onRejected, 'invalid_content');
-      attachments = locales[0]!.content.flatMap(line => line.flatMap(element =>
-        element.tag === 'img' && element.image_key ? [{ kind: 'image' as const, resourceKey: element.image_key }] : []));
+      attachments = locales[0]!.content.flatMap((line) =>
+        line.flatMap((element) =>
+          element.tag === 'img' && element.image_key
+            ? [{ kind: 'image' as const, resourceKey: element.image_key }]
+            : [],
+        ),
+      );
     }
   }
-  if (!z.array(inboundAttachmentReferenceSchema).safeParse(attachments).success) return reject(onRejected, 'invalid_content');
-  if (attachments.length > 3 || new Set(attachments.map(item => item.resourceKey)).size !== attachments.length)
+  if (!z.array(inboundAttachmentReferenceSchema).safeParse(attachments).success)
+    return reject(onRejected, 'invalid_content');
+  if (
+    attachments.length > 3 ||
+    new Set(attachments.map((item) => item.resourceKey)).size !==
+      attachments.length
+  )
     return reject(onRejected, 'invalid_content');
   if (
     instruction &&
@@ -171,13 +192,15 @@ export function parseLarkSdkMessage(
       leadingMention &&
       message.mentions?.some(
         (mention) =>
-          mention.key === leadingMention && mention.id.open_id === input.botOpenId,
+          mention.key === leadingMention &&
+          mention.id.open_id === input.botOpenId,
       )
     ) {
       instruction = instruction.slice(leadingMention.length).trimStart();
     }
   }
-  if (!instruction && attachments.length) instruction = '已发送附件，请确认接收。';
+  if (!instruction && attachments.length)
+    instruction = '已发送附件，请确认接收。';
   if (!instruction) return reject(onRejected, 'invalid_content');
   const createdAt = Number(message.create_time);
   if (!Number.isSafeInteger(createdAt) || createdAt <= 0)

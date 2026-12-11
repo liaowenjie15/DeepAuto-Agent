@@ -1,6 +1,6 @@
 import {
-  executionProgressRequestSchema,
   type ExecutionProgressRequest,
+  executionProgressRequestSchema,
 } from '@deepauto/contracts';
 import type { PrismaClient } from './generated/prisma/client';
 

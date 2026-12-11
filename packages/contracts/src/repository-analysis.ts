@@ -1,6 +1,10 @@
 import { z } from 'zod';
 
-export const repositoryAnalysisBudgetTierSchema = z.enum(['low', 'medium', 'high']);
+export const repositoryAnalysisBudgetTierSchema = z.enum([
+  'low',
+  'medium',
+  'high',
+]);
 export type RepositoryAnalysisBudgetTier = z.infer<
   typeof repositoryAnalysisBudgetTierSchema
 >;
@@ -64,7 +68,10 @@ export const repositoryAnalysisResultSchema = z
     evidence: z.array(repositoryAnalysisEvidenceSchema).max(100),
     inspectedScope: z.array(z.string().trim().min(1).max(512)).max(600),
     uncoveredReasons: z.array(z.string().trim().min(1).max(1_000)).max(50),
-    repository: z.string().trim().regex(/^[^/\s]+\/[^/\s]+$/),
+    repository: z
+      .string()
+      .trim()
+      .regex(/^[^/\s]+\/[^/\s]+$/),
     fixedCommit: z.string().regex(/^[a-f0-9]{40}$/i),
     completedAt: z.iso.datetime(),
     usedBudget: z.object({
@@ -84,7 +91,11 @@ export const repositoryAnalysisResultSchema = z
       });
     }
     if (value.status === 'incomplete' && value.uncoveredReasons.length === 0) {
-      context.addIssue({ code: 'custom', path: ['uncoveredReasons'], message: 'Incomplete analysis requires remaining scope' });
+      context.addIssue({
+        code: 'custom',
+        path: ['uncoveredReasons'],
+        message: 'Incomplete analysis requires remaining scope',
+      });
     }
     for (const evidence of value.evidence) {
       if (evidence.endLine < evidence.startLine) {
@@ -102,7 +113,10 @@ export type RepositoryAnalysisResult = z.infer<
 
 export const repositoryAnalysisCheckpointSchema = z.object({
   version: z.literal('repository-analysis-checkpoint.v1'),
-  repository: z.string().trim().regex(/^[^/\s]+\/[^/\s]+$/),
+  repository: z
+    .string()
+    .trim()
+    .regex(/^[^/\s]+\/[^/\s]+$/),
   fixedCommit: z.string().regex(/^[a-f0-9]{40}$/i),
   question: z.string().trim().min(1).max(8_000),
   safeSummary: z.string().trim().min(1).max(4_000),
@@ -125,7 +139,10 @@ export type RepositoryAnalysisCheckpoint = z.infer<
 export const repositoryAnalysisRequestSchema = z.object({
   question: z.string().trim().min(1).max(8_000),
   repositoryId: z.string().trim().min(1),
-  repository: z.string().trim().regex(/^[^/\s]+\/[^/\s]+$/),
+  repository: z
+    .string()
+    .trim()
+    .regex(/^[^/\s]+\/[^/\s]+$/),
   ref: z.literal('main'),
   commit: z.string().regex(/^[a-f0-9]{40}$/i),
   budget: repositoryAnalysisBudgetSchema,
@@ -173,10 +190,19 @@ export const repositoryAnalysisBudgetDefaults: Record<
   },
 };
 
-export function budgetForRepositoryQuestion(question: string): RepositoryAnalysisBudget {
+export function budgetForRepositoryQuestion(
+  question: string,
+): RepositoryAnalysisBudget {
   const normalized = question.toLowerCase();
-  if (/(bug|缺陷|修复|调用链|流程|跨文件)/iu.test(normalized) && !/(整个|全面|重构|迁移|架构|跨模块)/u.test(normalized)) return repositoryAnalysisBudgetDefaults.medium;
-  if (normalized.length <= 180 && !/(整个|全部|全面|重构|迁移|所有|架构|跨模块)/u.test(normalized)) {
+  if (
+    /(bug|缺陷|修复|调用链|流程|跨文件)/iu.test(normalized) &&
+    !/(整个|全面|重构|迁移|架构|跨模块)/u.test(normalized)
+  )
+    return repositoryAnalysisBudgetDefaults.medium;
+  if (
+    normalized.length <= 180 &&
+    !/(整个|全部|全面|重构|迁移|所有|架构|跨模块)/u.test(normalized)
+  ) {
     return repositoryAnalysisBudgetDefaults.low;
   }
   if (/(整个|全部|全面|重构|迁移|所有|架构|跨模块)/u.test(normalized)) {
@@ -186,27 +212,62 @@ export function budgetForRepositoryQuestion(question: string): RepositoryAnalysi
 }
 
 // Exact server policy; a caller cannot enlarge one dimension under a known tier.
-export function isCurrentRepositoryAnalysisBudget(input: unknown): input is RepositoryAnalysisBudget {
+export function isCurrentRepositoryAnalysisBudget(
+  input: unknown,
+): input is RepositoryAnalysisBudget {
   const parsed = repositoryAnalysisBudgetSchema.safeParse(input);
   if (!parsed.success) return false;
   const policy = repositoryAnalysisBudgetDefaults[parsed.data.tier];
-  return Object.entries(policy).every(([key, value]) => parsed.data[key as keyof RepositoryAnalysisBudget] === value);
+  return Object.entries(policy).every(
+    ([key, value]) =>
+      parsed.data[key as keyof RepositoryAnalysisBudget] === value,
+  );
 }
 export const repositoryAnalysisAdmissionLimits = {
-  actorConcurrent: 1, workspaceConcurrent: 3, dailyTasks: 30, dailyInputTokens: 600_000,
-  dailyOutputTokens: 60_000, chainSegments: 3, chainInputTokens: 400_000,
-  chainOutputTokens: 40_000, chainFiles: 400, chainSourceBytes: 6 * 1024 * 1024,
-  chainToolCalls: 400, chainTimeoutSeconds: 3_000, modelCalls: 20,
+  actorConcurrent: 1,
+  workspaceConcurrent: 3,
+  dailyTasks: 30,
+  dailyInputTokens: 600_000,
+  dailyOutputTokens: 60_000,
+  chainSegments: 3,
+  chainInputTokens: 400_000,
+  chainOutputTokens: 40_000,
+  chainFiles: 400,
+  chainSourceBytes: 6 * 1024 * 1024,
+  chainToolCalls: 400,
+  chainTimeoutSeconds: 3_000,
+  modelCalls: 20,
 } as const;
 
 export function assessRepositoryQuestion(question: string): {
-  taskType: 'metadata' | 'analysis' | 'change'; tier: RepositoryAnalysisBudgetTier;
-  reason: string; expectedScope: 'metadata' | 'local' | 'cross-module'; uncertain: boolean;
+  taskType: 'metadata' | 'analysis' | 'change';
+  tier: RepositoryAnalysisBudgetTier;
+  reason: string;
+  expectedScope: 'metadata' | 'local' | 'cross-module';
+  uncertain: boolean;
 } {
   const metadata = /^(?:PR编号|最近.*PR)/i.test(question.trim());
-  if (metadata) return { taskType: 'metadata', tier: 'low', reason: '限定仓库的一页元数据查询', expectedScope: 'metadata', uncertain: false };
+  if (metadata)
+    return {
+      taskType: 'metadata',
+      tier: 'low',
+      reason: '限定仓库的一页元数据查询',
+      expectedScope: 'metadata',
+      uncertain: false,
+    };
   const tier = budgetForRepositoryQuestion(question).tier;
-  return { taskType: /修复|修改|实现|重构|迁移|fix|implement|refactor/i.test(question) ? 'change' : 'analysis', tier,
-    reason: tier === 'high' ? '问题涉及仓库整体或跨模块范围' : tier === 'medium' ? '问题可能涉及调用链或缺陷定位' : '问题初估为局部静态分析',
-    expectedScope: tier === 'high' ? 'cross-module' : 'local', uncertain: true };
+  return {
+    taskType: /修复|修改|实现|重构|迁移|fix|implement|refactor/i.test(question)
+      ? 'change'
+      : 'analysis',
+    tier,
+    reason:
+      tier === 'high'
+        ? '问题涉及仓库整体或跨模块范围'
+        : tier === 'medium'
+          ? '问题可能涉及调用链或缺陷定位'
+          : '问题初估为局部静态分析',
+    expectedScope: tier === 'high' ? 'cross-module' : 'local',
+    uncertain: true,
+  };
 }

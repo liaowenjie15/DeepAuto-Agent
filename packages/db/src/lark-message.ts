@@ -1,8 +1,11 @@
-import { inboundAttachmentReferenceSchema, type InboundAttachmentReference } from '@deepauto/contracts';
-import type { LarkTokenCipher } from './lark-token-cipher';
+import {
+  type InboundAttachmentReference,
+  inboundAttachmentReferenceSchema,
+} from '@deepauto/contracts';
 import type { AuthorizedInvocation } from './authorization';
 import type { PrismaClient } from './generated/prisma/client';
 import { parseLarkTaskControlCommand } from './lark-task-control-command';
+import type { LarkTokenCipher } from './lark-token-cipher';
 
 type LarkAnchor = {
   appId: string;
@@ -41,10 +44,22 @@ export async function createOrGetLarkMessage(
     throw new Error('Lark message requires a Feishu invocation');
   }
 
-  const attachmentReferences = input.attachments?.map(item => inboundAttachmentReferenceSchema.parse(item)) ?? [];
-  if (attachmentReferences.length > 3 || (attachmentReferences.length && !input.attachmentCipher)) throw new Error('Attachment admission invalid');
-  const attachmentCommand = /^(?:\/attachment|\/artifact)(?:\s|$)/i.test(input.authorized.instruction.trim());
-  const analysisCommand = /^(?:\/analy[sz]e|\/analysis|分析仓库|分析代码)(?:\s|$)|^PR编号|^最近.*PR/i.test(input.authorized.instruction.trim());
+  const attachmentReferences =
+    input.attachments?.map((item) =>
+      inboundAttachmentReferenceSchema.parse(item),
+    ) ?? [];
+  if (
+    attachmentReferences.length > 3 ||
+    (attachmentReferences.length && !input.attachmentCipher)
+  )
+    throw new Error('Attachment admission invalid');
+  const attachmentCommand = /^(?:\/attachment|\/artifact)(?:\s|$)/i.test(
+    input.authorized.instruction.trim(),
+  );
+  const analysisCommand =
+    /^(?:\/analy[sz]e|\/analysis|分析仓库|分析代码)(?:\s|$)|^PR编号|^最近.*PR/i.test(
+      input.authorized.instruction.trim(),
+    );
   const control = parseLarkTaskControlCommand(input.authorized.instruction);
   // This is server configuration, never an event-supplied kind. Once a scope
   // has used v1, keep routing it to v1 workers even while the flag is disabled.
@@ -83,29 +98,56 @@ export async function createOrGetLarkMessage(
             ...input.anchor,
             senderOpenId: input.senderOpenId,
             chatType: input.chatType === 'p2p' ? 'P2P' : 'GROUP',
-            contextSource: attachmentReferences.length || attachmentCommand
-              ? 'ATTACHMENT_BOUND'
-              : restrictLegacyPullRequest && !conversationProtocol
-                ? githubAutomationGroupContext
-                : 'UNCLASSIFIED',
-            ...(attachmentReferences.length ? { inboundAttachments: { create: attachmentReferences.map((reference, index) => ({
-              workspaceId: input.authorized.workspaceId, actorId: input.authorized.actorId, index, kind: reference.kind,
-              referenceEncrypted: input.attachmentCipher!.encrypt(JSON.stringify(reference), JSON.stringify(['attachment-reference.v1', input.authorized.workspaceId, input.authorized.actorId, input.anchor.appId, input.anchor.tenantKey, input.anchor.messageId, index])),
-              expiresAt: new Date(Date.now() + 7 * 86400_000),
-            })) } } : {}),
-            kind: attachmentReferences.length || /^\/attachment(?:\s|$)/i.test(input.authorized.instruction.trim()) ? 'ATTACHMENT' : attachmentCommand ? 'ARTIFACT_CONTROL' : input.githubAutomation
-              ? 'GITHUB_AUTOMATION'
-              : analysisCommand
-                ? 'REPOSITORY_ANALYSIS'
-                : control
-                  ? /^(?:\/plan|\/execute|方案|执行方案)(?:\s|$)/.test(
-                      input.authorized.instruction.trim(),
-                    )
-                    ? 'PLAN_CONTROL'
-                    : 'TASK_CONTROL'
-                  : conversationProtocol || restrictLegacyPullRequest
-                    ? 'CONVERSATION'
-                    : 'CHAT',
+            contextSource:
+              attachmentReferences.length || attachmentCommand
+                ? 'ATTACHMENT_BOUND'
+                : restrictLegacyPullRequest && !conversationProtocol
+                  ? githubAutomationGroupContext
+                  : 'UNCLASSIFIED',
+            ...(attachmentReferences.length
+              ? {
+                  inboundAttachments: {
+                    create: attachmentReferences.map((reference, index) => ({
+                      workspaceId: input.authorized.workspaceId,
+                      actorId: input.authorized.actorId,
+                      index,
+                      kind: reference.kind,
+                      referenceEncrypted: input.attachmentCipher!.encrypt(
+                        JSON.stringify(reference),
+                        JSON.stringify([
+                          'attachment-reference.v1',
+                          input.authorized.workspaceId,
+                          input.authorized.actorId,
+                          input.anchor.appId,
+                          input.anchor.tenantKey,
+                          input.anchor.messageId,
+                          index,
+                        ]),
+                      ),
+                      expiresAt: new Date(Date.now() + 7 * 86400_000),
+                    })),
+                  },
+                }
+              : {}),
+            kind:
+              attachmentReferences.length ||
+              /^\/attachment(?:\s|$)/i.test(input.authorized.instruction.trim())
+                ? 'ATTACHMENT'
+                : attachmentCommand
+                  ? 'ARTIFACT_CONTROL'
+                  : input.githubAutomation
+                    ? 'GITHUB_AUTOMATION'
+                    : analysisCommand
+                      ? 'REPOSITORY_ANALYSIS'
+                      : control
+                        ? /^(?:\/plan|\/execute|方案|执行方案)(?:\s|$)/.test(
+                            input.authorized.instruction.trim(),
+                          )
+                          ? 'PLAN_CONTROL'
+                          : 'TASK_CONTROL'
+                        : conversationProtocol || restrictLegacyPullRequest
+                          ? 'CONVERSATION'
+                          : 'CHAT',
             // Controls reply directly; no separate reaction is required.
             acknowledgement: control ? 'SKIPPED' : 'PENDING',
             ...(control
@@ -131,9 +173,11 @@ export async function createOrGetLarkMessage(
     });
     return {
       invocationId: invocation.id,
-      larkMessageId: invocation.larkMessage?.id ?? (() => {
-        throw new Error('Lark message creation was not returned');
-      })(),
+      larkMessageId:
+        invocation.larkMessage?.id ??
+        (() => {
+          throw new Error('Lark message creation was not returned');
+        })(),
       created: true,
     };
   } catch (error) {
@@ -396,9 +440,9 @@ export async function markStaleLarkMessagesUnknown(
             | 'CHAT'
             | 'PLAN_EXECUTION'
             | 'CONVERSATION'
-      | 'REPOSITORY_ANALYSIS'
-      | 'ATTACHMENT'
-      | 'ARTIFACT_CONTROL'
+            | 'REPOSITORY_ANALYSIS'
+            | 'ATTACHMENT'
+            | 'ARTIFACT_CONTROL'
             | 'TASK_CONTROL'
             | 'PLAN_CONTROL'
           >;
@@ -440,9 +484,9 @@ export async function markStaleLarkDeliveriesUnknown(
             | 'CHAT'
             | 'PLAN_EXECUTION'
             | 'CONVERSATION'
-      | 'REPOSITORY_ANALYSIS'
-      | 'ATTACHMENT'
-      | 'ARTIFACT_CONTROL'
+            | 'REPOSITORY_ANALYSIS'
+            | 'ATTACHMENT'
+            | 'ARTIFACT_CONTROL'
             | 'TASK_CONTROL'
             | 'PLAN_CONTROL'
           >;
@@ -522,7 +566,12 @@ export async function finishLarkProcessing(
   input: {
     id: string;
     workspaceId: string;
-    state: 'WAITING_ANALYSIS' | 'WAITING_PR' | 'COMPLETED' | 'FAILED' | 'UNKNOWN';
+    state:
+      | 'WAITING_ANALYSIS'
+      | 'WAITING_PR'
+      | 'COMPLETED'
+      | 'FAILED'
+      | 'UNKNOWN';
     finalText?: string;
   },
 ): Promise<void> {
@@ -535,7 +584,11 @@ export async function finishLarkProcessing(
     data: {
       processingState: input.state,
       finalText: input.finalText,
-      processingFinishedAt: ['WAITING_PR', 'WAITING_ANALYSIS'].includes(input.state) ? null : new Date(),
+      processingFinishedAt: ['WAITING_PR', 'WAITING_ANALYSIS'].includes(
+        input.state,
+      )
+        ? null
+        : new Date(),
     },
   });
   if (updated.count !== 1) throw new Error('Lark processing claim was lost');

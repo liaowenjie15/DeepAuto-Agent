@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import {
   createGitHubInstallationAccessToken,
-  type GitHubAppCredentials,
   type GitHubAppClientOptions,
+  type GitHubAppCredentials,
 } from './actions';
 
 // Metadata only. The repository and branch are captured from server settings,
@@ -22,7 +22,15 @@ export function createGitHubRepositoryBaseReader(
     const token = await createGitHubInstallationAccessToken(
       credentials,
       repository,
-      { ...options, fetch: (url, init) => (options.fetch ?? fetch)(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(10_000) }) },
+      {
+        ...options,
+        fetch: (url, init) =>
+          (options.fetch ?? fetch)(url, {
+            ...init,
+            redirect: 'error',
+            signal: AbortSignal.timeout(10_000),
+          }),
+      },
       { contents: 'read' },
     );
     const metadata = await (options.fetch ?? fetch)(

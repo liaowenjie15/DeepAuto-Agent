@@ -314,26 +314,76 @@ export function createGitHubRepositoryLatestPullRequestReader(
   repositoryId: string,
   options: GitHubAppClientOptions = {},
 ) {
-  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) || !/^\d+$/.test(repositoryId))
+  if (
+    !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) ||
+    !/^\d+$/.test(repositoryId)
+  )
     throw new Error('Repository identity is invalid');
   return async () => {
-    const token = await createGitHubInstallationAccessToken(credentials, repository, { ...options, fetch: (url, init) => (options.fetch ?? fetch)(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(10_000) }) },
-      { pull_requests: 'read' });
+    const token = await createGitHubInstallationAccessToken(
+      credentials,
+      repository,
+      {
+        ...options,
+        fetch: (url, init) =>
+          (options.fetch ?? fetch)(url, {
+            ...init,
+            redirect: 'error',
+            signal: AbortSignal.timeout(10_000),
+          }),
+      },
+      { pull_requests: 'read' },
+    );
     const metadata = await (options.fetch ?? fetch)(
       `${(options.apiUrl ?? 'https://api.github.com').replace(/\/$/, '')}/repos/${repository}`,
-      { headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token.token}`,
-        'X-GitHub-Api-Version': '2022-11-28' }, redirect: 'error', signal: AbortSignal.timeout(10_000) });
+      {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${token.token}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
     if (!metadata.ok) throw new Error('Repository identity unavailable');
-    const identity = z.object({ id: z.union([z.string(), z.number().int().positive()]), full_name: z.string() }).parse(await metadata.json());
-    if (String(identity.id) !== repositoryId || identity.full_name !== repository) throw new Error('Repository identity mismatch');
+    const identity = z
+      .object({
+        id: z.union([z.string(), z.number().int().positive()]),
+        full_name: z.string(),
+      })
+      .parse(await metadata.json());
+    if (
+      String(identity.id) !== repositoryId ||
+      identity.full_name !== repository
+    )
+      throw new Error('Repository identity mismatch');
     const response = await (options.fetch ?? fetch)(
       `${(options.apiUrl ?? 'https://api.github.com').replace(/\/$/, '')}/repos/${repository}/pulls?state=all&sort=created&direction=desc&per_page=1`,
-      { headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token.token}`,
-        'X-GitHub-Api-Version': '2022-11-28' }, redirect: 'error', signal: AbortSignal.timeout(10_000) });
-    if (!response.ok) throw new Error('Repository pull request lookup unavailable');
-    const rows = z.array(z.object({ number: z.number().int().positive(), html_url: z.url() })).max(1).parse(await response.json());
+      {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${token.token}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    if (!response.ok)
+      throw new Error('Repository pull request lookup unavailable');
+    const rows = z
+      .array(
+        z.object({ number: z.number().int().positive(), html_url: z.url() }),
+      )
+      .max(1)
+      .parse(await response.json());
     const item = rows[0];
-    if (item && item.html_url !== `https://github.com/${repository}/pull/${item.number}`) throw new Error('Repository pull request URL mismatch');
+    if (
+      item &&
+      item.html_url !== `https://github.com/${repository}/pull/${item.number}`
+    )
+      throw new Error('Repository pull request URL mismatch');
     return item ? { number: item.number, url: item.html_url } : null;
   };
 }

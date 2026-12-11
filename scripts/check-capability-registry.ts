@@ -32,14 +32,26 @@ for (const capability of capabilities) {
   ) {
     errors.push(`${capability.id}: workflow timeout does not match registry`);
   }
-  const analysisAdapter = capability.id === 'repository.analyze.v1'
-    ? readFileSync(join(root, '.github/scripts/repository-analysis-model.mjs'), 'utf8') : '';
+  const analysisAdapter =
+    capability.id === 'repository.analyze.v1'
+      ? readFileSync(
+          join(root, '.github/scripts/repository-analysis-model.mjs'),
+          'utf8',
+        )
+      : '';
   if (
     capability.id === 'repository.analyze.v1'
-      ? !analysisAdapter.includes("'exec', '--ephemeral', '--sandbox', 'read-only'") ||
+      ? !analysisAdapter.includes(
+          "'exec', '--ephemeral', '--sandbox', 'read-only'",
+        ) ||
         !workflow.includes('repository-analysis-runner.mjs') ||
-        !readFileSync(join(root, '.github/scripts/repository-analysis-runner.mjs'), 'utf8').includes("'--network', 'none', '--read-only'")
-      : !workflow.includes(`codex exec --ephemeral --sandbox ${capability.sandbox}`)
+        !readFileSync(
+          join(root, '.github/scripts/repository-analysis-runner.mjs'),
+          'utf8',
+        ).includes("'--network', 'none', '--read-only'")
+      : !workflow.includes(
+          `codex exec --ephemeral --sandbox ${capability.sandbox}`,
+        )
   ) {
     errors.push(`${capability.id}: workflow sandbox does not match registry`);
   }
@@ -58,8 +70,10 @@ for (const capability of capabilities) {
   ) {
     errors.push(`${capability.id}: workflow lacks PR-only write permissions`);
   }
-  if (capability.writePolicy === 'none' &&
-    /(?:contents|pull-requests|issues|checks):\s*write/.test(workflow)) {
+  if (
+    capability.writePolicy === 'none' &&
+    /(?:contents|pull-requests|issues|checks):\s*write/.test(workflow)
+  ) {
     errors.push(`${capability.id}: read-only workflow grants external writes`);
   }
   for (const target of capability.validationTargets) {

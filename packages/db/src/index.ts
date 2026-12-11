@@ -11,8 +11,8 @@ export * from './execution-progress';
 export * from './execution-service';
 export * from './execution-user-control';
 export * from './generated/prisma/client';
-export * from './github-oauth';
 export * from './github-automation';
+export * from './github-oauth';
 export * from './invocation-service';
 export * from './job-lifecycle';
 export * from './job-queue';
@@ -36,11 +36,11 @@ export function createPrismaClient(databaseUrl: string): PrismaClient {
   });
 }
 
+export * from './artifact-storage';
+export * from './artifact-transfer';
+export * from './attachment-retention';
+export * from './attachment-safety';
+export * from './lark-attachment';
 export * from './lark-repository-analysis';
 export * from './repository-analysis-execution';
-export * from './lark-attachment';
 export * from './task-artifact';
-export * from './artifact-storage';
-export * from './attachment-retention';
-export * from './artifact-transfer';
-export * from './attachment-safety';

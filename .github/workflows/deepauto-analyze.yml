@@ -66,4 +66,8 @@ jobs:
         run: node .github/scripts/repository-analysis-failure.mjs
       - name: Remove temporary bootstrap context
         if: always()
-        run: node --input-type=module -e 'import { unlink } from "node:fs/promises"; await unlink(`${process.env.RUNNER_TEMP}/deepauto-analysis-bootstrap.json`).catch(() => {});'
+        run: |
+          node --input-type=module <<'JS'
+          import { unlink } from 'node:fs/promises';
+          await unlink(`${process.env.RUNNER_TEMP}/deepauto-analysis-bootstrap.json`).catch(() => {});
+          JS

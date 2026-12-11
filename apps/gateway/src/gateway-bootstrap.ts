@@ -76,7 +76,9 @@ const gatewayConfigurationSchema = z.object({
   LARK_TASK_CONTROL_ENABLED: z.enum(['true', 'false']).default('false'),
   LARK_CONVERSATION_ENABLED: z.enum(['true', 'false']).default('false'),
   LARK_ATTACHMENTS_ENABLED: z.enum(['true', 'false']).default('false'),
-  DEEPAUTO_ARTIFACT_STORAGE_ROOT: optionalText.default('/var/lib/deepauto/artifacts'),
+  DEEPAUTO_ARTIFACT_STORAGE_ROOT: optionalText.default(
+    '/var/lib/deepauto/artifacts',
+  ),
   LARK_REPOSITORY_ANALYSIS_ENABLED: z.enum(['true', 'false']).default('false'),
   DEEPAUTO_EXECUTION_PROGRESS_ENABLED: z
     .enum(['true', 'false'])
@@ -340,7 +342,11 @@ export function parseGatewayConfiguration(
       throw new Error(
         'Gateway repository analysis configuration is incomplete',
       );
-    if (parsed.data.LARK_ATTACHMENTS_ENABLED === 'true' && (!lark || !githubActions || !githubAppCredentials || !codexProxy)) throw new Error('Gateway attachment configuration is incomplete');
+    if (
+      parsed.data.LARK_ATTACHMENTS_ENABLED === 'true' &&
+      (!lark || !githubActions || !githubAppCredentials || !codexProxy)
+    )
+      throw new Error('Gateway attachment configuration is incomplete');
     const redisUrl = parsed.data.REDIS_URL;
     if (lark && !redisUrl) {
       throw new Error('Gateway configuration is invalid');
@@ -378,7 +384,8 @@ export function parseGatewayConfiguration(
               botOpenId: lark.botOpenId,
               conversationEnabled:
                 parsed.data.LARK_CONVERSATION_ENABLED === 'true',
-              attachmentsEnabled: parsed.data.LARK_ATTACHMENTS_ENABLED === 'true',
+              attachmentsEnabled:
+                parsed.data.LARK_ATTACHMENTS_ENABLED === 'true',
               attachmentCipher: createLarkTokenCipher(lark.encryptionKey),
               taskControlEnabled:
                 parsed.data.LARK_TASK_CONTROL_ENABLED === 'true',
@@ -392,13 +399,27 @@ export function parseGatewayConfiguration(
             }
           : undefined,
       appConfiguration: {
-        attachments: lark && githubActions && githubAppCredentials ? {
-          enabled: parsed.data.LARK_ATTACHMENTS_ENABLED === 'true', workspaceId: lark.workspaceId, appId: lark.appId, tenantKey: lark.tenantKey,
-          repositoryId: githubActions.oidcTrustPolicy.repositoryId,
-          allowedGroupChatIds: (parsed.data.LARK_ALLOWED_GROUP_CHAT_IDS ?? '').split(',').map(value => value.trim()).filter(Boolean),
-          cipher: createLarkTokenCipher(lark.encryptionKey), storageRoot: parsed.data.DEEPAUTO_ARTIFACT_STORAGE_ROOT,
-          oidcTrustPolicy: githubActions.oidcTrustPolicy, controller: createGitHubAppWorkflowController(githubAppCredentials),
-        } : undefined,
+        attachments:
+          lark && githubActions && githubAppCredentials
+            ? {
+                enabled: parsed.data.LARK_ATTACHMENTS_ENABLED === 'true',
+                workspaceId: lark.workspaceId,
+                appId: lark.appId,
+                tenantKey: lark.tenantKey,
+                repositoryId: githubActions.oidcTrustPolicy.repositoryId,
+                allowedGroupChatIds: (
+                  parsed.data.LARK_ALLOWED_GROUP_CHAT_IDS ?? ''
+                )
+                  .split(',')
+                  .map((value) => value.trim())
+                  .filter(Boolean),
+                cipher: createLarkTokenCipher(lark.encryptionKey),
+                storageRoot: parsed.data.DEEPAUTO_ARTIFACT_STORAGE_ROOT,
+                oidcTrustPolicy: githubActions.oidcTrustPolicy,
+                controller:
+                  createGitHubAppWorkflowController(githubAppCredentials),
+              }
+            : undefined,
         executionProgressEnabled:
           parsed.data.DEEPAUTO_EXECUTION_PROGRESS_ENABLED === 'true',
         prisma: createPrismaClient(parsed.data.DATABASE_URL),

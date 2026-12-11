@@ -186,11 +186,10 @@ test('leaves group PR admission to the Gateway when GitHub automation is enabled
   await runLarkChatAgent(prisma, configuration, groupInput);
   expect(capturedToolNames).toContain('openPullRequest');
 
-  await runLarkChatAgent(
-    prisma,
-    configuration,
-    { ...groupInput, legacyPullRequestAllowed: false },
-  );
+  await runLarkChatAgent(prisma, configuration, {
+    ...groupInput,
+    legacyPullRequestAllowed: false,
+  });
   expect(capturedToolNames).not.toContain('openPullRequest');
 });
 

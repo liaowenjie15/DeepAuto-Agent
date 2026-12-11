@@ -421,7 +421,9 @@ export async function getActiveGitHubIdentityBinding(
       githubLogin: true,
       version: true,
       invalidatedAt: true,
-      member: { select: { active: true, larkOpenId: true, githubUserId: true } },
+      member: {
+        select: { active: true, larkOpenId: true, githubUserId: true },
+      },
     },
   });
   if (

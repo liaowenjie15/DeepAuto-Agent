@@ -1,14 +1,14 @@
-import type { Prisma, PrismaClient } from './generated/prisma/client';
-import { cancelConversationExecutionTarget } from './execution-user-control';
-import { parseLarkTaskControlCommand } from './lark-task-control-command';
-import type { LarkTokenCipher } from './lark-token-cipher';
 import type { TaskProgressView } from '@deepauto/contracts';
+import type { ConversationConfiguration } from './conversation-context';
 import {
   controlConversationPlan,
-  preparePlanExecution,
   type PlanBase,
+  preparePlanExecution,
 } from './conversation-plan';
-import type { ConversationConfiguration } from './conversation-context';
+import { cancelConversationExecutionTarget } from './execution-user-control';
+import type { Prisma, PrismaClient } from './generated/prisma/client';
+import { parseLarkTaskControlCommand } from './lark-task-control-command';
+import type { LarkTokenCipher } from './lark-token-cipher';
 
 export type LarkTaskControlConfiguration = {
   appId: string;
@@ -47,7 +47,13 @@ export const taskSelect = {
           id: true,
           status: true,
           capabilityId: true,
-          repositoryAnalysis: { select: { publicId: true, resultStatus: true, softLimitReached: true } },
+          repositoryAnalysis: {
+            select: {
+              publicId: true,
+              resultStatus: true,
+              softLimitReached: true,
+            },
+          },
           currentAttemptNumber: true,
           updatedAt: true,
           attempts: {
@@ -160,7 +166,8 @@ const labels: Record<string, string> = {
 
 function taskState(task: Task): string {
   if (task.cancelledAt) return 'CANCELLED';
-  if (task.invocation.job?.repositoryAnalysis?.resultStatus === 'incomplete') return 'INCOMPLETE';
+  if (task.invocation.job?.repositoryAnalysis?.resultStatus === 'incomplete')
+    return 'INCOMPLETE';
   return task.invocation.job?.status ?? task.processingState;
 }
 
@@ -174,9 +181,13 @@ function taskLine(task: Task, now: Date): string {
   const job = task.invocation.job;
   const attempt = currentAttempt(task);
   const state = taskState(task);
-  const terminal = ['COMPLETED', 'INCOMPLETE', 'FAILED', 'CANCELLED', 'TIMED_OUT'].includes(
-    state,
-  );
+  const terminal = [
+    'COMPLETED',
+    'INCOMPLETE',
+    'FAILED',
+    'CANCELLED',
+    'TIMED_OUT',
+  ].includes(state);
   const finished = terminal
     ? (attempt?.execution?.finishedAt ??
       attempt?.finishedAt ??
@@ -493,7 +504,16 @@ export async function processLarkTaskControl(
         appId: configuration.appId,
         tenantKey: configuration.tenantKey,
         chatId: message.chatId,
-        kind: { in: ['CHAT', 'CONVERSATION', 'PLAN_EXECUTION', 'REPOSITORY_ANALYSIS', 'ATTACHMENT', 'ARTIFACT_CONTROL'] },
+        kind: {
+          in: [
+            'CHAT',
+            'CONVERSATION',
+            'PLAN_EXECUTION',
+            'REPOSITORY_ANALYSIS',
+            'ATTACHMENT',
+            'ARTIFACT_CONTROL',
+          ],
+        },
         invocation: {
           source: 'FEISHU',
           workspaceId: configuration.workspaceId,
@@ -528,7 +548,9 @@ export async function processLarkTaskControl(
           { invocation: { job: { status: { in: ['QUEUED', 'RUNNING'] } } } },
           {
             invocation: { job: { is: null } },
-            processingState: { in: ['QUEUED', 'CLAIMED', 'WAITING_PR', 'WAITING_ANALYSIS'] },
+            processingState: {
+              in: ['QUEUED', 'CLAIMED', 'WAITING_PR', 'WAITING_ANALYSIS'],
+            },
           },
         ],
       };
@@ -549,7 +571,9 @@ export async function processLarkTaskControl(
                   { invocation: { job: { status: 'RUNNING' } } },
                   {
                     invocation: { job: { is: null } },
-                    processingState: { in: ['CLAIMED', 'WAITING_PR', 'WAITING_ANALYSIS'] },
+                    processingState: {
+                      in: ['CLAIMED', 'WAITING_PR', 'WAITING_ANALYSIS'],
+                    },
                   },
                 ],
               },

@@ -1,9 +1,9 @@
-import type { PrismaClient } from './generated/prisma/client';
 import {
-  larkProgressPolicySchema,
   type LarkProgressPolicy,
+  larkProgressPolicySchema,
 } from '@deepauto/contracts';
-import { taskSelect, taskProgressView } from './lark-task-control';
+import type { PrismaClient } from './generated/prisma/client';
+import { taskProgressView, taskSelect } from './lark-task-control';
 
 export type LarkProgressScope = {
   appId: string;
@@ -15,7 +15,8 @@ export type LarkProgressScope = {
 };
 
 const text: Record<string, string> = {
-  ANALYSIS_BUDGET: '仓库分析已接近本档预算，正在停止扩展读取并生成当前报告。若结果不完整，可缩小范围或在报告完成后明确追加额度续接。',
+  ANALYSIS_BUDGET:
+    '仓库分析已接近本档预算，正在停止扩展读取并生成当前报告。若结果不完整，可缩小范围或在报告完成后明确追加额度续接。',
   QUEUED: '任务已排队，正在等待处理。',
   STARTED: '代码任务已开始。',
   EXECUTING: '代码任务正在执行。',
@@ -39,9 +40,20 @@ export async function createNextLarkNotification(
     where: {
       appId: scope.appId,
       tenantKey: scope.tenantKey,
-      kind: { in: ['CHAT', 'CONVERSATION', 'PLAN_EXECUTION', 'REPOSITORY_ANALYSIS', 'ATTACHMENT', 'ARTIFACT_CONTROL'] },
+      kind: {
+        in: [
+          'CHAT',
+          'CONVERSATION',
+          'PLAN_EXECUTION',
+          'REPOSITORY_ANALYSIS',
+          'ATTACHMENT',
+          'ARTIFACT_CONTROL',
+        ],
+      },
       invocation: { source: 'FEISHU', workspaceId: scope.workspaceId },
-      processingState: { in: ['QUEUED', 'CLAIMED', 'WAITING_PR', 'WAITING_ANALYSIS'] },
+      processingState: {
+        in: ['QUEUED', 'CLAIMED', 'WAITING_PR', 'WAITING_ANALYSIS'],
+      },
     },
     orderBy: [{ progressScannedAt: 'asc' }, { id: 'asc' }],
     take: 50,
@@ -78,8 +90,19 @@ export async function createNextLarkNotification(
           id: candidate.id,
           appId: scope.appId,
           tenantKey: scope.tenantKey,
-          kind: { in: ['CHAT', 'CONVERSATION', 'PLAN_EXECUTION', 'REPOSITORY_ANALYSIS', 'ATTACHMENT', 'ARTIFACT_CONTROL'] },
-          processingState: { in: ['QUEUED', 'CLAIMED', 'WAITING_PR', 'WAITING_ANALYSIS'] },
+          kind: {
+            in: [
+              'CHAT',
+              'CONVERSATION',
+              'PLAN_EXECUTION',
+              'REPOSITORY_ANALYSIS',
+              'ATTACHMENT',
+              'ARTIFACT_CONTROL',
+            ],
+          },
+          processingState: {
+            in: ['QUEUED', 'CLAIMED', 'WAITING_PR', 'WAITING_ANALYSIS'],
+          },
           invocation: {
             workspaceId: scope.workspaceId,
             actorId: candidate.invocation.actorId,
@@ -149,8 +172,13 @@ export async function createNextLarkNotification(
       ) {
         kind = 'CANCELLING';
         version = String(job?.currentAttemptNumber);
-      } else if (job?.status === 'RUNNING' && job.repositoryAnalysis?.softLimitReached && !history.some(item => item.kind === 'ANALYSIS_BUDGET')) {
-        kind = 'ANALYSIS_BUDGET'; version = String(job.currentAttemptNumber);
+      } else if (
+        job?.status === 'RUNNING' &&
+        job.repositoryAnalysis?.softLimitReached &&
+        !history.some((item) => item.kind === 'ANALYSIS_BUDGET')
+      ) {
+        kind = 'ANALYSIS_BUDGET';
+        version = String(job.currentAttemptNumber);
       } else if (job?.status === 'RUNNING') {
         if (execution && execution.status !== 'RUNNING') return;
         kind = taskProgressView(current, now).phase;
@@ -287,23 +315,38 @@ export async function claimLarkNotification(
           : notification.version === String(job?.currentAttemptNumber ?? 0);
     const phaseMatches =
       notification.kind === 'ANALYSIS_BUDGET'
-        ? Boolean(job?.repositoryAnalysis?.softLimitReached && view.phase !== 'CANCELLING')
-        : notification.kind === 'WAITING'
         ? Boolean(
-            job &&
-              active &&
-              view.phase !== 'CANCELLING' &&
-              (job.status === 'QUEUED' || view.freshness === 'confirmed'),
+            job?.repositoryAnalysis?.softLimitReached &&
+              view.phase !== 'CANCELLING',
           )
-        : notification.kind === 'CHAT_WAITING'
-          ? !job && ['QUEUED', 'CLAIMED'].includes(projection.processingState)
-          : notification.kind === view.phase;
+        : notification.kind === 'WAITING'
+          ? Boolean(
+              job &&
+                active &&
+                view.phase !== 'CANCELLING' &&
+                (job.status === 'QUEUED' || view.freshness === 'confirmed'),
+            )
+          : notification.kind === 'CHAT_WAITING'
+            ? !job && ['QUEUED', 'CLAIMED'].includes(projection.processingState)
+            : notification.kind === view.phase;
     const fresh =
       notification.kind === 'CANCELLING' ||
       !job ||
       job.status === 'QUEUED' ||
       view.freshness === 'confirmed';
-    const repositoryAllowed = !job || Boolean(message.invocation.repositoryId && await tx.workspaceRepository.findFirst({ where: { workspaceId: scope.workspaceId, providerRepositoryId: message.invocation.repositoryId, enabled: true }, select: { id: true } }));
+    const repositoryAllowed =
+      !job ||
+      Boolean(
+        message.invocation.repositoryId &&
+          (await tx.workspaceRepository.findFirst({
+            where: {
+              workspaceId: scope.workspaceId,
+              providerRepositoryId: message.invocation.repositoryId,
+              enabled: true,
+            },
+            select: { id: true },
+          })),
+      );
     const allowed =
       repositoryAllowed &&
       preference?.enabled !== false &&
