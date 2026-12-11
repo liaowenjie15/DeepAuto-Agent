@@ -1,3 +1,4 @@
+import type { LarkReactionEmoji } from '@deepauto/lark';
 import { expect, mock, test } from 'bun:test';
 import type { LarkChatConfiguration } from './lark-chat-agent';
 import {
@@ -167,7 +168,9 @@ test('uses one contextual reaction for pilot messages and records an uncertain s
       })),
     },
     workspaceMember: { findFirst: mock(async () => ({ id: 'member-1' })) },
-    invocation: { findFirst: mock(async () => ({ instruction: '太感谢了！' })) },
+    invocation: {
+      findFirst: mock(async () => ({ instruction: '太感谢了！' })),
+    },
   } as never;
   const runtime = startLarkChatRuntime(
     prisma,
@@ -197,12 +200,16 @@ test('uses one contextual reaction for pilot messages and records an uncertain s
   );
 });
 
-test.each([
+const reactionCases: [string, LarkReactionEmoji][] = [
   ['你好！', 'WAVE'],
   ['请帮我建个表，谢谢！', 'OnIt'],
   ['这个表怎么打开？', 'THINKING'],
   ['收到', 'OK'],
   ['谢谢'.repeat(1_024), 'OK'],
-])('chooses a local reaction for text %s', (text, emoji) => {
+];
+
+test.each(
+  reactionCases,
+)('chooses a local reaction for text %s', (text, emoji) => {
   expect(selectLarkReaction(text)).toBe(emoji);
 });
