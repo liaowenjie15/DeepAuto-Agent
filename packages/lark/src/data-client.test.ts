@@ -28,7 +28,7 @@ test('builds a bounded Base record list request', () => {
       tableId: 'tbl123456',
     }),
   ).toEqual({
-    path: '/base/v3/bases/base12345/tables/tbl123456/records?limit=20&offset=0',
+    path: '/bitable/v1/apps/base12345/tables/tbl123456/records?page_size=20',
     method: 'GET',
   });
 });
@@ -41,10 +41,26 @@ test('builds the Base table coordinate resolution request', () => {
       tableId: 'tbl123456',
     }),
   ).toEqual({
-    path: '/base/v3/bases/base12345/blocks/list',
-    method: 'POST',
-    body: {},
+    path: '/bitable/v1/apps/base12345/tables?page_size=100',
+    method: 'GET',
   });
+});
+
+test('matches the requested table in a Base with mixed block types', () => {
+  expect(
+    resolvedBaseTableId(
+      {
+        items: [
+          { type: 'docx', block_id: 'document123' },
+          { type: 'table', block_id: 'tbl123456' },
+        ],
+      },
+      'tbl123456',
+    ),
+  ).toBe('tbl123456');
+  expect(
+    resolvedBaseTableId({ items: [{ table_id: 'tbl123456' }] }, 'tbl123456'),
+  ).toBe('tbl123456');
 });
 
 test('retains only a rejected Lark response code for safe diagnostics', async () => {

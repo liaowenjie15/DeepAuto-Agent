@@ -318,6 +318,15 @@ export function startLarkChatRuntime(
           legacyPullRequestAllowed: message.legacyPullRequestAllowed,
         },
       );
+      if (result.ephemeralReply && !result.waitingPr) {
+        await deliver(message.invocationId, message.workspaceId, result.text);
+        await dependencies.finishLarkProcessing(prisma, {
+          id: message.id,
+          workspaceId: message.workspaceId,
+          state: 'COMPLETED',
+        });
+        return;
+      }
       await dependencies.finishLarkProcessing(prisma, {
         id: message.id,
         workspaceId: message.workspaceId,
@@ -455,7 +464,10 @@ export function startLarkChatRuntime(
         kind: {
           in: ['CHAT', 'CONVERSATION', 'PLAN_EXECUTION', 'REPOSITORY_ANALYSIS'],
         },
-        processingState: { in: ['COMPLETED', 'FAILED', 'UNKNOWN'] },
+        OR: [
+          { processingState: 'COMPLETED', finalText: { not: null } },
+          { processingState: { in: ['FAILED', 'UNKNOWN'] } },
+        ],
       },
       orderBy: { createdAt: 'asc' },
       take: 20,

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { type BaseOperation, requestForBaseOperation } from './base-operations';
 
 const apiResponse = z.object({
   code: z.number(),
@@ -36,7 +37,12 @@ export type LarkDataOperation =
   | { action: 'doc.read'; documentId: string }
   | { action: 'doc.append'; documentId: string; text: string }
   | { action: 'wiki.resolve'; nodeToken: string }
-  | { action: 'base.resolve'; appToken: string; tableId: string }
+  | {
+      action: 'base.resolve';
+      appToken: string;
+      tableId: string;
+      pageToken?: string;
+    }
   | { action: 'base.list'; appToken: string; tableId: string }
   | {
       action: 'base.create';
@@ -106,15 +112,16 @@ export function requestForLarkDataOperation(operation: LarkDataOperation): {
   const app = tokenPart.parse(operation.appToken);
   const table = tokenPart.parse(operation.tableId);
   if (operation.action === 'base.resolve') {
+    const params = new URLSearchParams({ page_size: '100' });
+    if (operation.pageToken) params.set('page_token', operation.pageToken);
     return {
-      path: `/base/v3/bases/${app}/blocks/list`,
-      method: 'POST',
-      body: {},
+      path: `/bitable/v1/apps/${app}/tables?${params}`,
+      method: 'GET',
     };
   }
   if (operation.action === 'base.list') {
     return {
-      path: `/base/v3/bases/${app}/tables/${table}/records?limit=20&offset=0`,
+      path: `/bitable/v1/apps/${app}/tables/${table}/records?page_size=20`,
       method: 'GET',
     };
   }
@@ -148,8 +155,9 @@ const wikiDocxResolution = z.object({
 const baseTableBlockList = z.object({
   items: z.array(
     z.object({
-      block_id: tokenPart,
-      type: z.literal('table'),
+      table_id: z.unknown().optional(),
+      block_id: z.unknown().optional(),
+      type: z.string().optional(),
     }),
   ),
 });
@@ -168,7 +176,11 @@ export function resolvedBaseTableId(
   const tableId = tokenPart.safeParse(requestedTableId);
   const parsed = baseTableBlockList.safeParse(result);
   if (!tableId.success || !parsed.success) return undefined;
-  return parsed.data.items.some((block) => block.block_id === tableId.data)
+  return parsed.data.items.some(
+    (block) =>
+      block.table_id === tableId.data ||
+      (block.type === 'table' && block.block_id === tableId.data),
+  )
     ? tableId.data
     : undefined;
 }
@@ -207,37 +219,46 @@ export function createLarkDataClient(configuration: {
     return botToken.value;
   }
 
+  async function executeRequest(
+    { path, method, body }: ReturnType<typeof requestForLarkDataOperation>,
+    token: string,
+  ): Promise<unknown> {
+    const response = await request(`https://open.feishu.cn/open-apis${path}`, {
+      method,
+      redirect: 'error',
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body ? { 'content-type': 'application/json' } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) throw new LarkDataHttpError(response.status);
+    const text = await response.text();
+    if (new TextEncoder().encode(text).byteLength > 100_000)
+      throw new Error('Lark data response is too large');
+    const parsed = apiResponse.safeParse(JSON.parse(text));
+    if (!parsed.success) throw new Error('Lark data operation was rejected');
+    if (parsed.data.code !== 0)
+      throw new LarkDataRejectedError(parsed.data.code);
+    return parsed.data.data ?? null;
+  }
+
   return {
     async execute(
       operation: LarkDataOperation,
       identity: 'bot' | { userAccessToken: string },
     ): Promise<unknown> {
-      const { path, method, body } = requestForLarkDataOperation(operation);
+      const request = requestForLarkDataOperation(operation);
       const token =
         identity === 'bot' ? await botAccessToken() : identity.userAccessToken;
-      const response = await request(
-        `https://open.feishu.cn/open-apis${path}`,
-        {
-          method,
-          headers: {
-            authorization: `Bearer ${token}`,
-            ...(body ? { 'content-type': 'application/json' } : {}),
-          },
-          body: body ? JSON.stringify(body) : undefined,
-          signal: AbortSignal.timeout(10_000),
-        },
+      return executeRequest(request, token);
+    },
+    executeBase(operation: BaseOperation, userAccessToken: string) {
+      return executeRequest(
+        requestForBaseOperation(operation),
+        userAccessToken,
       );
-      if (!response.ok) throw new LarkDataHttpError(response.status);
-      const text = await response.text();
-      if (text.length > 100_000)
-        throw new Error('Lark data response is too large');
-      const parsed = apiResponse.safeParse(JSON.parse(text));
-      if (!parsed.success) {
-        throw new Error('Lark data operation was rejected');
-      }
-      if (parsed.data.code !== 0)
-        throw new LarkDataRejectedError(parsed.data.code);
-      return parsed.data.data ?? null;
     },
   };
 }

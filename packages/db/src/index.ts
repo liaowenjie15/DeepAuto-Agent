@@ -16,6 +16,7 @@ export * from './github-oauth';
 export * from './invocation-service';
 export * from './job-lifecycle';
 export * from './job-queue';
+export * from './lark-base-draft';
 export * from './lark-message';
 export * from './lark-notification';
 export * from './lark-oauth';

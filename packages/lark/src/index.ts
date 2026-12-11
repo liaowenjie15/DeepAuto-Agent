@@ -1,3 +1,4 @@
+export * from './base-operations';
 export * from './client';
 export * from './data-client';
 export * from './message-event';
