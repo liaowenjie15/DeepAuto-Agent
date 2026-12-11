@@ -4,7 +4,7 @@
 
 ## 结论
 
-**如果目标只是「飞书私聊、群聊 @DeepAuto -> 接收任务 -> 及时反馈 -> 原话题回执」，该目录包含 Grain 端大部分可参考的飞书侧逻辑，但不是 DeepAuto 实现的大部分代码。** 可借鉴的是 SDK 长连接、消息准入、表情/话题回复和状态卡的调用方法。Grain 的派发、会话桥接、模型分诊、OAuth 与人员映射在同一目录里，但分别绑定 Grain 的 GitHub Actions、Redis 协议、业务群、运行时与单租户假设；它们应重新接入 DeepAuto 的 Gateway、Workspace、Job、Attempt、Execution 和能力策略。
+**如果目标只是「飞书私聊、群聊 @核动力牛马 -> 接收任务 -> 及时反馈 -> 原话题回执」，该目录包含 Grain 端大部分可参考的飞书侧逻辑，但不是 DeepAuto 实现的大部分代码。** 可借鉴的是 SDK 长连接、消息准入、表情/话题回复和状态卡的调用方法。Grain 的派发、会话桥接、模型分诊、OAuth 与人员映射在同一目录里，但分别绑定 Grain 的 GitHub Actions、Redis 协议、业务群、运行时与单租户假设；它们应重新接入 DeepAuto 的 Gateway、Workspace、Job、Attempt、Execution 和能力策略。
 
 如果目标扩大为「Agent 读写文档、Base、日历和任务」，答案是**否**：这些工具主要在 runner 侧 `lark-cli` + Skills 或另一路 Connector 中，`feishu/` 目录主要负责事件入口和调度，**不是完整的飞书数据工具实现**。参见 [工具总览](./14-grain-niuma-lark-tools-analysis.md) 与 [入站链路](./15-grain-niuma-feishu-message-dispatch-report.md)。
 

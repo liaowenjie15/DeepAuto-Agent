@@ -53,6 +53,7 @@ jobs:
       EXECUTION_ID: ${{ inputs.execution_id }}
       DEEPAUTO_BOOTSTRAP_CAPABILITY: ${{ inputs.bootstrap_capability }}
       DEEPAUTO_STATE_NAME: deepauto-${{ github.run_id }}-${{ github.run_attempt }}
+      DEEPAUTO_PROGRESS_ENABLED: ${{ vars.DEEPAUTO_EXECUTION_PROGRESS_ENABLED }}
     steps:
       - name: Check out sandbox repository without persisted credentials
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -69,6 +70,8 @@ jobs:
           DEEPAUTO_STATE_DIR="$RUNNER_TEMP/$DEEPAUTO_STATE_NAME"
           mkdir -p "$DEEPAUTO_STATE_DIR"
           chmod 700 "$DEEPAUTO_STATE_DIR"
+          cp "$GITHUB_WORKSPACE/.github/scripts/execution-progress.mjs" "$DEEPAUTO_STATE_DIR/execution-progress.mjs"
+          chmod 500 "$DEEPAUTO_STATE_DIR/execution-progress.mjs"
 
           oidc_response="$(curl --fail --silent --show-error \
             --header "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
@@ -104,6 +107,20 @@ jobs:
             fs.writeFileSync(`${stateDirectory}/attempt-id`, bootstrap.attemptId, { mode: 0o600 });
             fs.writeFileSync(`${stateDirectory}/instruction`, bootstrap.instruction, { mode: 0o600 });
           ' "$bootstrap_file" "$DEEPAUTO_STATE_DIR"
+
+          # A confirmed plan is bound to the observed base; drift fails closed
+          # before Codex or any repository write. Ordinary tasks omit planBase.
+          node -e '
+            const fs = require("node:fs");
+            const cp = require("node:child_process");
+            const value = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            if (value.planBase) {
+              const base = value.planBase;
+              if (base.ref !== "main" || !/^[a-f0-9]{40}$/.test(base.sha)) process.exit(1);
+              const head = cp.execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+              if (head !== base.sha) process.exit(1);
+            }
+          ' "$bootstrap_file"
 
           curl --fail --silent --show-error --output "$session_file" \
             --header "Authorization: Bearer $oidc_token" \
@@ -171,6 +188,7 @@ jobs:
           set +e
           mkdir -p "$DEEPAUTO_STATE_DIR/model-home"
           chmod 700 "$DEEPAUTO_STATE_DIR/model-home"
+          env -u GH_TOKEN -u GITHUB_TOKEN node "$DEEPAUTO_STATE_DIR/execution-progress.mjs" "$DEEPAUTO_STATE_DIR" EXECUTING 1 || true
           env -i PATH="$PATH" HOME="$DEEPAUTO_STATE_DIR/model-home" \
             LANG="${LANG:-C.UTF-8}" CODEX_HOME="$codex_home" \
             DEEPAUTO_CODEX_PROXY_TOKEN="$(cat "$DEEPAUTO_STATE_DIR/proxy-token")" \
@@ -193,6 +211,7 @@ jobs:
           DEEPAUTO_STATE_DIR="$RUNNER_TEMP/$DEEPAUTO_STATE_NAME"
           if [[ -f "$DEEPAUTO_STATE_DIR/codex-exit" ]] && \
             [[ "$(cat "$DEEPAUTO_STATE_DIR/codex-exit")" -eq 0 ]]; then
+            env -u GH_TOKEN -u GITHUB_TOKEN node "$DEEPAUTO_STATE_DIR/execution-progress.mjs" "$DEEPAUTO_STATE_DIR" CHECKING 2 || true
             node "$GITHUB_WORKSPACE/.github/scripts/code-task-postflight.mjs" \
               "$DEEPAUTO_STATE_DIR" "origin/$GITHUB_REF_NAME"
           fi
@@ -205,6 +224,9 @@ jobs:
         run: |
           set -euo pipefail
           DEEPAUTO_STATE_DIR="$RUNNER_TEMP/$DEEPAUTO_STATE_NAME"
+          if [[ -f "$DEEPAUTO_STATE_DIR/attempt-id" && -f "$DEEPAUTO_STATE_DIR/postflight.json" ]]; then
+            env -u GH_TOKEN -u GITHUB_TOKEN node "$DEEPAUTO_STATE_DIR/execution-progress.mjs" "$DEEPAUTO_STATE_DIR" DELIVERING 3 || true
+          fi
           callback_status="FAILED"
           callback_reason="Codex execution did not produce a result"
           events_file="$DEEPAUTO_STATE_DIR/events.jsonl"

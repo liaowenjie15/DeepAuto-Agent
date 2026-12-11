@@ -11,8 +11,8 @@ DeepAuto 是面向团队多用户的 Agent 平台，不是只会在飞书回复�
 首期需要建立以下能力的共同基础，但不要求一次性把每项功能都交付完：
 
 - 飞书文档、Base、日历与任务的读取和受控写入；
-- 在飞书私聊或群聊 `@DeepAuto` 发起任务；
-- 在 GitHub Issue / Pull Request 评论中 `@DeepAuto` 发起或继续代码任务；
+- 在飞书私聊或群聊 `@核动力牛马` 发起任务；
+- 在 GitHub Issue / Pull Request 评论中 `@deepauto` 发起或继续代码任务；
 - 克隆允许的仓库、创建分支、修改代码、运行验证、提交并创建 Pull Request；
 - 模型以 GPT 为主、DeepSeek 为备用；
 - 首期在本机 Docker 环境开发和验证；
@@ -27,9 +27,9 @@ DeepAuto 是面向团队多用户的 Agent 平台，不是只会在飞书回复�
 飞书和 GitHub 都只是任务入口。无论从哪里发起，系统先标准化为同一种 `Invocation`，再经过相同的权限、会话、队列、Agent 和审计链路。
 
 ```text
-飞书 @DeepAuto ──────┐
+飞书 @核动力牛马 ──────┐
                      │
-GitHub 评论 @DeepAuto ├──→ Invocation → Dispatcher → Job → Agent Runner
+GitHub 评论 @deepauto ├──→ Invocation → Dispatcher → Job → Agent Runner
                      │                                      │
 其它入口（后续）──────┘                                      ├── Lark 工具
                                                             ├── GitHub 工具
@@ -198,8 +198,8 @@ GitHub 是首期唯一需要交付的代码平台。系统使用 GitHub App，�
 | 来源 | 默认行为 |
 | --- | --- |
 | 飞书代码任务 | 在 allowlist 仓库创建 `deepauto/<task-id>` 分支，修改、验证、提交、创建 PR，并回飞书 thread 链接与摘要 |
-| GitHub Issue 评论 `@DeepAuto` | 读取 Issue 和仓库上下文，创建新分支与 PR，在 Issue 评论中回执 |
-| GitHub PR 评论 `@DeepAuto` | 默认围绕当前 PR 处理；只在策略允许时向该 PR 分支追加提交，否则创建后续 PR 并说明原因 |
+| GitHub Issue 评论 `@deepauto` | 读取 Issue 和仓库上下文，创建新分支与 PR，在 Issue 评论中回执 |
+| GitHub PR 评论 `@deepauto` | 默认围绕当前 PR 处理；只在策略允许时向该 PR 分支追加提交，否则创建后续 PR 并说明原因 |
 
 所有代码 Runner 必须：
 
@@ -294,7 +294,7 @@ CodeHostProvider
 
 ### Phase 1：统一入口与任务生命周期
 
-- 飞书 `@DeepAuto` 进入统一 Invocation；
+- 飞书 `@核动力牛马` 进入统一 Invocation；
 - GitHub App Webhook 进入同一 Invocation；
 - 签名验证、事件去重、会话键、队列、取消和来源回执；
 - 仅启用无副作用的模型回应与上下文读取。

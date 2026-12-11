@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { repositoryAnalysisCapabilitySchema } from './repository-analysis';
 
 const capabilityIdSchema = z
   .string()
   .trim()
   .regex(/^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+\.v[1-9][0-9]*$/);
 
-export const executionCapabilitySchema = z.object({
-  id: capabilityIdSchema,
+export const changeExecutionCapabilitySchema = z.object({
+  id: z.literal('repository.change-pr.v1'),
   allowedSources: z.array(z.enum(['github', 'feishu'])).min(1),
   repositoryAllowlist: z.literal('workspace-enabled'),
   executor: z.literal('github-actions-codex'),
@@ -58,13 +59,33 @@ export type ReviewExecutionCapability = z.infer<
   typeof reviewExecutionCapabilitySchema
 >;
 
+export const executionCapabilitySchema = z.discriminatedUnion('id', [
+  changeExecutionCapabilitySchema,
+  repositoryAnalysisCapabilitySchema,
+]);
+
 export type ExecutionCapability = z.infer<typeof executionCapabilitySchema>;
 
-export const executionCapabilitySnapshotSchema = z.object({
-  id: capabilityIdSchema,
-  policyHash: z.string().regex(/^[a-f0-9]{64}$/),
-  policy: executionCapabilitySchema,
-});
+export const executionCapabilitySnapshotSchema = z
+  .object({
+    id: capabilityIdSchema,
+    policyHash: z.string().regex(/^[a-f0-9]{64}$/),
+    policy: executionCapabilitySchema,
+  })
+  .superRefine((snapshot, context) => {
+    const expected = createHash('sha256')
+      .update(canonicalize(snapshot.policy))
+      .digest('hex');
+    if (
+      snapshot.id !== snapshot.policy.id ||
+      snapshot.policyHash !== expected
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Capability snapshot binding is invalid',
+      });
+    }
+  });
 
 export type ExecutionCapabilitySnapshot = z.infer<
   typeof executionCapabilitySnapshotSchema
@@ -89,6 +110,28 @@ export const registeredExecutionCapabilities: readonly ExecutionCapability[] = [
     writePolicy: 'pull-request-only',
     validationTargets: ['verify:targets'],
     callbackSchema: 'execution-result.v1',
+    owner: 'platform-security',
+    risk: 'high',
+    securityReview: 'required',
+  },
+  {
+    id: 'repository.analyze.v1',
+    allowedSources: ['feishu'],
+    repositoryAllowlist: 'workspace-enabled',
+    executor: 'github-actions-codex',
+    workflow: 'deepauto-analyze.yml',
+    workflowPath: '.github/workflows/deepauto-analyze.yml',
+    workflowRef: 'main',
+    promptAdapter: 'gateway-analysis-bootstrap-v1',
+    toolProfile: 'codex-repository-read-only-analysis',
+    sandbox: 'read-only',
+    allowsAdditionalWritableDirectories: false,
+    usesUserConfig: false,
+    persistsSession: false,
+    maximumDurationMinutes: 35,
+    writePolicy: 'none',
+    validationTargets: ['verify:targets'],
+    callbackSchema: 'repository-analysis-result.v1',
     owner: 'platform-security',
     risk: 'high',
     securityReview: 'required',
@@ -158,5 +201,5 @@ export function allowsExecutionCapabilitySource(
   capability: ExecutionCapability,
   source: string,
 ): boolean {
-  return capability.allowedSources.includes(source as 'github' | 'feishu');
+  return capability.allowedSources.some((allowed) => allowed === source);
 }

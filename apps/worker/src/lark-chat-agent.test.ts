@@ -152,6 +152,7 @@ const input: LarkChatInput = {
   conversationKey: 'feishu:tenant_test:chat-1:direct',
   chatType: 'p2p',
   instruction: '请阅读 doc123456 并总结。',
+  legacyPullRequestAllowed: true,
 };
 
 const prisma = {
@@ -176,6 +177,22 @@ beforeEach(() => {
   auditCreate.mockClear();
 });
 
+test('leaves group PR admission to the Gateway when GitHub automation is enabled', async () => {
+  const groupInput: LarkChatInput = {
+    ...input,
+    chatType: 'group',
+    instruction: '这里讨论一下代码怎么改。',
+  };
+  await runLarkChatAgent(prisma, configuration, groupInput);
+  expect(capturedToolNames).toContain('openPullRequest');
+
+  await runLarkChatAgent(prisma, configuration, {
+    ...groupInput,
+    legacyPullRequestAllowed: false,
+  });
+  expect(capturedToolNames).not.toContain('openPullRequest');
+});
+
 test('supplies an authorized private read result to the configured model', async () => {
   const result = await runLarkChatAgent(prisma, configuration, input);
 
@@ -187,6 +204,17 @@ test('supplies an authorized private read result to the configured model', async
   expect(capturedToolNames).not.toContain('listBaseRecords');
   expect(result).toEqual({ text: '模型摘要', waitingPr: false });
   expect(dataExecute).toHaveBeenCalledTimes(1);
+});
+
+test('a v1 conversation message cannot fall back to ordinary model execution when disabled', async () => {
+  const result = await runLarkChatAgent(prisma, configuration, {
+    ...input,
+    instruction: '实现代码功能，按之前方案做',
+    conversationProtocol: true,
+  });
+  expect(result.text).toContain('功能当前已关闭');
+  expect(agentGenerateCount).toBe(0);
+  expect(dataExecute).not.toHaveBeenCalled();
 });
 
 test.each([

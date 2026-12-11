@@ -163,6 +163,7 @@ test('gets one workflow run by its persisted ID', async () => {
     id: 43,
     status: 'in_progress',
     conclusion: null,
+    displayTitle: 'DeepAuto execution execution-1',
     url: 'https://github.com/example/repository/actions/runs/43',
   });
   expect(requests[0]?.url).toBe(

@@ -4,6 +4,7 @@ import {
   type JobAttempt,
   JobStatus,
   OutboxEventKind,
+  type Prisma,
   type PrismaClient,
 } from './generated/prisma/client';
 
@@ -20,6 +21,8 @@ export type AttemptCompletion = {
 export type RequestJobCancellationInput = {
   jobId: string;
   requestedByActorId: string;
+  expectedAttemptNumber?: number;
+  expectedStatus?: JobStatus;
   now?: Date;
 };
 
@@ -192,108 +195,130 @@ export async function requestJobCancellation(
   prisma: PrismaClient,
   input: RequestJobCancellationInput,
 ): Promise<JobCancellationRequestResult> {
-  return prisma.$transaction(async (transaction) => {
-    const now = input.now ?? new Date();
-    const job = await transaction.job.findUnique({
-      where: { id: input.jobId },
-      select: { currentAttemptNumber: true, status: true },
+  return prisma.$transaction((transaction) =>
+    requestJobCancellationInTransaction(transaction, input),
+  );
+}
+
+// Internal composition point: callers must authorize the target first. This lets
+// the user-control service commit cancellation, audit and command result once.
+export async function requestJobCancellationInTransaction(
+  transaction: Prisma.TransactionClient,
+  input: RequestJobCancellationInput,
+): Promise<JobCancellationRequestResult> {
+  const now = input.now ?? new Date();
+  const job = await transaction.job.findUnique({
+    where: { id: input.jobId },
+    select: { currentAttemptNumber: true, status: true },
+  });
+
+  if (
+    !job ||
+    (input.expectedAttemptNumber !== undefined &&
+      job.currentAttemptNumber !== input.expectedAttemptNumber) ||
+    (input.expectedStatus !== undefined && job.status !== input.expectedStatus)
+  )
+    return { accepted: false, state: 'not_cancellable' };
+
+  if (job.status === JobStatus.QUEUED) {
+    const cancelled = await transaction.job.updateMany({
+      where: {
+        id: input.jobId,
+        status: JobStatus.QUEUED,
+        currentAttemptNumber: job.currentAttemptNumber,
+      },
+      data: { status: JobStatus.CANCELLED, cancelledAt: now },
     });
+    return cancelled.count === 1
+      ? { accepted: true, state: 'cancelled' }
+      : { accepted: false, state: 'not_cancellable' };
+  }
 
-    if (!job) return { accepted: false, state: 'not_cancellable' };
+  if (job.status !== JobStatus.RUNNING) {
+    return { accepted: false, state: 'not_cancellable' };
+  }
 
-    if (job.status === JobStatus.QUEUED) {
-      const cancelled = await transaction.job.updateMany({
-        where: { id: input.jobId, status: JobStatus.QUEUED },
-        data: { status: JobStatus.CANCELLED, cancelledAt: now },
-      });
-      return cancelled.count === 1
-        ? { accepted: true, state: 'cancelled' }
-        : { accepted: false, state: 'not_cancellable' };
-    }
+  const claimedRunningJob = await transaction.job.updateMany({
+    where: {
+      id: input.jobId,
+      status: JobStatus.RUNNING,
+      currentAttemptNumber: job.currentAttemptNumber,
+    },
+    data: { updatedAt: now },
+  });
+  if (claimedRunningJob.count !== 1) {
+    return { accepted: false, state: 'not_cancellable' };
+  }
 
-    if (job.status !== JobStatus.RUNNING) {
-      return { accepted: false, state: 'not_cancellable' };
-    }
+  const execution = await transaction.execution.findFirst({
+    where: {
+      attempt: {
+        jobId: input.jobId,
+        number: job.currentAttemptNumber,
+        status: AttemptStatus.RUNNING,
+      },
+    },
+    select: { id: true, status: true },
+  });
 
-    const claimedRunningJob = await transaction.job.updateMany({
+  if (execution && execution.status !== ExecutionStatus.RUNNING) {
+    return { accepted: false, state: 'not_cancellable' };
+  }
+
+  if (!execution) {
+    const cancelled = await transaction.job.updateMany({
       where: {
         id: input.jobId,
         status: JobStatus.RUNNING,
         currentAttemptNumber: job.currentAttemptNumber,
       },
-      data: { updatedAt: now },
+      data: { status: JobStatus.CANCELLED, cancelledAt: now },
     });
-    if (claimedRunningJob.count !== 1) {
+    if (cancelled.count !== 1) {
       return { accepted: false, state: 'not_cancellable' };
     }
 
-    const execution = await transaction.execution.findFirst({
+    await transaction.jobAttempt.updateMany({
       where: {
-        status: ExecutionStatus.RUNNING,
-        attempt: {
-          jobId: input.jobId,
-          number: job.currentAttemptNumber,
-          status: AttemptStatus.RUNNING,
-        },
+        jobId: input.jobId,
+        number: job.currentAttemptNumber,
+        status: AttemptStatus.RUNNING,
       },
+      data: { status: AttemptStatus.CANCELLED, finishedAt: now },
+    });
+    return { accepted: true, state: 'cancelled' };
+  }
+
+  const existingRequest =
+    await transaction.executionCancellationRequest.findUnique({
+      where: { executionId: execution.id },
       select: { id: true },
     });
+  if (existingRequest) {
+    return {
+      accepted: true,
+      state: 'already_requested',
+      executionId: execution.id,
+    };
+  }
 
-    if (!execution) {
-      const cancelled = await transaction.job.updateMany({
-        where: {
-          id: input.jobId,
-          status: JobStatus.RUNNING,
-          currentAttemptNumber: job.currentAttemptNumber,
-        },
-        data: { status: JobStatus.CANCELLED, cancelledAt: now },
-      });
-      if (cancelled.count !== 1) {
-        return { accepted: false, state: 'not_cancellable' };
-      }
-
-      await transaction.jobAttempt.updateMany({
-        where: {
-          jobId: input.jobId,
-          number: job.currentAttemptNumber,
-          status: AttemptStatus.RUNNING,
-        },
-        data: { status: AttemptStatus.CANCELLED, finishedAt: now },
-      });
-      return { accepted: true, state: 'cancelled' };
-    }
-
-    const existingRequest =
-      await transaction.executionCancellationRequest.findUnique({
-        where: { executionId: execution.id },
-        select: { id: true },
-      });
-    if (existingRequest) {
-      return {
-        accepted: true,
-        state: 'already_requested',
-        executionId: execution.id,
-      };
-    }
-
-    await transaction.executionCancellationRequest.create({
-      data: {
-        executionId: execution.id,
-        requestedAt: now,
-        requestedByActorId: input.requestedByActorId,
-      },
-    });
-    await transaction.outboxEvent.create({
-      data: {
-        jobId: input.jobId,
-        kind: OutboxEventKind.EXECUTION_CANCEL,
-        queueSequence: job.currentAttemptNumber,
-        dedupeKey: `execution:${execution.id}:cancel`,
-      },
-    });
-
-    return { accepted: true, state: 'requested', executionId: execution.id };
+  await transaction.executionCancellationRequest.create({
+    data: {
+      executionId: execution.id,
+      requestedAt: now,
+      requestedByActorId: input.requestedByActorId,
+    },
   });
+  await transaction.outboxEvent.create({
+    data: {
+      jobId: input.jobId,
+      kind: OutboxEventKind.EXECUTION_CANCEL,
+      queueSequence: job.currentAttemptNumber,
+      dedupeKey: `execution:${execution.id}:cancel`,
+    },
+  });
+
+  return { accepted: true, state: 'requested', executionId: execution.id };
 }
 
 export async function recoverExpiredJobAttempts(

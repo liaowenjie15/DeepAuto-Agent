@@ -18,6 +18,25 @@ export type FeishuClient = {
     text: string,
     deliveryKey: string,
   ): Promise<string>;
+  replyStatusCard(
+    anchor: LarkMessageAnchor,
+    card: {
+      title: string;
+      text: string;
+      status: 'info' | 'warning' | 'error' | 'success';
+    },
+    deliveryKey: string,
+  ): Promise<string>;
+  replyCard(
+    anchor: LarkMessageAnchor,
+    card: {
+      title: string;
+      text: string;
+      buttonText: string;
+      buttonUrl: string;
+    },
+    deliveryKey: string,
+  ): Promise<string>;
   start(onMessage: (event: unknown) => Promise<void>): Promise<void>;
   close(): void;
 };
@@ -87,6 +106,81 @@ export function createFeishuClient(configuration: {
         (result.data.chat_id && result.data.chat_id !== anchor.chatId)
       ) {
         throw new Error('Lark reply was rejected');
+      }
+      return result.data.message_id;
+    },
+    async replyStatusCard(anchor, card, key) {
+      assertTenant(anchor);
+      const template = {
+        info: 'blue',
+        warning: 'yellow',
+        error: 'red',
+        success: 'green',
+      }[card.status];
+      const result = await client.im.message.reply({
+        path: { message_id: anchor.messageId },
+        data: {
+          content: JSON.stringify({
+            config: { wide_screen_mode: true },
+            header: {
+              title: { tag: 'plain_text', content: card.title },
+              template,
+            },
+            elements: [
+              { tag: 'div', text: { tag: 'lark_md', content: card.text } },
+            ],
+          }),
+          msg_type: 'interactive',
+          reply_in_thread: true,
+          uuid: deliveryUuid(key),
+        },
+      });
+      if (
+        result.code !== 0 ||
+        !result.data?.message_id ||
+        (result.data.chat_id && result.data.chat_id !== anchor.chatId)
+      ) {
+        throw new Error('Lark status card reply was rejected');
+      }
+      return result.data.message_id;
+    },
+    async replyCard(anchor, card, key) {
+      assertTenant(anchor);
+      const result = await client.im.message.reply({
+        path: { message_id: anchor.messageId },
+        data: {
+          content: JSON.stringify({
+            config: { wide_screen_mode: true },
+            header: {
+              title: { tag: 'plain_text', content: card.title },
+              template: 'blue',
+            },
+            elements: [
+              { tag: 'div', text: { tag: 'lark_md', content: card.text } },
+              {
+                tag: 'action',
+                actions: [
+                  {
+                    tag: 'button',
+                    text: { tag: 'plain_text', content: card.buttonText },
+                    type: 'primary',
+                    url: card.buttonUrl,
+                  },
+                ],
+              },
+            ],
+          }),
+          msg_type: 'interactive',
+          reply_in_thread: true,
+          uuid: deliveryUuid(key),
+        },
+      });
+      if (
+        result.code !== 0 ||
+        !result.data?.message_id ||
+        (result.data.chat_id && result.data.chat_id !== anchor.chatId)
+      ) {
+        throw new Error('Lark card reply was rejected');
       }
       return result.data.message_id;
     },

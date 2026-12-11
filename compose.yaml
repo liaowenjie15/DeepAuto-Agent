@@ -46,6 +46,9 @@ services:
       DEEPAUTO_EXECUTION_QUEUE_NAME: ${DEEPAUTO_EXECUTION_QUEUE_NAME:-deepauto-execute}
       DEEPAUTO_EXECUTION_CONTROL_QUEUE_NAME: ${DEEPAUTO_EXECUTION_CONTROL_QUEUE_NAME:-deepauto-execution-control}
       DEEPAUTO_WORKER_ID: ${DEEPAUTO_WORKER_ID:-}
+      DEEPAUTO_ARTIFACT_STORAGE_ROOT: /var/lib/deepauto/artifacts
+    volumes:
+      - deepauto_artifact_data:/var/lib/deepauto/artifacts
     depends_on:
       postgres:
         condition: service_healthy
@@ -66,6 +69,9 @@ services:
       REDIS_URL: redis://redis:6379
       DEEPAUTO_GATEWAY_HOST: 0.0.0.0
       DEEPAUTO_GATEWAY_PORT: ${DEEPAUTO_GATEWAY_PORT:-7681}
+      DEEPAUTO_ARTIFACT_STORAGE_ROOT: /var/lib/deepauto/artifacts
+    volumes:
+      - deepauto_artifact_data:/var/lib/deepauto/artifacts
     ports:
       - "127.0.0.1:${DEEPAUTO_GATEWAY_HOST_PORT:-7681}:${DEEPAUTO_GATEWAY_PORT:-7681}"
     depends_on:
@@ -75,5 +81,6 @@ services:
         condition: service_healthy
 
 volumes:
+  deepauto_artifact_data:
   deepauto_postgres_data:
   deepauto_redis_data:
