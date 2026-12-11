@@ -73,6 +73,10 @@ const workerConfigurationSchema = z.object({
   LARK_TENANT_KEY: optionalText,
   LARK_WORKSPACE_ID: optionalText,
   LARK_ALLOWED_GROUP_CHAT_IDS: optionalText,
+  LARK_BASE_CLI_PROFILE: optionalText,
+  LARK_BASE_CLI_CHAT_ID: optionalText,
+  LARK_BASE_CLI_FOLDER_TOKEN: optionalText,
+  LARK_BASE_CLI_FOLDER_EDITORS_VERIFIED: z.enum(['true', 'false']).optional(),
   LARK_CONVERSATION_ENABLED: z.enum(['true', 'false']).default('false'),
   LARK_ATTACHMENTS_ENABLED: z.enum(['true', 'false']).default('false'),
   DEEPAUTO_ARTIFACT_STORAGE_ROOT: optionalText.default(
@@ -182,6 +186,20 @@ export function parseWorkerConfiguration(
     (!larkFields.every(Boolean) || !chatFields.every(Boolean))
   )
     throw new Error('Worker attachment configuration is incomplete');
+  if (parsed.data.LARK_BASE_CLI_PROFILE) {
+    const pilotChat = parsed.data.LARK_BASE_CLI_CHAT_ID;
+    if (
+      !larkFields.every(Boolean) ||
+      !chatFields.every(Boolean) ||
+      !pilotChat ||
+      !parsed.data.LARK_ALLOWED_GROUP_CHAT_IDS?.split(',').some(
+        (chatId) => chatId.trim() === pilotChat,
+      ) ||
+      (parsed.data.LARK_BASE_CLI_FOLDER_EDITORS_VERIFIED === 'true' &&
+        !parsed.data.LARK_BASE_CLI_FOLDER_TOKEN)
+    )
+      throw new Error('Worker Lark Base CLI pilot configuration is incomplete');
+  }
   return parsed.data;
 }
 
@@ -274,6 +292,18 @@ export function startWorkerRuntime(
           responsesUrl: configuration.DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL,
           apiKey: configuration.DEEPAUTO_CODEX_UPSTREAM_API_KEY,
           model: configuration.DEEPAUTO_CODEX_MODEL,
+          baseCliPilot:
+            configuration.LARK_BASE_CLI_PROFILE &&
+            configuration.LARK_BASE_CLI_CHAT_ID
+              ? {
+                  profile: configuration.LARK_BASE_CLI_PROFILE,
+                  chatId: configuration.LARK_BASE_CLI_CHAT_ID,
+                  folderToken: configuration.LARK_BASE_CLI_FOLDER_TOKEN,
+                  folderEditorsVerified:
+                    configuration.LARK_BASE_CLI_FOLDER_EDITORS_VERIFIED ===
+                    'true',
+                }
+              : undefined,
           botResourceTokens: (configuration.LARK_BOT_RESOURCE_TOKENS ?? '')
             .split(',')
             .map((value) => value.trim())
