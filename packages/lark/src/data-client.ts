@@ -37,7 +37,12 @@ export type LarkDataOperation =
   | { action: 'doc.read'; documentId: string }
   | { action: 'doc.append'; documentId: string; text: string }
   | { action: 'wiki.resolve'; nodeToken: string }
-  | { action: 'base.resolve'; appToken: string; tableId: string; pageToken?: string }
+  | {
+      action: 'base.resolve';
+      appToken: string;
+      tableId: string;
+      pageToken?: string;
+    }
   | { action: 'base.list'; appToken: string; tableId: string }
   | {
       action: 'base.create';
@@ -172,7 +177,9 @@ export function resolvedBaseTableId(
   const parsed = baseTableBlockList.safeParse(result);
   if (!tableId.success || !parsed.success) return undefined;
   return parsed.data.items.some(
-    (block) => block.table_id === tableId.data || (block.type === 'table' && block.block_id === tableId.data),
+    (block) =>
+      block.table_id === tableId.data ||
+      (block.type === 'table' && block.block_id === tableId.data),
   )
     ? tableId.data
     : undefined;
@@ -216,26 +223,24 @@ export function createLarkDataClient(configuration: {
     { path, method, body }: ReturnType<typeof requestForLarkDataOperation>,
     token: string,
   ): Promise<unknown> {
-    const response = await request(
-      `https://open.feishu.cn/open-apis${path}`,
-      {
-        method,
-        redirect: 'error',
-        headers: {
-          authorization: `Bearer ${token}`,
-          ...(body ? { 'content-type': 'application/json' } : {}),
-        },
-        body: body ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.timeout(10_000),
+    const response = await request(`https://open.feishu.cn/open-apis${path}`, {
+      method,
+      redirect: 'error',
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body ? { 'content-type': 'application/json' } : {}),
       },
-    );
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(10_000),
+    });
     if (!response.ok) throw new LarkDataHttpError(response.status);
     const text = await response.text();
     if (new TextEncoder().encode(text).byteLength > 100_000)
       throw new Error('Lark data response is too large');
     const parsed = apiResponse.safeParse(JSON.parse(text));
     if (!parsed.success) throw new Error('Lark data operation was rejected');
-    if (parsed.data.code !== 0) throw new LarkDataRejectedError(parsed.data.code);
+    if (parsed.data.code !== 0)
+      throw new LarkDataRejectedError(parsed.data.code);
     return parsed.data.data ?? null;
   }
 
@@ -245,11 +250,15 @@ export function createLarkDataClient(configuration: {
       identity: 'bot' | { userAccessToken: string },
     ): Promise<unknown> {
       const request = requestForLarkDataOperation(operation);
-      const token = identity === 'bot' ? await botAccessToken() : identity.userAccessToken;
+      const token =
+        identity === 'bot' ? await botAccessToken() : identity.userAccessToken;
       return executeRequest(request, token);
     },
     executeBase(operation: BaseOperation, userAccessToken: string) {
-      return executeRequest(requestForBaseOperation(operation), userAccessToken);
+      return executeRequest(
+        requestForBaseOperation(operation),
+        userAccessToken,
+      );
     },
   };
 }

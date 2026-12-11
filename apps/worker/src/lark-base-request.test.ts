@@ -10,7 +10,11 @@ import {
 const table = 'https://workspace.feishu.cn/base/base12345?table=tbl123456';
 
 test('routes structure and whole-table analysis while retaining legacy record writes', () => {
-  expect(baseIntent('创建项目进度 Base，第一张表叫任务，带负责人、状态、截止日期字段')).toBe('structure');
+  expect(
+    baseIntent(
+      '创建项目进度 Base，第一张表叫任务，带负责人、状态、截止日期字段',
+    ),
+  ).toBe('structure');
   expect(baseIntent(`在这个 Base 里新增一张风险表 ${table}`)).toBe('structure');
   expect(baseIntent(`给这张表加一个优先级字段 ${table}`)).toBe('structure');
   expect(baseIntent(`按状态统计任务数 ${table}`)).toBe('query');
@@ -20,11 +24,18 @@ test('routes structure and whole-table analysis while retaining legacy record wr
 
 test('accepts a single named table and refuses conflicting or foreign targets', () => {
   expect(baseRequestTarget(`查看 ${table}。`).target).toMatchObject({
-    appToken: 'base12345', tableId: 'tbl123456',
+    appToken: 'base12345',
+    tableId: 'tbl123456',
   });
   expect(baseRequestTarget(`${table}&table=tbl654321`).error).toBeDefined();
-  expect(baseRequestTarget(`${table} https://workspace.feishu.cn/base/base54321`).error).toBeDefined();
-  expect(baseRequestTarget('https://example.com/base/base12345?table=tbl123456').error).toBeDefined();
+  expect(
+    baseRequestTarget(`${table} https://workspace.feishu.cn/base/base54321`)
+      .error,
+  ).toBeDefined();
+  expect(
+    baseRequestTarget('https://example.com/base/base12345?table=tbl123456')
+      .error,
+  ).toBeDefined();
 });
 
 test('keeps confirmation and explicit postponement identifiable', () => {

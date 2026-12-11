@@ -268,7 +268,11 @@ test('supplies the explicitly named Base table records to the model', async () =
       '请只读取并概括 https://example.feishu.cn/base/base12345?table=tbl123456 中的数据。',
   });
 
-  expect(result).toEqual({ text: '模型摘要', waitingPr: false, ephemeralReply: true });
+  expect(result).toEqual({
+    text: '模型摘要',
+    waitingPr: false,
+    ephemeralReply: true,
+  });
   expect(dataExecute.mock.calls[0]?.[0]).toEqual({
     action: 'base.resolve',
     appToken: 'base12345',
@@ -285,7 +289,8 @@ test('directs an authorized group Base request to private chat without calling d
   const result = await runLarkChatAgent(prisma, configuration, {
     ...input,
     chatType: 'group',
-    instruction: '@_user_1 帮我分析这个多维表格 https://example.feishu.cn/base/base12345?table=tbl123456',
+    instruction:
+      '@_user_1 帮我分析这个多维表格 https://example.feishu.cn/base/base12345?table=tbl123456',
   });
   expect(result.text).toContain('请在私聊');
   expect(result.text).not.toContain('base12345');

@@ -47,10 +47,20 @@ test('builds the Base table coordinate resolution request', () => {
 });
 
 test('matches the requested table in a Base with mixed block types', () => {
-  expect(resolvedBaseTableId({
-    items: [{ type: 'docx', block_id: 'document123' }, { type: 'table', block_id: 'tbl123456' }],
-  }, 'tbl123456')).toBe('tbl123456');
-  expect(resolvedBaseTableId({ items: [{ table_id: 'tbl123456' }] }, 'tbl123456')).toBe('tbl123456');
+  expect(
+    resolvedBaseTableId(
+      {
+        items: [
+          { type: 'docx', block_id: 'document123' },
+          { type: 'table', block_id: 'tbl123456' },
+        ],
+      },
+      'tbl123456',
+    ),
+  ).toBe('tbl123456');
+  expect(
+    resolvedBaseTableId({ items: [{ table_id: 'tbl123456' }] }, 'tbl123456'),
+  ).toBe('tbl123456');
 });
 
 test('retains only a rejected Lark response code for safe diagnostics', async () => {

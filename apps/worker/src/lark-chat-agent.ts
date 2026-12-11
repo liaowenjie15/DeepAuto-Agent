@@ -24,7 +24,13 @@ import {
 } from '@deepauto/lark';
 import { isStepCount, ToolLoopAgent, tool } from 'ai';
 import { z } from 'zod';
-import { baseIntent, baseRequestTarget, feishuBaseMention, isBaseDraftFollowup, safeBaseModelData } from './lark-base-request';
+import {
+  baseIntent,
+  baseRequestTarget,
+  feishuBaseMention,
+  isBaseDraftFollowup,
+  safeBaseModelData,
+} from './lark-base-request';
 import {
   canUseLarkDataAction,
   hasLarkDeleteConfirmation,
@@ -96,11 +102,20 @@ type ExplicitResourceRead =
 
 function explicitResourceRead(instruction: string): ExplicitResourceRead {
   if (negatedReadIntent.test(instruction)) return undefined;
-  const wantsBasePreview = feishuBaseMention.test(instruction) || /\/base\//iu.test(instruction);
-  if (wantsBasePreview && /(?:不要|请勿|别|无需|不需要)[^。！？]{0,12}(?:看一下|看下|预览|列出)/u.test(instruction)) {
+  const wantsBasePreview =
+    feishuBaseMention.test(instruction) || /\/base\//iu.test(instruction);
+  if (
+    wantsBasePreview &&
+    /(?:不要|请勿|别|无需|不需要)[^。！？]{0,12}(?:看一下|看下|预览|列出)/u.test(
+      instruction,
+    )
+  ) {
     return undefined;
   }
-  if (!readIntent.test(instruction) && !(wantsBasePreview && /看一下|看下|预览|列出/u.test(instruction))) {
+  if (
+    !readIntent.test(instruction) &&
+    !(wantsBasePreview && /看一下|看下|预览|列出/u.test(instruction))
+  ) {
     return undefined;
   }
 
@@ -441,13 +456,16 @@ export async function runLarkChatAgent(
       }),
       prisma.workspaceMember.findFirst({
         where: {
-          id: input.actorId, workspaceId: input.workspaceId,
-          larkOpenId: input.senderOpenId, active: true,
+          id: input.actorId,
+          workspaceId: input.workspaceId,
+          larkOpenId: input.senderOpenId,
+          active: true,
         },
         select: { id: true },
       }),
     ]);
-    if (!claimed || !member) return { reply: '当前私聊发送人或消息授权已失效。' };
+    if (!claimed || !member)
+      return { reply: '当前私聊发送人或消息授权已失效。' };
     const token = await getLarkUserAccessToken(prisma, {
       workspaceId: input.workspaceId,
       actorId: input.actorId,
@@ -473,13 +491,20 @@ export async function runLarkChatAgent(
   }
   if (
     input.chatType === 'p2p' &&
-    (requestedBaseAction === 'structure' || isBaseDraftFollowup(input.instruction))
+    (requestedBaseAction === 'structure' ||
+      isBaseDraftFollowup(input.instruction))
   ) {
     const { handleBaseStructure } = await import('./lark-base-structure');
-    const text = await handleBaseStructure(prisma, configuration, input, requestedBaseAction === 'structure', {
-      authorize: authorizeBase,
-      execute: dataClient.executeBase,
-    });
+    const text = await handleBaseStructure(
+      prisma,
+      configuration,
+      input,
+      requestedBaseAction === 'structure',
+      {
+        authorize: authorizeBase,
+        execute: dataClient.executeBase,
+      },
+    );
     if (text) return { text, waitingPr: false };
   }
 
@@ -817,15 +842,25 @@ export async function runLarkChatAgent(
         if (options.captureReadResult !== false) {
           let resourceForModel = result;
           if (operation.action === 'base.list') {
-            const preview = z.object({
-              items: z.array(z.object({ fields: z.record(z.string(), z.unknown()) })).max(20),
-              has_more: z.boolean().optional(),
-              total: z.number().int().nonnegative().optional(),
-            }).safeParse(result);
-            if (!preview.success) return { error: '表格预览返回格式无法确认。' };
+            const preview = z
+              .object({
+                items: z
+                  .array(
+                    z.object({ fields: z.record(z.string(), z.unknown()) }),
+                  )
+                  .max(20),
+                has_more: z.boolean().optional(),
+                total: z.number().int().nonnegative().optional(),
+              })
+              .safeParse(result);
+            if (!preview.success)
+              return { error: '表格预览返回格式无法确认。' };
             resourceForModel = preview.data;
             if (!safeBaseModelData(resourceForModel)) {
-              return { error: '表格预览包含受保护内容。请打开表格查看，或明确要查询的非敏感字段。' };
+              return {
+                error:
+                  '表格预览包含受保护内容。请打开表格查看，或明确要查询的非敏感字段。',
+              };
             }
           }
           const readContext = modelReadContext(resourceForModel);
@@ -988,7 +1023,10 @@ export async function runLarkChatAgent(
   };
 
   const requestedRead = explicitResourceRead(input.instruction);
-  const isBasePreview = requestedRead && 'operation' in requestedRead && requestedRead.operation.action === 'base.list';
+  const isBasePreview =
+    requestedRead &&
+    'operation' in requestedRead &&
+    requestedRead.operation.action === 'base.list';
   if (requestedRead && 'error' in requestedRead) {
     return {
       text:
@@ -1010,18 +1048,30 @@ export async function runLarkChatAgent(
       let found = false;
       for (let page = 0; page < 10; page++) {
         const resolution = await dataOperation(
-          { action: 'base.resolve', appToken, tableId, ...(pageToken && { pageToken }) },
+          {
+            action: 'base.resolve',
+            appToken,
+            tableId,
+            ...(pageToken && { pageToken }),
+          },
           { captureReadResult: false, userOnly: true },
         );
-        if (authorizationUrl) return { text: authorizationRequiredReply(), waitingPr: false };
+        if (authorizationUrl)
+          return { text: authorizationRequiredReply(), waitingPr: false };
         const error = dataOperationError(resolution);
-        if (error) return { text: `无法读取指定资源：${error}`, waitingPr: false };
+        if (error)
+          return { text: `无法读取指定资源：${error}`, waitingPr: false };
         const result = dataOperationResult(resolution);
         if (resolvedBaseTableId(result, tableId)) {
           found = true;
           break;
         }
-        const paging = z.object({ has_more: z.literal(true), page_token: z.string().min(1).max(512) }).safeParse(result);
+        const paging = z
+          .object({
+            has_more: z.literal(true),
+            page_token: z.string().min(1).max(512),
+          })
+          .safeParse(result);
         if (!paging.success || seen.has(paging.data.page_token)) break;
         pageToken = paging.data.page_token;
         seen.add(pageToken);
@@ -1115,7 +1165,10 @@ export async function runLarkChatAgent(
     throw error;
   }
   if (isBasePreview && !safeBaseModelData(result.text)) {
-    return { text: '表格预览含不适合回传的内容。请通过表格查看。', waitingPr: false };
+    return {
+      text: '表格预览含不适合回传的内容。请通过表格查看。',
+      waitingPr: false,
+    };
   }
   return {
     text: sideEffectUnknown
