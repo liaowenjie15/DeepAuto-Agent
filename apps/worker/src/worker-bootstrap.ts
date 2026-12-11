@@ -77,6 +77,7 @@ const workerConfigurationSchema = z.object({
   LARK_BASE_CLI_CHAT_ID: optionalText,
   LARK_BASE_CLI_FOLDER_TOKEN: optionalText,
   LARK_BASE_CLI_FOLDER_EDITORS_VERIFIED: z.enum(['true', 'false']).optional(),
+  LARK_DYNAMIC_REACTIONS_ENABLED: z.enum(['true', 'false']).optional(),
   LARK_CONVERSATION_ENABLED: z.enum(['true', 'false']).default('false'),
   LARK_ATTACHMENTS_ENABLED: z.enum(['true', 'false']).default('false'),
   DEEPAUTO_ARTIFACT_STORAGE_ROOT: optionalText.default(
@@ -168,6 +169,17 @@ export function parseWorkerConfiguration(
     parsed.data.DEEPAUTO_CODEX_UPSTREAM_API_KEY,
     parsed.data.DEEPAUTO_CODEX_MODEL,
   ];
+  if (parsed.data.LARK_DYNAMIC_REACTIONS_ENABLED === 'true') {
+    const pilotChat = parsed.data.LARK_BASE_CLI_CHAT_ID;
+    if (
+      !larkFields.every(Boolean) ||
+      !pilotChat ||
+      !parsed.data.LARK_ALLOWED_GROUP_CHAT_IDS?.split(',').some(
+        (chatId) => chatId.trim() === pilotChat,
+      )
+    )
+      throw new Error('Worker Lark reaction pilot configuration is incomplete');
+  }
   if (
     chatFields.some(Boolean) &&
     (!larkFields.every(Boolean) || !chatFields.every(Boolean))
@@ -416,7 +428,13 @@ export function startWorkerRuntime(
   const larkChatRuntime = larkBaseConfiguration
     ? startLarkChatRuntime(
         prisma,
-        larkConfiguration ?? { ...larkBaseConfiguration, conversation },
+        {
+          ...(larkConfiguration ?? { ...larkBaseConfiguration, conversation }),
+          reactionPilotChatId:
+            configuration.LARK_DYNAMIC_REACTIONS_ENABLED === 'true'
+              ? configuration.LARK_BASE_CLI_CHAT_ID
+              : undefined,
+        },
         larkClient,
       )
     : undefined;
