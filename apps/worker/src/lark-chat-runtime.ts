@@ -313,6 +313,7 @@ export function startLarkChatRuntime(
           senderOpenId: message.senderOpenId,
           conversationKey: message.conversationKey,
           chatType: message.chatType,
+          chatId: message.anchor.chatId,
           instruction: message.instruction,
           conversationProtocol: message.conversationProtocol,
           legacyPullRequestAllowed: message.legacyPullRequestAllowed,

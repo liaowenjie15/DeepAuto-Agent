@@ -25,6 +25,11 @@ import {
 import { isStepCount, ToolLoopAgent, tool } from 'ai';
 import { z } from 'zod';
 import {
+  handleLarkBaseCli,
+  isLarkBaseCliRequest,
+  type LarkBaseCliPilot,
+} from './lark-base-cli';
+import {
   baseIntent,
   baseRequestTarget,
   feishuBaseMention,
@@ -50,6 +55,7 @@ export type LarkChatConfiguration = {
   apiKey: string;
   model: string;
   botResourceTokens: readonly string[];
+  baseCliPilot?: LarkBaseCliPilot;
   conversation?: ConversationConfiguration;
   repositoryAnalysis?: import('@deepauto/db').RepositoryAnalysisConfiguration;
 };
@@ -61,6 +67,7 @@ export type LarkChatInput = {
   senderOpenId: string;
   conversationKey: string;
   chatType: 'p2p' | 'group';
+  chatId?: string;
   instruction: string;
   conversationProtocol?: boolean;
   legacyPullRequestAllowed: boolean;
@@ -393,6 +400,19 @@ export async function runLarkChatAgent(
       waitingPr: false,
     };
   const requestedBaseAction = baseIntent(input.instruction);
+  const pilot = configuration.baseCliPilot;
+  if (
+    pilot &&
+    input.chatType === 'group' &&
+    input.chatId === pilot.chatId &&
+    configuration.allowedGroupChatIds?.includes(pilot.chatId) &&
+    isLarkBaseCliRequest(input.instruction)
+  ) {
+    return {
+      text: await handleLarkBaseCli(prisma, configuration, input, pilot),
+      waitingPr: false,
+    };
+  }
   if (
     input.chatType === 'group' &&
     (feishuBaseMention.test(input.instruction) ||

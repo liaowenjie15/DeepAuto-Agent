@@ -31,13 +31,22 @@ const auditCreate = mock(async (input: { data: { action: string } }) => {
   }
 });
 
+const {
+  authorizeLarkGroupBaseWrite,
+  claimLarkToolWrite,
+  finishLarkToolWrite,
+  larkBaseCreateAction,
+} = await import('@deepauto/db');
+
 mock.module('@deepauto/db', () => ({
-  claimLarkToolWrite: mock(),
+  authorizeLarkGroupBaseWrite,
+  claimLarkToolWrite,
   consumeLarkWriteConfirmation: mock(),
   createLarkOAuthState,
   createLarkPullRequestJob: mock(),
-  finishLarkToolWrite: mock(),
+  finishLarkToolWrite,
   getLarkUserAccessToken,
+  larkBaseCreateAction,
   requestLarkWriteConfirmation: mock(),
 }));
 
@@ -156,6 +165,7 @@ const input: LarkChatInput = {
 };
 
 const prisma = {
+  $queryRaw: mock(async () => []),
   workspaceMember: { findFirst: mock(async () => ({ id: 'member-1' })) },
   larkUserConnection: { findUnique: mock(async () => null) },
   auditEvent: { create: auditCreate },
@@ -296,6 +306,56 @@ test('directs an authorized group Base request to private chat without calling d
   expect(result.text).not.toContain('base12345');
   expect(dataExecute).not.toHaveBeenCalled();
   expect(agentGenerateCount).toBe(0);
+});
+
+test.each([
+  '请新建一个名为「项目周报」的多维表格',
+  '帮我做个项目跟踪多维表格',
+])('routes Base creation in the configured group through the pilot role check: %s', async (instruction) => {
+  const pilotConfiguration: LarkChatConfiguration = {
+    ...configuration,
+    allowedGroupChatIds: ['chat-1', 'chat-2'],
+    baseCliPilot: { profile: 'deepauto-test', chatId: 'chat-1' },
+  };
+  const request: LarkChatInput = {
+    ...input,
+    chatType: 'group',
+    chatId: 'chat-1',
+    instruction,
+  };
+  const pilot = await runLarkChatAgent(prisma, pilotConfiguration, request);
+  expect(pilot.text).toContain('已授权的工作区操作员和管理员');
+  const otherGroup = await runLarkChatAgent(prisma, pilotConfiguration, {
+    ...request,
+    chatId: 'chat-2',
+  });
+  expect(otherGroup.text).toContain('请在私聊');
+  const disabled = await runLarkChatAgent(prisma, configuration, request);
+  expect(disabled.text).toContain('请在私聊');
+  expect(agentGenerateCount).toBe(0);
+  expect(dataExecute).not.toHaveBeenCalled();
+});
+
+test('answers a plan-only Base request in the pilot group', async () => {
+  const pilotConfiguration: LarkChatConfiguration = {
+    ...configuration,
+    allowedGroupChatIds: ['chat-1'],
+    baseCliPilot: { profile: 'deepauto-test', chatId: 'chat-1' },
+  };
+  const result = await runLarkChatAgent(prisma, pilotConfiguration, {
+    ...input,
+    chatType: 'group',
+    chatId: 'chat-1',
+    instruction: '先给我一个多维表格的方案',
+  });
+  expect(result).toEqual({
+    text:
+      '可以先用一张数据表，确定每一行要记录什么。以项目跟踪为例，每行记录一个项目，' +
+      '设置「项目名称」「负责人」「状态」「截止日期」四个字段。先填几条样例，再按状态分组，确认是否满足跟踪需求。',
+    waitingPr: false,
+  });
+  expect(agentGenerateCount).toBe(0);
+  expect(dataExecute).not.toHaveBeenCalled();
 });
 
 test('does not read a Base table when the current URL cannot resolve it', async () => {
