@@ -37,7 +37,7 @@ const requestPrefix =
 const existingResource =
   /\/(?:base|sheets|wiki|docx)\/|(?:创建|新建|新增|添加)\s*(?:一[个条行列张]\s*)?(?:数据表|记录|字段|视图)|\b(?:create|add)\s+(?:(?:a|an|one)\s+)?(?:table|record|field|view)\b/iu;
 const consultation =
-  /怎么|如何|怎样|能否介绍|给.{0,4}(?:方案|步骤|示例)|(?:先|只|仅).{0,8}(?:解释|讲解|规划|设计)|不(?:要|用|想|需要).{0,12}(?:创建|新建|执行)|(?:别|勿).{0,8}(?:创建|新建|执行)|(?:等|待).{0,24}再(?:创建|新建|执行)|\b(?:how to|how (?:do|can|should)|example|instructions|do not|don't|without creating)\b/iu;
+  /怎么|如何|怎样|能否介绍|给.{0,4}(?:方案|步骤|示例)|(?:只是|仅是|仅供|只作|仅作)\s*(?:个|一个)?\s*(?:举例|示例|例子|演示)|(?:先|只|仅).{0,8}(?:解释|讲解|规划|设计)|不(?:要|用|想|需要).{0,12}(?:创建|新建|执行)|(?:别|勿).{0,8}(?:创建|新建|执行)|(?:等|待).{0,24}再(?:创建|新建|执行)|\b(?:how to|how (?:do|can|should)|example|instructions|do not|don't|without creating)\b/iu;
 const quotedText = /「[^」]+」|『[^』]+』|“[^”]+”|"[^"]+"|《[^》]+》/gu;
 const intentSchema = z.object({
   intent: z.enum(['create', 'consult', 'clarify']),

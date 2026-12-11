@@ -165,7 +165,7 @@ const input: LarkChatInput = {
 };
 
 const prisma = {
-  invocation: { findFirst: mock(async () => null) },
+  $queryRaw: mock(async () => []),
   workspaceMember: { findFirst: mock(async () => ({ id: 'member-1' })) },
   larkUserConnection: { findUnique: mock(async () => null) },
   auditEvent: { create: auditCreate },

@@ -75,36 +75,21 @@ function baseMetadata(docToken = 'base123456'): Receipt {
 function fixture() {
   let role = 'OPERATOR';
   const keys = new Set<string>();
-  const invocation = mock(async ({ where }: { where: unknown }) => {
-    expect(where).toMatchObject({
-      id: input.invocationId,
-      workspaceId: configuration.workspaceId,
-      actorId: input.actorId,
-      conversationKey: input.conversationKey,
-      source: 'FEISHU',
-      larkMessage: {
-        appId: configuration.appId,
-        tenantKey: configuration.tenantKey,
-        chatId: pilot.chatId,
-        chatType: 'GROUP',
-        senderOpenId: input.senderOpenId,
-        processingState: 'CLAIMED',
-      },
-    });
-    return { larkMessage: { senderOpenId: input.senderOpenId } };
-  });
-  const member = mock(
-    async ({ where }: { where: { role?: { in: string[] } } }) => {
-      expect(where).toMatchObject({
-        id: input.actorId,
-        workspaceId: configuration.workspaceId,
-        active: true,
-        larkOpenId: input.senderOpenId,
-        role: { in: ['OPERATOR', 'ADMIN'] },
-      });
-      return where.role?.in.includes(role) ? { id: input.actorId } : null;
-    },
-  );
+  const readScope = async (query: { values: unknown[]; text: string }) => {
+    expect(query.values).toEqual([
+      input.invocationId,
+      configuration.workspaceId,
+      input.actorId,
+      input.conversationKey,
+      configuration.appId,
+      configuration.tenantKey,
+      pilot.chatId,
+      input.senderOpenId,
+    ]);
+    expect(query.text).toContain('"processingState" = \'CLAIMED\'');
+    expect(query.text).toContain("\"role\" IN ('OPERATOR', 'ADMIN')");
+    return ['OPERATOR', 'ADMIN'].includes(role) ? [{ id: 'message-test' }] : [];
+  };
   const create = mock(async ({ data }: { data: { operationKey: string } }) => {
     if (keys.has(data.operationKey))
       throw Object.assign(new Error('duplicate operation'), { code: 'P2002' });
@@ -114,8 +99,10 @@ function fixture() {
   const update = mock(async (_input: unknown) => ({}));
   const audit = mock(async (_input: unknown) => ({}));
   const transaction = {
-    invocation: { findFirst: invocation },
-    workspaceMember: { findFirst: member },
+    $queryRaw: async (query: Parameters<typeof readScope>[0]) => {
+      expect(query.text).toContain('FOR SHARE OF message, member');
+      return readScope(query);
+    },
     larkToolOperation: {
       create,
       findFirst: async () => ({
@@ -129,6 +116,7 @@ function fixture() {
   };
   const prisma = {
     ...transaction,
+    $queryRaw: readScope,
     $transaction: (fn: (tx: typeof transaction) => unknown) => fn(transaction),
   } as never;
   const extractIntent = mock(
@@ -309,6 +297,18 @@ test('answers a plan-first request without creating the Base mentioned later', a
   });
   expect(result).toContain('每行记录一个项目');
   expect(result).toContain('「项目名称」「负责人」「状态」「截止日期」');
+  expect(extractIntent).not.toHaveBeenCalled();
+  expect(inspect).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
+});
+
+test('blocks a creation example before a model can classify it as a write', async () => {
+  const { run, extractIntent, inspect, write } = fixture();
+  const text = await run({
+    ...input,
+    instruction: '新建一个名为「项目周报」的多维表格只是举例',
+  });
+  expect(text).toContain('在飞书云空间点击「新建」→「多维表格」');
   expect(extractIntent).not.toHaveBeenCalled();
   expect(inspect).not.toHaveBeenCalled();
   expect(write).not.toHaveBeenCalled();

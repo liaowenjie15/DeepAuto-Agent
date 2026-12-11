@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { Prisma, PrismaClient } from './generated/prisma/client';
+import { Prisma, type PrismaClient } from './generated/prisma/client';
 import type { LarkTokenCipher } from './lark-token-cipher';
 
 export const larkBaseCreateAction = 'base.app.create';
@@ -19,27 +19,18 @@ type GroupBaseWriteScope = {
 
 async function authorizeLarkWrite(
   prisma: Pick<Prisma.TransactionClient, 'invocation' | 'workspaceMember'>,
-  input: Omit<GroupBaseWriteScope, 'group'> & {
-    group?: GroupBaseWriteScope['group'];
-  },
+  input: Omit<GroupBaseWriteScope, 'group'>,
 ): Promise<boolean> {
-  const group = input.group;
-  if (group && (!group.chatId || !group.conversationKey || !group.senderOpenId))
-    return false;
   const invocation = await prisma.invocation.findFirst({
     where: {
       id: input.invocationId,
       workspaceId: input.workspaceId,
       actorId: input.actorId,
-      conversationKey: group?.conversationKey,
       source: 'FEISHU',
       larkMessage: {
         appId: input.appId,
         tenantKey: input.tenantKey,
         processingState: 'CLAIMED',
-        chatId: group?.chatId,
-        chatType: group ? 'GROUP' : undefined,
-        senderOpenId: group?.senderOpenId,
       },
     },
     select: { larkMessage: { select: { senderOpenId: true } } },
@@ -51,18 +42,51 @@ async function authorizeLarkWrite(
       workspaceId: input.workspaceId,
       larkOpenId: invocation.larkMessage.senderOpenId,
       active: true,
-      role: group ? { in: ['OPERATOR', 'ADMIN'] } : undefined,
     },
     select: { id: true },
   });
   return Boolean(member);
 }
 
+async function checkLarkGroupBaseWrite(
+  prisma: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  input: GroupBaseWriteScope,
+  lock: boolean,
+): Promise<boolean> {
+  const group = input.group;
+  if (!group.chatId || !group.conversationKey || !group.senderOpenId)
+    return false;
+  const matches = await prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+    SELECT message."id"
+    FROM "LarkMessage" AS message
+    JOIN "Invocation" AS invocation ON invocation."id" = message."invocationId"
+    JOIN "WorkspaceMember" AS member
+      ON member."id" = invocation."actorId"
+      AND member."workspaceId" = invocation."workspaceId"
+      AND member."larkOpenId" = message."senderOpenId"
+    WHERE invocation."id" = ${input.invocationId}
+      AND invocation."workspaceId" = ${input.workspaceId}
+      AND invocation."actorId" = ${input.actorId}
+      AND invocation."conversationKey" = ${group.conversationKey}
+      AND invocation."source" = 'FEISHU'::"InvocationSource"
+      AND message."appId" = ${input.appId}
+      AND message."tenantKey" = ${input.tenantKey}
+      AND message."chatId" = ${group.chatId}
+      AND message."chatType" = 'GROUP'::"LarkChatType"
+      AND message."senderOpenId" = ${group.senderOpenId}
+      AND message."processingState" = 'CLAIMED'::"LarkProcessingState"
+      AND member."active" = true
+      AND member."role" IN ('OPERATOR', 'ADMIN')
+    ${lock ? Prisma.sql`FOR SHARE OF message, member` : Prisma.empty}
+  `);
+  return matches.length === 1;
+}
+
 export function authorizeLarkGroupBaseWrite(
   prisma: PrismaClient,
   input: GroupBaseWriteScope,
 ): Promise<boolean> {
-  return authorizeLarkWrite(prisma, input);
+  return checkLarkGroupBaseWrite(prisma, input, false);
 }
 
 function digest(value: string): string {
@@ -84,8 +108,8 @@ export async function claimLarkToolWrite(
     group?: GroupBaseWriteScope['group'];
   },
 ): Promise<{ operationId: string } | null> {
-  const isGroupBaseCreate = input.action === larkBaseCreateAction;
-  if (isGroupBaseCreate && !input.group) return null;
+  const group = input.action === larkBaseCreateAction ? input.group : undefined;
+  if (input.action === larkBaseCreateAction && !group) return null;
   const payloadHash = digest(JSON.stringify(input.payload));
   const targetHash = digest(input.target);
   const operationKey = digest(input.invocationId);
@@ -99,7 +123,10 @@ export async function claimLarkToolWrite(
   );
   try {
     return await prisma.$transaction(async (transaction) => {
-      if (!(await authorizeLarkWrite(transaction, input))) return null;
+      const authorized = group
+        ? await checkLarkGroupBaseWrite(transaction, { ...input, group }, true)
+        : await authorizeLarkWrite(transaction, input);
+      if (!authorized) return null;
       const operation = await transaction.larkToolOperation.create({
         data: {
           invocationId: input.invocationId,
