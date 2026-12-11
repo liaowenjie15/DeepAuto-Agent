@@ -193,6 +193,7 @@ export async function getLarkUserAccessToken(
   input: {
     workspaceId: string;
     actorId: string;
+    expectedOpenId: string;
     appId: string;
     tenantKey: string;
     requiredScopes: readonly string[];
@@ -213,6 +214,7 @@ export async function getLarkUserAccessToken(
   if (
     !connection?.member.active ||
     connection.member.larkOpenId !== connection.openId ||
+    connection.openId !== input.expectedOpenId ||
     connection.refreshUncertainAt ||
     input.requiredScopes.some((scope) => !connection.scopes.includes(scope))
   ) {
@@ -237,6 +239,7 @@ export async function getLarkUserAccessToken(
       if (
         !current?.member.active ||
         current.member.larkOpenId !== current.openId ||
+        current.openId !== input.expectedOpenId ||
         current.workspaceId !== input.workspaceId ||
         current.actorId !== input.actorId ||
         current.appId !== input.appId ||

@@ -165,6 +165,7 @@ model WorkspaceMember {
   larkConnections LarkUserConnection[]
   larkOAuthStates LarkOAuthState[]
   larkWriteConfirmations LarkWriteConfirmation[]
+  larkBaseDrafts LarkBaseDraft[]
   prReviewExecutions PrReviewExecution[]
 
   @@unique([id, workspaceId])
@@ -225,6 +226,23 @@ model LarkWriteConfirmation {
 
   @@index([workspaceId, actorId, conversationKey, expiresAt])
   @@index([expiresAt])
+}
+
+model LarkBaseDraft {
+  workspaceId    String
+  actorId        String
+  appId          String
+  tenantKey      String
+  conversationKey String
+  senderOpenId   String
+  revision       Int
+  state          String
+  encryptedPlan  String
+  expiresAt      DateTime
+  executionInvocationId String?
+  member         WorkspaceMember @relation(fields: [actorId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+
+  @@id([workspaceId, actorId, appId, tenantKey, conversationKey])
 }
 
 model WorkspaceRepository {

@@ -16,6 +16,7 @@ export * from './lark-pull-request';
 export * from './lark-token-cipher';
 export * from './lark-tool-operation';
 export * from './lark-write-confirmation';
+export * from './lark-base-draft';
 export * from './pr-review-dispatch';
 export * from './pr-review-execution';
 export * from './pr-review-publication';

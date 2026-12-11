@@ -241,6 +241,15 @@ export function startLarkChatRuntime(
           instruction: message.instruction,
         },
       );
+      if (result.ephemeralReply && !result.waitingPr) {
+        await deliver(message.invocationId, message.workspaceId, result.text);
+        await dependencies.finishLarkProcessing(prisma, {
+          id: message.id,
+          workspaceId: message.workspaceId,
+          state: 'COMPLETED',
+        });
+        return;
+      }
       await dependencies.finishLarkProcessing(prisma, {
         id: message.id,
         workspaceId: message.workspaceId,
@@ -338,7 +347,10 @@ export function startLarkChatRuntime(
     const terminals = await prisma.larkMessage.findMany({
       where: {
         ...scope,
-        processingState: { in: ['COMPLETED', 'FAILED', 'UNKNOWN'] },
+        OR: [
+          { processingState: 'COMPLETED', finalText: { not: null } },
+          { processingState: { in: ['FAILED', 'UNKNOWN'] } },
+        ],
       },
       orderBy: { createdAt: 'asc' },
       take: 20,
