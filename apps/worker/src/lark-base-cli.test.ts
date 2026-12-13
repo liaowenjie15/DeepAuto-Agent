@@ -673,7 +673,7 @@ test.each([
   );
   expect(fixture.writeCalls()).toHaveLength(matches ? 1 : 0);
   if (matches) expect(result).toContain(fieldTable.url);
-  expect(fixture.permission).toHaveBeenCalledTimes(matches ? 1 : 0);
+  expect(fixture.permission).toHaveBeenCalledTimes(matches ? 2 : 0);
   expect(fixture.execute.mock.calls.some(([args]) => args[1] === 'drive')).toBe(
     !withHref,
   );
@@ -789,6 +789,24 @@ test('checks the caller and ordinary editors before reading fields or claiming a
     fixture.execute.mock.calls.some(([args]) => args[2] === '+field-list'),
   ).toBe(false);
   expect(fixture.create).not.toHaveBeenCalled();
+});
+
+test('rechecks caller and ordinary editor permissions after listing fields', async () => {
+  const revoked = fieldFixture();
+  revoked.state.editable = false;
+  revoked.permission.mockResolvedValueOnce({ allowed: true });
+  expect(await revoked.run(linkedField)).toContain('没有编辑目标 Base');
+  expect(revoked.create).not.toHaveBeenCalled();
+  expect(revoked.writeCalls()).toHaveLength(0);
+
+  const advanced = fieldFixture();
+  advanced.permission.mockImplementationOnce(async () => {
+    advanced.state.advanced = true;
+    return { allowed: true };
+  });
+  expect(await advanced.run(linkedField)).toContain('普通编辑者');
+  expect(advanced.create).not.toHaveBeenCalled();
+  expect(advanced.writeCalls()).toHaveLength(0);
 });
 
 test('keeps an existing same-name field even when the requested type is unclear', async () => {

@@ -199,69 +199,6 @@ test('uses one contextual reaction for pilot messages and records an uncertain s
   );
 });
 
-test('removes an inactive sender from the ACK batch without sending a reaction', async () => {
-  const updateMany = mock(async (_update: unknown) => ({ count: 1 }));
-  const react = mock();
-  const prisma = {
-    larkMessage: {
-      findMany: mock(async (query: { where: { acknowledgement?: string } }) =>
-        query.where.acknowledgement === 'PENDING'
-          ? [
-              {
-                invocationId: 'invocation-1',
-                invocation: { workspaceId: configuration.workspaceId },
-              },
-            ]
-          : [],
-      ),
-      findFirst: mock(async () => ({
-        senderOpenId: 'ou_inactive',
-        kind: 'CHAT',
-        chatType: 'GROUP',
-        chatId: anchor.chatId,
-        invocation: { actorId: 'member-1' },
-      })),
-      updateMany,
-    },
-    workspaceMember: { findFirst: mock(async () => null) },
-  } as never;
-  const runtime = startLarkChatRuntime(
-    prisma,
-    {
-      ...configuration,
-      allowedGroupChatIds: [anchor.chatId],
-      reactionPilotChatId: anchor.chatId,
-      baseCliPilot: {
-        profile: 'pilot',
-        chatId: anchor.chatId,
-        fieldTable: {
-          appToken: 'base12345',
-          tableId: 'tbl123456',
-          url: 'https://example.feishu.cn/base/base12345?table=tbl123456',
-        },
-      },
-    },
-    { react, close: mock() } as never,
-    dependencies,
-  );
-  await runtime.close();
-  expect(react).not.toHaveBeenCalled();
-  expect(updateMany).toHaveBeenCalledWith({
-    where: {
-      invocationId: 'invocation-1',
-      appId: configuration.appId,
-      tenantKey: configuration.tenantKey,
-      senderOpenId: 'ou_inactive',
-      acknowledgement: 'PENDING',
-      invocation: {
-        workspaceId: configuration.workspaceId,
-        actorId: 'member-1',
-      },
-    },
-    data: { acknowledgement: 'SKIPPED', acknowledgementAt: expect.any(Date) },
-  });
-});
-
 const reactionCases: [string, ReturnType<typeof selectLarkReaction>][] = [
   ['你好！', 'WAVE'],
   ['请帮我建个表，谢谢！', 'OnIt'],

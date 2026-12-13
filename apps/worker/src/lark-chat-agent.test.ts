@@ -375,6 +375,45 @@ test.each([
   expect(dataExecute).not.toHaveBeenCalled();
 });
 
+test('creates an OAuth authorization link only in an authorized private chat', async () => {
+  const pilot: LarkChatConfiguration = {
+    ...configuration,
+    allowedGroupChatIds: ['chat-1'],
+    baseCliPilot: {
+      profile: 'bot',
+      chatId: 'chat-1',
+      fieldTable: {
+        appToken: 'pilotBase123',
+        tableId: 'tblPilot123',
+        url: 'https://example.feishu.cn/base/pilotBase123?table=tblPilot123',
+      },
+    },
+  };
+  const authorize = { ...input, instruction: '授权新增字段', chatId: 'chat-1' };
+  await runLarkChatAgent(prisma, pilot, { ...authorize, chatType: 'group' });
+  expect(createLarkOAuthState).not.toHaveBeenCalled();
+
+  const findMember = mock(async () => ({ id: 'member-1' }));
+  const privatePrisma = {
+    larkMessage: { findFirst: mock(async () => ({ id: 'message-1' })) },
+    workspaceMember: { findFirst: findMember },
+  } as never;
+  const reply = await runLarkChatAgent(privatePrisma, pilot, authorize);
+  expect(reply.text).toContain('https://open.feishu.cn/auth');
+  expect(reply.ephemeralReply).toBe(true);
+  expect(findMember).toHaveBeenCalledWith(
+    expect.objectContaining({
+      where: expect.objectContaining({ role: { in: ['OPERATOR', 'ADMIN'] } }),
+    }),
+  );
+  expect(createLarkOAuthState).toHaveBeenCalledWith(privatePrisma, {
+    workspaceId: input.workspaceId,
+    actorId: input.actorId,
+    tenantKey: configuration.tenantKey,
+    scopes: [larkDocumentPermissionScope],
+  });
+});
+
 test.each([
   '先给我一个多维表格的方案',
   '先给我一个多维表格的建表方案，说明新建后需要哪些字段',

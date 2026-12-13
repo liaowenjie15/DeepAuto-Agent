@@ -77,6 +77,12 @@ export type LarkChatInput = {
   instruction: string;
   conversationProtocol?: boolean;
   legacyPullRequestAllowed: boolean;
+  acknowledgeFieldRequest?: () => Promise<void>;
+};
+
+const fieldAuthorizationCommand = '授权新增字段';
+const fieldAuthorizationRequired = {
+  reply: `请私聊机器人发送「${fieldAuthorizationCommand}」，用当前飞书账号完成授权后，回到群里重发完整指令。`,
 };
 
 const writeIntent: Record<
@@ -433,6 +439,7 @@ export async function runLarkChatAgent(
       : parseLarkBaseFieldRequest(input.instruction);
     if (field?.reply) return { text: field.reply, waitingPr: false };
     if (field?.request) {
+      await input.acknowledgeFieldRequest?.();
       const text = await handleLarkBaseFieldCli(
         prisma,
         configuration,
@@ -451,22 +458,17 @@ export async function runLarkChatAgent(
             cipher: configuration.cipher,
             refresh: provider.refresh,
           });
-          const authorize = async () => ({
-            reply:
-              '请用当前飞书账号完成授权，再带上目标重发完整指令。\n' +
-              (await authorizationLink(scopes)),
-          });
-          if (!token) return authorize();
+          if (!token) return fieldAuthorizationRequired;
           try {
             return (await dataClient.canEditBase(appToken, token))
               ? { allowed: true }
               : { reply: '你的飞书账号没有编辑目标 Base 的权限。' };
           } catch (error) {
             if (error instanceof LarkDataHttpError && error.status === 401)
-              return authorize();
+              return fieldAuthorizationRequired;
             if (error instanceof LarkDataRejectedError) {
               if ([99991663, 99991664, 99991668].includes(error.larkCode))
-                return authorize();
+                return fieldAuthorizationRequired;
               if ([99991672, 99991679].includes(error.larkCode))
                 return {
                   reply:
@@ -516,7 +518,9 @@ export async function runLarkChatAgent(
     return `请先完成飞书授权，再发送一次指令：${authorizationUrl}`;
   }
 
-  async function authorizeBase(scopes: string[]) {
+  async function isAuthorizedPrivateSender(
+    requiresOperator = false,
+  ): Promise<boolean> {
     const [claimed, member] = await Promise.all([
       prisma.larkMessage.findFirst({
         where: {
@@ -541,11 +545,28 @@ export async function runLarkChatAgent(
           workspaceId: input.workspaceId,
           larkOpenId: input.senderOpenId,
           active: true,
+          ...(requiresOperator ? { role: { in: ['OPERATOR', 'ADMIN'] } } : {}),
         },
         select: { id: true },
       }),
     ]);
-    if (!claimed || !member)
+    return Boolean(claimed && member);
+  }
+
+  if (
+    input.chatType === 'p2p' &&
+    pilot?.fieldTable &&
+    input.instruction.trim() === fieldAuthorizationCommand
+  ) {
+    const text = (await isAuthorizedPrivateSender(true))
+      ? '请用当前飞书账号完成授权，然后回到试点群重发完整指令。\n' +
+        (await authorizationLink([larkDocumentPermissionScope]))
+      : '当前私聊发送人或消息授权已失效。';
+    return { text, waitingPr: false, ephemeralReply: true };
+  }
+
+  async function authorizeBase(scopes: string[]) {
+    if (!(await isAuthorizedPrivateSender()))
       return { reply: '当前私聊发送人或消息授权已失效。' };
     const token = await getLarkUserAccessToken(prisma, {
       workspaceId: input.workspaceId,

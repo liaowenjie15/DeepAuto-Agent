@@ -3,7 +3,7 @@ import {
   inboundAttachmentReferenceSchema,
 } from '@deepauto/contracts';
 import type { AuthorizedInvocation } from './authorization';
-import { Prisma, type PrismaClient } from './generated/prisma/client';
+import type { PrismaClient } from './generated/prisma/client';
 import { parseLarkTaskControlCommand } from './lark-task-control-command';
 import type { LarkTokenCipher } from './lark-token-cipher';
 
@@ -311,30 +311,8 @@ export type ClaimedLarkMessage = {
 
 export async function claimNextLarkMessage(
   prisma: PrismaClient,
-  input: {
-    appId: string;
-    tenantKey: string;
-    workspaceId: string;
-    reactionFirstChatId?: string;
-  },
+  input: { appId: string; tenantKey: string; workspaceId: string },
 ): Promise<ClaimedLarkMessage | null> {
-  const reactionFirst = input.reactionFirstChatId
-    ? Prisma.sql`
-      AND NOT (
-        message."chatType" = 'GROUP'::"LarkChatType"
-        AND message."chatId" = ${input.reactionFirstChatId}
-        AND message."kind" IN ('CHAT'::"LarkMessageKind", 'CONVERSATION'::"LarkMessageKind")
-        AND message."acknowledgement" IN ('PENDING'::"LarkDeliveryState", 'CLAIMED'::"LarkDeliveryState")
-        AND EXISTS (
-          SELECT 1 FROM "WorkspaceMember" AS sender
-          WHERE sender."id" = invocation."actorId"
-            AND sender."workspaceId" = invocation."workspaceId"
-            AND sender."larkOpenId" = message."senderOpenId"
-            AND sender."active" = true
-        )
-      )
-    `
-    : Prisma.empty;
   const eligible = await prisma.$queryRaw<Array<{ id: string }>>`
     SELECT message."id"
     FROM "LarkMessage" AS message
@@ -344,7 +322,6 @@ export async function claimNextLarkMessage(
       AND message."kind" IN ('CHAT'::"LarkMessageKind", 'CONVERSATION'::"LarkMessageKind", 'REPOSITORY_ANALYSIS'::"LarkMessageKind")
       AND message."processingState" = 'QUEUED'::"LarkProcessingState"
       AND invocation."workspaceId" = ${input.workspaceId}
-      ${reactionFirst}
       AND NOT EXISTS (
         SELECT 1
         FROM "LarkMessage" AS prior

@@ -351,18 +351,27 @@ export async function handleLarkBaseFieldCli(
     return '无法定位唯一数据表，请补充数据表名或发带 table= 的链接。' + resend;
   const table = candidates[0]!;
   if (table.id !== fieldTable.tableId) return outOfScope;
-  const metadataReceipt = await bot(
-    'api',
-    'GET',
-    '/open-apis/bitable/v1/apps/' + fieldTable.appToken,
-  );
-  const metadata = baseMetadata.safeParse(botData(metadataReceipt));
-  if (!metadata.success || metadata.data.app.app_token !== fieldTable.appToken)
-    return (
-      botScopeFailure(metadataReceipt) ??
-      '飞书应用暂时无法核验目标 Base 的高级权限状态。'
+  const appToken = fieldTable.appToken;
+  async function readBaseMetadata(): Promise<
+    { base: z.infer<typeof baseMetadata>['app'] } | { reply: string }
+  > {
+    const receipt = await bot(
+      'api',
+      'GET',
+      '/open-apis/bitable/v1/apps/' + appToken,
     );
-  const base = metadata.data.app;
+    const metadata = baseMetadata.safeParse(botData(receipt));
+    if (!metadata.success || metadata.data.app.app_token !== appToken)
+      return {
+        reply:
+          botScopeFailure(receipt) ??
+          '飞书应用暂时无法核验目标 Base 的高级权限状态。',
+      };
+    return { base: metadata.data.app };
+  }
+  const metadata = await readBaseMetadata();
+  if ('reply' in metadata) return metadata.reply;
+  const base = metadata.base;
   const fullNameMatches =
     resolvedBaseName === base.name ||
     (!resolvedBaseName && !request.inlineNames) ||
@@ -388,8 +397,10 @@ export async function handleLarkBaseFieldCli(
 
   const permission = await checkPermission(fieldTable.appToken);
   if ('reply' in permission) return permission.reply;
+  const unverifiableEditor =
+    '当前无法确认普通编辑者有权限管理这张表的字段，请联系试点管理员核对表结构权限。';
   if (base.is_advanced || !pilot.fieldEditorsVerified)
-    return '当前无法确认普通编辑者有权限管理这张表的字段，请联系试点管理员核对表结构权限。';
+    return unverifiableEditor;
 
   const target = JSON.stringify([
     fieldTable.appToken,
@@ -424,6 +435,17 @@ export async function handleLarkBaseFieldCli(
     return '要新增的「' + request.name + '」是文本字段吗？' + resend;
   if (checkpoint?.state === 'CLAIMED' || checkpoint?.state === 'UNKNOWN')
     return pending;
+
+  // Field pagination can take long enough for the provider permissions to change.
+  const [currentMetadata, currentPermission] = await Promise.all([
+    readBaseMetadata(),
+    checkPermission(appToken),
+  ]);
+  if ('reply' in currentMetadata) return currentMetadata.reply;
+  if ('reply' in currentPermission) return currentPermission.reply;
+  if (currentMetadata.base.is_advanced) return unverifiableEditor;
+  if (currentMetadata.base.name !== base.name)
+    return '目标 Base 名称已变化。' + resend;
 
   const field = { name: request.name, type: request.type };
   const claim = await claimLarkToolWrite(prisma, {
