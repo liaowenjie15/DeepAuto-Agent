@@ -502,12 +502,6 @@ export async function runLarkChatAgent(
       waitingPr: false,
     };
   }
-  if (input.conversationProtocol && !configuration.conversation?.enabled) {
-    return {
-      text: '多轮方案功能当前已关闭，此消息未加载历史上下文，也未创建代码任务。',
-      waitingPr: false,
-    };
-  }
   let waitingPr = false;
   let sideEffectUnknown = false;
   let dataWriteIssued = false;
@@ -563,6 +557,13 @@ export async function runLarkChatAgent(
         (await authorizationLink([larkDocumentPermissionScope]))
       : '当前私聊发送人或消息授权已失效。';
     return { text, waitingPr: false, ephemeralReply: true };
+  }
+
+  if (input.conversationProtocol && !configuration.conversation?.enabled) {
+    return {
+      text: '多轮方案功能当前已关闭，此消息未加载历史上下文，也未创建代码任务。',
+      waitingPr: false,
+    };
   }
 
   async function authorizeBase(scopes: string[]) {

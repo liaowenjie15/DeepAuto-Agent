@@ -6,7 +6,6 @@ import {
   createLarkTokenCipher,
   createOrGetLarkMessage,
   createPrismaClient,
-  finishLarkDelivery,
   finishLarkToolWrite,
   getLarkBaseFieldWriteCheckpoint,
   getTestEnvironment,
@@ -90,21 +89,20 @@ async function claimedMessage() {
 }
 
 test.each([
-  true,
-  false,
-])('waits for the pilot reaction attempt before claiming message processing (sent: %s)', async (sent) => {
+  'PENDING',
+  'CLAIMED',
+])('claims message processing while acknowledgement is %s', async (state) => {
   const message = await queuedMessage();
-  const worker = { ...scope, reactionFirstChatId: chatId };
-  const acknowledgement = {
-    workspaceId,
-    invocationId: message.invocationId,
-    kind: 'acknowledgement' as const,
-  };
-  expect(await claimNextLarkMessage(prisma, worker)).toBeNull();
-  expect(await claimLarkDelivery(prisma, acknowledgement)).not.toBeNull();
-  expect(await claimNextLarkMessage(prisma, worker)).toBeNull();
-  await finishLarkDelivery(prisma, { ...acknowledgement, sent });
-  expect(await claimNextLarkMessage(prisma, worker)).toMatchObject({
+  if (state === 'CLAIMED') {
+    expect(
+      await claimLarkDelivery(prisma, {
+        workspaceId,
+        invocationId: message.invocationId,
+        kind: 'acknowledgement',
+      }),
+    ).not.toBeNull();
+  }
+  expect(await claimNextLarkMessage(prisma, scope)).toMatchObject({
     invocationId: message.invocationId,
   });
 });

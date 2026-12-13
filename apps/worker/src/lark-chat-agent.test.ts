@@ -389,7 +389,12 @@ test('creates an OAuth authorization link only in an authorized private chat', a
       },
     },
   };
-  const authorize = { ...input, instruction: '授权新增字段', chatId: 'chat-1' };
+  const authorize = {
+    ...input,
+    instruction: '授权新增字段',
+    chatId: 'chat-1',
+    conversationProtocol: true,
+  };
   await runLarkChatAgent(prisma, pilot, { ...authorize, chatType: 'group' });
   expect(createLarkOAuthState).not.toHaveBeenCalled();
 
