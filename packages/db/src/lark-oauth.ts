@@ -2,6 +2,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { PrismaClient } from './generated/prisma/client';
 import type { LarkTokenCipher } from './lark-token-cipher';
 
+export const larkDocumentPermissionScope = 'docs:permission.member:auth';
+
 const allowedUserScopes = new Set([
   'offline_access',
   'docx:document:readonly',
@@ -20,6 +22,7 @@ const allowedUserScopes = new Set([
   'base:field:delete',
   'space:document:move',
   'space:document:delete',
+  larkDocumentPermissionScope,
   'docs:permission.member:create',
   'docs:permission.member:delete',
 ]);

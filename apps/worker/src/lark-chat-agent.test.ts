@@ -35,7 +35,10 @@ const {
   authorizeLarkGroupBaseWrite,
   claimLarkToolWrite,
   finishLarkToolWrite,
+  getLarkBaseFieldWriteCheckpoint,
   larkBaseCreateAction,
+  larkBaseFieldCreateAction,
+  larkDocumentPermissionScope,
 } = await import('@deepauto/db');
 
 mock.module('@deepauto/db', () => ({
@@ -45,12 +48,19 @@ mock.module('@deepauto/db', () => ({
   createLarkOAuthState,
   createLarkPullRequestJob: mock(),
   finishLarkToolWrite,
+  getLarkBaseFieldWriteCheckpoint,
   getLarkUserAccessToken,
   larkBaseCreateAction,
+  larkBaseFieldCreateAction,
+  larkDocumentPermissionScope,
   requestLarkWriteConfirmation: mock(),
 }));
 
+const { parseLarkSdkMessage } = await import('@deepauto/lark');
+
 mock.module('@deepauto/lark', () => ({
+  LarkDataHttpError: class extends Error {},
+  LarkDataRejectedError: class extends Error {},
   createLarkDataClient: mock(() => ({ execute: dataExecute })),
   createLarkOAuthProvider: mock(() => ({
     authorizationUrl: () => 'https://open.feishu.cn/auth',
@@ -71,6 +81,7 @@ mock.module('@deepauto/lark', () => ({
     operation.documentId ??
     operation.nodeToken ??
     `${operation.appToken ?? ''}/${operation.tableId ?? ''}`,
+  parseLarkSdkMessage,
   requestForLarkDataOperation: mock(),
   resolvedBaseTableId: (result: unknown, requestedTableId: string) => {
     if (
@@ -309,6 +320,34 @@ test('directs an authorized group Base request to private chat without calling d
 });
 
 test.each([
+  [
+    '给这张表新增一个叫「验收备注」的文本字段 https://example.feishu.cn/base/pilotBase123?table=tblPilot123&view=vew123',
+    '工作区操作员和管理员',
+  ],
+  [
+    '给「动态回执验收」新增一个叫「验收备注」的文本字段',
+    '工作区操作员和管理员',
+  ],
+  ['给「动态回执验收」只给一个新增字段的方案', '完整指令'],
+  ['不要给这张表新增一个叫「验收备注」的文本字段', '完整指令'],
+  ['新增一个叫「验收备注」的文本字段', '所属 Base'],
+])('keeps pilot field replies in the current thread: %s', async (instruction, reply) => {
+  const result = await runLarkChatAgent(
+    prisma,
+    {
+      ...configuration,
+      allowedGroupChatIds: ['chat-1'],
+      baseCliPilot: { profile: 'bot', chatId: 'chat-1' },
+    },
+    { ...input, instruction, chatType: 'group', chatId: 'chat-1' },
+  );
+  expect(result.text).toContain(reply);
+  expect(result.waitingPr).toBe(false);
+  expect(getLarkUserAccessToken).not.toHaveBeenCalled();
+  expect(agentGenerateCount).toBe(0);
+});
+
+test.each([
   '请新建一个名为「项目周报」的多维表格',
   '帮我做个项目跟踪多维表格',
 ])('routes Base creation in the configured group through the pilot role check: %s', async (instruction) => {
@@ -336,7 +375,11 @@ test.each([
   expect(dataExecute).not.toHaveBeenCalled();
 });
 
-test('answers a plan-only Base request in the pilot group', async () => {
+test.each([
+  '先给我一个多维表格的方案',
+  '先给我一个多维表格的建表方案，说明新建后需要哪些字段',
+  '先给我一个多维表格的建表方案，说明应添加哪些字段',
+])('answers a plan-only Base request in the pilot group: %s', async (instruction) => {
   const pilotConfiguration: LarkChatConfiguration = {
     ...configuration,
     allowedGroupChatIds: ['chat-1'],
@@ -346,7 +389,7 @@ test('answers a plan-only Base request in the pilot group', async () => {
     ...input,
     chatType: 'group',
     chatId: 'chat-1',
-    instruction: '先给我一个多维表格的方案',
+    instruction,
   });
   expect(result).toEqual({
     text:

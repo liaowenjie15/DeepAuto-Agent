@@ -1,5 +1,8 @@
 import { expect, mock, test } from 'bun:test';
+import { parseLarkSdkMessage } from '@deepauto/lark';
 import { handleLarkBaseCli, type LarkBaseCliPilot } from './lark-base-cli';
+import { handleLarkBaseFieldCli } from './lark-base-field-cli';
+import { parseLarkBaseFieldRequest } from './lark-base-request';
 import type { LarkChatConfiguration, LarkChatInput } from './lark-chat-agent';
 
 const pilot = {
@@ -440,4 +443,422 @@ test('reports the confirmed CLI scope error without echoing the raw error', asyn
   expect(result).toContain('base:app:create');
   expect(result).not.toContain('raw provider failure');
   expect(write).toHaveBeenCalledTimes(1);
+});
+
+const fieldTable = {
+  appToken: 'base123456',
+  tableId: 'tbl123456',
+  url: link + '?table=tbl123456',
+};
+const fieldPilot = { ...pilot, fieldTable, fieldEditorsVerified: true };
+const addField = '新增一个叫『验收备注』的文本字段';
+const linkedField =
+  '给这张表' + addField + ' ' + fieldTable.url + '&view=vewIgnored';
+const namedField = '给『动态回执验收』' + addField;
+const tables = {
+  tables: [{ id: fieldTable.tableId, name: '任务清单' }],
+  total: 1,
+};
+
+function botReceipt(data: unknown): Receipt {
+  return {
+    code: 0,
+    stderr: '',
+    stdout: JSON.stringify({ ok: true, identity: 'bot', data }),
+  };
+}
+
+function fieldFixture() {
+  const state = {
+    baseName: '动态回执验收',
+    advanced: false,
+    authorized: true,
+    editable: true,
+    folder: {
+      files: [
+        { type: 'bitable', name: '动态回执验收', token: fieldTable.appToken },
+      ],
+      has_more: false,
+    } as {
+      files: Array<{ type: string; name: string; token: string }>;
+      has_more: boolean;
+      next_page_token?: string;
+    },
+    tables,
+    fields: { fields: [] as Array<{ id: string; name: string }>, total: 0 },
+    receipt: botReceipt({
+      created: true,
+      field: { id: 'fld123456', name: '验收备注', type: 'text' },
+    }),
+  };
+  const fieldPages = new Map<number, typeof state.fields>();
+  const create = mock(async (_input: unknown) => ({ id: 'field-operation' }));
+  const update = mock(async (_input: unknown) => ({}));
+  type Operation = {
+    id: string;
+    action: string;
+    invocationId: string;
+    state: 'UNKNOWN' | 'CLAIMED' | 'SUCCEEDED' | 'REJECTED';
+  };
+  const read = mock(async (query: unknown): Promise<Operation | null> => {
+    if (
+      query &&
+      typeof query === 'object' &&
+      'select' in query &&
+      query.select &&
+      typeof query.select === 'object' &&
+      'invocationId' in query.select
+    )
+      return {
+        id: 'field-operation',
+        state: 'CLAIMED',
+        action: 'base.field.create',
+        invocationId: input.invocationId,
+      };
+    return null;
+  });
+  const tx = {
+    $queryRaw: async () => [{ id: 'message-test' }],
+    larkToolOperation: { create, update, findFirst: read },
+    auditEvent: { create: async () => ({}) },
+  };
+  const prisma = {
+    ...tx,
+    $queryRaw: async () => (state.authorized ? [{ id: 'message-test' }] : []),
+    $transaction: async (run: (transaction: typeof tx) => unknown) => run(tx),
+  } as never;
+  const permission = mock(async (_appToken: string) =>
+    state.editable
+      ? { allowed: true as const }
+      : { reply: '没有编辑目标 Base 的权限' },
+  );
+  const execute = mock(async (args: string[]): Promise<Receipt> => {
+    if (args[1] === 'config')
+      return { code: 0, stderr: '', stdout: JSON.stringify(profile) };
+    if (args[1] === 'drive') return botReceipt(state.folder);
+    if (args[1] === 'api')
+      return botReceipt({
+        app: {
+          app_token: fieldTable.appToken,
+          name: state.baseName,
+          is_advanced: state.advanced,
+        },
+      });
+    if (args[2] === '+table-list') return botReceipt(state.tables);
+    if (args[2] === '+field-list') {
+      const offset = Number(
+        args.find((arg) => arg.startsWith('--offset='))?.slice(9),
+      );
+      return botReceipt(fieldPages.get(offset) ?? state.fields);
+    }
+    if (args[2] === '+field-create') return state.receipt;
+    throw new Error('Unexpected CLI command');
+  });
+
+  const run = (instruction: string, options: LarkBaseCliPilot = fieldPilot) => {
+    const request = parseLarkBaseFieldRequest(instruction)?.request;
+    if (!request) throw new Error('Field fixture did not parse');
+    return handleLarkBaseFieldCli(
+      prisma,
+      configuration,
+      { ...input, instruction },
+      options,
+      request,
+      permission,
+      execute,
+    );
+  };
+  const writeCalls = () =>
+    execute.mock.calls.filter(([args]) => args[2] === '+field-create');
+  return {
+    state,
+    fieldPages,
+    create,
+    update,
+    read,
+    permission,
+    execute,
+    run,
+    writeCalls,
+  };
+}
+
+test.each([
+  linkedField,
+  '给 任务清单 ' + fieldTable.url + ' ' + addField,
+  addField + ' 任务清单 ' + fieldTable.url,
+  namedField,
+  '给动态回执验收这个飞书多维表格' + addField,
+  '给动态回执验收这个飞书多维表格 ' + fieldTable.url + ' ' + addField,
+  '给『动态回执验收』里的『任务清单』' + addField,
+])('resolves one permitted table and creates one text field: %s', async (instruction) => {
+  const fixture = fieldFixture();
+  const result = await fixture.run(instruction);
+  expect(result).toContain('新增文本字段「验收备注」');
+  expect(result).toContain(fieldTable.url);
+  expect(fixture.permission).toHaveBeenCalledWith(fieldTable.appToken);
+  expect(fixture.writeCalls()).toEqual([
+    [
+      [
+        '--profile=' + pilot.profile,
+        'base',
+        '+field-create',
+        '--base-token=' + fieldTable.appToken,
+        '--table-id=' + fieldTable.tableId,
+        '--json={"name":"验收备注","type":"text"}',
+        '--as',
+        'bot',
+        '--format=json',
+      ],
+    ],
+  ]);
+  expect(fixture.create).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ['inline', true, '这张表', '动态回执验收', true, ''],
+  ['trailing', true, '这张表', '动态回执验收', true, ''],
+  ['inline', false, '这张表', '动态回执验收', true, ''],
+  ['trailing', false, '这张表', '动态回执验收', true, ''],
+  ['trailing', true, '动态回执验收这个飞书多维表格', '动态回执验收', true, ''],
+  ['trailing', true, '其他验收这个飞书多维表格', '动态回执验收', false, ''],
+  ['trailing', true, '任务清单这个飞书多维表格', '动态回执验收', false, ''],
+  ['inline', true, '动态回执验收这个飞书多维表格', '动态回执验收', true, ''],
+  ['inline', true, '动态回执验收这个飞书多维表格', '任务清单', true, ''],
+  ['inline', true, '其他验收这个飞书多维表格', '动态回执验收', false, ''],
+  ['inline', true, '任务清单这个飞书多维表格', '动态回执验收', false, ''],
+  ['inline', true, '动态回执验收这个飞书多维表格', '其他数据表', false, ''],
+  ['inline', true, '动态回执验收这个飞书多维表格', '动态回执验收', true, '，'],
+  ['inline', true, '动态回执验收这个飞书多维表格', '动态回执验收', true, ','],
+  ['inline', true, '其他验收这个飞书多维表格', '动态回执验收', false, '，'],
+] as const)('checks a normalized post with an %s title, href=%s, target %s, link title %s and expected match %s', async (placement, withHref, target, linkTitle, matches, separator) => {
+  const botOpenId = 'ou_pilot_bot';
+  const title = {
+    text: linkTitle,
+    ...(withHref
+      ? { tag: 'a', href: fieldTable.url + '&view=vewIgnored' }
+      : { tag: 'text' }),
+  };
+  const text = (value: string) => ({ tag: 'text', text: value });
+  const parts =
+    placement === 'inline'
+      ? [text('给' + target), title, text(separator + addField)]
+      : [text('给' + target + addField), title];
+  const post = parseLarkSdkMessage(
+    {
+      app_id: configuration.appId,
+      tenant_key: configuration.tenantKey,
+      sender: {
+        sender_type: 'user',
+        sender_id: { open_id: input.senderOpenId },
+      },
+      message: {
+        message_id: 'om_field_request',
+        chat_id: pilot.chatId,
+        chat_type: 'group',
+        message_type: 'post',
+        content: JSON.stringify({ zh_cn: { content: [parts] } }),
+        create_time: '1790000000000',
+        mentions: [{ id: { open_id: botOpenId } }],
+      },
+    },
+    { ...configuration, botOpenId },
+  );
+  if (!post) throw new Error('Field post fixture did not normalize');
+
+  const fixture = fieldFixture();
+  const result = await fixture.run(post.invocation.instruction);
+  expect(result).toContain(
+    matches ? '新增文本字段「验收备注」' : '消息里的名称和链接未指向同一张表',
+  );
+  expect(fixture.writeCalls()).toHaveLength(matches ? 1 : 0);
+  if (matches) expect(result).toContain(fieldTable.url);
+  expect(fixture.permission).toHaveBeenCalledTimes(matches ? 1 : 0);
+  expect(fixture.execute.mock.calls.some(([args]) => args[1] === 'drive')).toBe(
+    !withHref,
+  );
+});
+
+test('preserves a linked Base whose literal name ends in the spoken suffix', async () => {
+  const fixture = fieldFixture();
+  fixture.state.baseName = '动态回执验收这个飞书多维表格';
+  const instruction =
+    '给' + fixture.state.baseName + addField + ' ' + fieldTable.url;
+  expect(await fixture.run(instruction)).toContain('新增文本字段「验收备注」');
+  expect(fixture.writeCalls()).toHaveLength(1);
+});
+
+test('preserves an exact linked Base name even when it contains the inline title pattern', async () => {
+  const fixture = fieldFixture();
+  fixture.state.baseName = '动态回执验收这个飞书多维表格 归档';
+  const instruction =
+    '给' + fixture.state.baseName + ' ' + fieldTable.url + ' ' + addField;
+  expect(await fixture.run(instruction)).toContain('新增文本字段「验收备注」');
+  expect(fixture.writeCalls()).toHaveLength(1);
+});
+
+test.each([
+  '给『其他 Base』这个飞书多维表格' + addField + ' 动态回执验收 ',
+  '给『任务清单』这个飞书多维表格' + addField + ' ',
+  '给『动态回执验收』里的『其他任务表』' + addField + ' ',
+])('refuses a link that conflicts with an explicit Base or table name: %s', async (instruction) => {
+  const fixture = fieldFixture();
+  expect(await fixture.run(instruction + fieldTable.url)).toContain(
+    '消息里的名称和链接未指向同一张表',
+  );
+  expect(fixture.permission).not.toHaveBeenCalled();
+  expect(fixture.create).not.toHaveBeenCalled();
+  expect(fixture.writeCalls()).toHaveLength(0);
+});
+
+test.each([
+  '动态回执验收这个飞书多维表格',
+  '这张表 动态回执验收',
+])('requires clarification when both the literal and spoken Base names match: %s', async (name) => {
+  const fixture = fieldFixture();
+  fixture.state.folder.files.push({
+    type: 'bitable',
+    name,
+    token: 'anotherBase123',
+  });
+  expect(await fixture.run('给' + name + addField)).toContain(
+    '多个匹配的 Base',
+  );
+  expect(fixture.permission).not.toHaveBeenCalled();
+  expect(fixture.writeCalls()).toHaveLength(0);
+});
+
+test('does not remove a colloquial-looking suffix from an explicit table name', async () => {
+  const fixture = fieldFixture();
+  const result = await fixture.run(
+    '给『动态回执验收』里的任务清单这个飞书多维表格' + addField,
+  );
+  expect(result).toContain('无法定位唯一数据表');
+  expect(fixture.writeCalls()).toHaveLength(0);
+});
+
+test('denies a field request before CLI use if the group role or target does not match', async () => {
+  const fixture = fieldFixture();
+  fixture.state.authorized = false;
+  expect(await fixture.run(linkedField)).toContain('工作区操作员和管理员');
+  fixture.state.authorized = true;
+  expect(
+    await fixture.run(linkedField.replace(fieldTable.tableId, 'tblOutside')),
+  ).toContain('不在本期');
+  expect(fixture.execute).not.toHaveBeenCalled();
+  expect(fixture.permission).not.toHaveBeenCalled();
+});
+
+test('requires unique Base and table names and a complete folder listing', async () => {
+  const fixture = fieldFixture();
+  fixture.state.folder = { ...fixture.state.folder, has_more: true };
+  expect(await fixture.run(namedField)).toContain('未能完整分页');
+  fixture.state.folder = {
+    has_more: false,
+    files: [
+      ...fixture.state.folder.files,
+      { name: '动态回执验收', token: 'anotherBase123', type: 'bitable' },
+    ],
+  };
+  expect(await fixture.run(namedField)).toContain('多个同名 Base');
+  fixture.state.folder.files.pop();
+  fixture.state.tables = {
+    tables: [...tables.tables, { id: 'tblAnother', name: '另一张表' }],
+    total: 2,
+  };
+  expect(await fixture.run(namedField)).toContain('唯一数据表');
+  expect(fixture.permission).not.toHaveBeenCalled();
+  expect(fixture.create).not.toHaveBeenCalled();
+});
+
+test('checks the caller and ordinary editors before reading fields or claiming a write', async () => {
+  const fixture = fieldFixture();
+  fixture.state.editable = false;
+  expect(await fixture.run(linkedField)).toContain('没有编辑目标 Base');
+  fixture.state.editable = true;
+  fixture.state.advanced = true;
+  expect(await fixture.run(linkedField)).toContain('普通编辑者');
+  fixture.state.advanced = false;
+  expect(
+    await fixture.run(linkedField, {
+      ...fieldPilot,
+      fieldEditorsVerified: false,
+    }),
+  ).toContain('普通编辑者');
+  expect(
+    fixture.execute.mock.calls.some(([args]) => args[2] === '+field-list'),
+  ).toBe(false);
+  expect(fixture.create).not.toHaveBeenCalled();
+});
+
+test('keeps an existing same-name field even when the requested type is unclear', async () => {
+  const fixture = fieldFixture();
+  const instruction = '给动态回执验收新增一个名称字段';
+  expect(await fixture.run(instruction)).toContain('是文本字段吗');
+  fixture.state.fields = {
+    fields: [{ id: 'fldExisting', name: '名称' }],
+    total: 1,
+  };
+  expect(await fixture.run(instruction)).toContain('已经有同名字段「名称」');
+  expect(fixture.create).not.toHaveBeenCalled();
+});
+
+test('records an indeterminate field write and blocks another message for that field', async () => {
+  const fixture = fieldFixture();
+  fixture.state.receipt = { code: null, stdout: '', stderr: '' };
+  expect(await fixture.run(linkedField)).toContain('结果待核对');
+  expect(fixture.update).toHaveBeenCalledWith(
+    expect.objectContaining({
+      data: expect.objectContaining({ state: 'UNKNOWN' }),
+    }),
+  );
+  fixture.read.mockResolvedValue({
+    id: 'field-operation',
+    state: 'UNKNOWN',
+    action: 'base.field.create',
+    invocationId: input.invocationId,
+  });
+  expect(await fixture.run(linkedField)).toContain('同名字段已有写入');
+  expect(fixture.writeCalls()).toHaveLength(1);
+});
+
+test('checks past a full field page when CLI reports the page length as total', async () => {
+  const fixture = fieldFixture();
+  fixture.state.fields = {
+    fields: Array.from({ length: 100 }, (_, index) => ({
+      id: 'fldFixture' + index,
+      name: '字段' + index,
+    })),
+    total: 100,
+  };
+  fixture.fieldPages.set(100, {
+    fields: [{ id: 'fldExisting', name: '验收备注' }],
+    total: 1,
+  });
+  expect(await fixture.run(linkedField)).toContain('清单不完整');
+  expect(fixture.create).not.toHaveBeenCalled();
+  expect(fixture.writeCalls()).toHaveLength(0);
+});
+
+test('records a confirmed application scope denial without marking the write unknown', async () => {
+  const fixture = fieldFixture();
+  fixture.state.receipt = {
+    code: 1,
+    stdout: '',
+    stderr: JSON.stringify({
+      ok: false,
+      identity: 'bot',
+      error: {
+        type: 'authorization',
+        subtype: 'missing_scope',
+        missing_scopes: ['base:field:create'],
+      },
+    }),
+  };
+  expect(await fixture.run(linkedField)).toContain('base:field:create');
+  expect(fixture.update).toHaveBeenCalledWith(
+    expect.objectContaining({
+      data: expect.objectContaining({ state: 'REJECTED' }),
+    }),
+  );
 });

@@ -33,6 +33,7 @@ import {
   startGitHubActionsWorkerRuntime,
 } from './github-actions-worker-runtime';
 import { startLarkAttachmentRuntime } from './lark-attachment-runtime';
+import { larkBaseFieldTableFromUrl } from './lark-base-request';
 import {
   type LarkChatRuntime,
   startLarkChatRuntime,
@@ -77,6 +78,11 @@ const workerConfigurationSchema = z.object({
   LARK_BASE_CLI_CHAT_ID: optionalText,
   LARK_BASE_CLI_FOLDER_TOKEN: optionalText,
   LARK_BASE_CLI_FOLDER_EDITORS_VERIFIED: z.enum(['true', 'false']).optional(),
+  LARK_BASE_CLI_FIELD_TABLE_URL: optionalText.refine(
+    (url) => !url || Boolean(larkBaseFieldTableFromUrl(url)),
+    'Expected a Feishu Base URL with one table= parameter',
+  ),
+  LARK_BASE_CLI_FIELD_EDITORS_VERIFIED: z.enum(['true', 'false']).optional(),
   LARK_DYNAMIC_REACTIONS_ENABLED: z.enum(['true', 'false']).optional(),
   LARK_CONVERSATION_ENABLED: z.enum(['true', 'false']).default('false'),
   LARK_ATTACHMENTS_ENABLED: z.enum(['true', 'false']).default('false'),
@@ -198,6 +204,13 @@ export function parseWorkerConfiguration(
     (!larkFields.every(Boolean) || !chatFields.every(Boolean))
   )
     throw new Error('Worker attachment configuration is incomplete');
+  if (
+    (parsed.data.LARK_BASE_CLI_FIELD_TABLE_URL &&
+      !parsed.data.LARK_BASE_CLI_PROFILE) ||
+    (parsed.data.LARK_BASE_CLI_FIELD_EDITORS_VERIFIED === 'true' &&
+      !parsed.data.LARK_BASE_CLI_FIELD_TABLE_URL)
+  )
+    throw new Error('Worker Lark Base field pilot configuration is incomplete');
   if (parsed.data.LARK_BASE_CLI_PROFILE) {
     const pilotChat = parsed.data.LARK_BASE_CLI_CHAT_ID;
     if (
@@ -313,6 +326,14 @@ export function startWorkerRuntime(
                   folderToken: configuration.LARK_BASE_CLI_FOLDER_TOKEN,
                   folderEditorsVerified:
                     configuration.LARK_BASE_CLI_FOLDER_EDITORS_VERIFIED ===
+                    'true',
+                  fieldTable: configuration.LARK_BASE_CLI_FIELD_TABLE_URL
+                    ? larkBaseFieldTableFromUrl(
+                        configuration.LARK_BASE_CLI_FIELD_TABLE_URL,
+                      )
+                    : undefined,
+                  fieldEditorsVerified:
+                    configuration.LARK_BASE_CLI_FIELD_EDITORS_VERIFIED ===
                     'true',
                 }
               : undefined,

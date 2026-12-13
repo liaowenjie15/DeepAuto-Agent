@@ -98,6 +98,10 @@ export function startLarkChatRuntime(
   let active: Promise<void> | undefined;
   let queuedActive: Promise<void> | undefined;
   const reactionPilotChatId = configuration.reactionPilotChatId;
+  const reactionFirstChatId =
+    'responsesUrl' in configuration && configuration.baseCliPilot?.fieldTable
+      ? reactionPilotChatId
+      : undefined;
 
   function replyContext(workspaceId: string, invocationId: string): string {
     return `lark-reply:${workspaceId}:${invocationId}`;
@@ -234,7 +238,23 @@ export function startLarkChatRuntime(
       },
       select: { id: true },
     });
-    if (!member) return;
+    if (!member) {
+      if (reactionFirstChatId) {
+        // A stale sender cannot receive an ACK and must not occupy the batch.
+        await prisma.larkMessage.updateMany({
+          where: {
+            invocationId,
+            appId: configuration.appId,
+            tenantKey: configuration.tenantKey,
+            senderOpenId: message.senderOpenId,
+            acknowledgement: 'PENDING',
+            invocation: { workspaceId, actorId: message.invocation.actorId },
+          },
+          data: { acknowledgement: 'SKIPPED', acknowledgementAt: new Date() },
+        });
+      }
+      return;
+    }
     const anchor = await dependencies.claimLarkDelivery(prisma, {
       workspaceId,
       invocationId,
@@ -315,10 +335,12 @@ export function startLarkChatRuntime(
   async function processQueued(): Promise<void> {
     // The persisted ACK/final delivery pump also runs without a model provider.
     if (!('responsesUrl' in configuration)) return;
-    const message = await dependencies.claimNextLarkMessage(
-      prisma,
-      configuration,
-    );
+    const message = await dependencies.claimNextLarkMessage(prisma, {
+      appId: configuration.appId,
+      tenantKey: configuration.tenantKey,
+      workspaceId: configuration.workspaceId,
+      reactionFirstChatId,
+    });
     if (!message) return;
     try {
       const result = await dependencies.runLarkChatAgent(

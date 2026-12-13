@@ -245,6 +245,20 @@ export function createLarkDataClient(configuration: {
   }
 
   return {
+    async canEditBase(
+      appToken: string,
+      userAccessToken: string,
+    ): Promise<boolean> {
+      const token = tokenPart.parse(appToken);
+      const data = await executeRequest(
+        {
+          path: `/drive/v1/permissions/${token}/members/auth?type=bitable&action=edit`,
+          method: 'GET',
+        },
+        userAccessToken,
+      );
+      return z.object({ auth_result: z.boolean() }).parse(data).auth_result;
+    },
     async execute(
       operation: LarkDataOperation,
       identity: 'bot' | { userAccessToken: string },

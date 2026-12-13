@@ -14,6 +14,8 @@ export const deferredBaseWrite =
   /(?:不要|请勿|禁止|先别|暂不|不需要|无需|先不|不)(?:先|直接|自动|实际)?\s*(?:执行|提交|动手|创建|写入)|(?:先|只|仅)(?:讨论|预览|设计|给(?:出)?方案|出方案|看方案)|暂缓|\b(?:do not execute|draft only|preview only)\b/iu;
 const otherResource =
   /\/(?:docx|doc|wiki|sheets)\/|\b(?:document|doc)[_\s-]?id\s*[:=]|\b(?:doc|dox)[A-Za-z0-9_-]{5,125}\b/iu;
+const baseLink =
+  /https:\/\/[\w.-]+\/base\/[\w-]+[^\s<>"'，。；、！？）】」』]*/giu;
 
 export function baseIntent(instruction: string) {
   if (negatedBaseOperation.test(instruction)) return undefined;
@@ -52,9 +54,7 @@ export function baseRequestTarget(instruction: string) {
     string,
     { appToken: string; tableId?: string; url: string }
   >();
-  for (const match of instruction.matchAll(
-    /https:\/\/[\w.-]+\/base\/[\w-]+[^\s<>"'，。；、！？）】]*/giu,
-  )) {
+  for (const match of instruction.matchAll(baseLink)) {
     const url = URL.parse(match[0]);
     if (
       !url ||
@@ -92,6 +92,205 @@ export function baseRequestTarget(instruction: string) {
   }
   return { target: targets.values().next().value };
 }
+
+export function larkBaseFieldTableFromUrl(value: string) {
+  const url = URL.parse(value);
+  const { target } = baseRequestTarget(value);
+  if (
+    url?.protocol !== 'https:' ||
+    url.username ||
+    url.password ||
+    url.port ||
+    /\s/u.test(value) ||
+    !target?.tableId ||
+    url.origin + url.pathname.replace(/\/$/u, '') !== target.url
+  )
+    return;
+  return {
+    appToken: target.appToken,
+    tableId: target.tableId,
+    url: target.url + '?table=' + encodeURIComponent(target.tableId),
+  };
+}
+
+const quotedName =
+  /「([^」]+)」|『([^』]+)』|“([^”]+)”|"([^"]+)"|《([^》]+)》/gu;
+const plainName = /^[\p{L}\p{N}_ -]{1,100}$/u;
+const fieldOperation =
+  /(?:新增|添加|加(?=\s*(?:一[个列]|列))|(?:新建|创建)(?!\s*(?:[之以]?[前后]|时|完成|完后)))([^，,。！？!?；;\n]{0,128}?)字段/gu;
+const tableReference =
+  /(?:[这该此](?:[个张份])?|当前)\s*(?:飞书\s*)?(?:多维表格|数据表|表|Base)/iu;
+const tableReferencePrefix = new RegExp(
+  `^${tableReference.source}(?:\\s+|$)`,
+  'iu',
+);
+const tableReferenceSuffix = new RegExp(
+  `(?:\\s+|(?<=[」』”"》]))${tableReference.source}$`,
+  'iu',
+);
+const spokenBaseSuffix = /这个飞书多维表格$/u;
+const trailingModifier =
+  /^(?:请|麻烦|谢谢|感谢|辛苦|拜托|劳驾|有劳|你好|尽快|就好|即可|可以吗|吧|哈|哦|啦|啊)|^(?:今天|明天|后天|现在|马上|稍后|[上下这](?:周|个月)|本周|[上中下]午|今晚|明早)$/u;
+const fieldGuide =
+  '请带上目标重发完整指令，例如「给『动态回执验收』新增一个叫『验收备注』的文本字段」，也可以附上带 table= 的飞书链接。';
+
+function fieldRequestName(raw: string): string | undefined {
+  const text = raw.trim();
+  const quote = [...text.matchAll(quotedName)][0];
+  const value =
+    quote?.[0] === text ? quote.slice(1).find(Boolean)?.trim() : text;
+  if (
+    value &&
+    (quote?.[0] === text || plainName.test(value)) &&
+    value.length <= 100 &&
+    !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value) &&
+    safeBaseModelData(value)
+  )
+    return value;
+}
+
+function inlineBaseLinkNames(instruction: string, target: string) {
+  const [link, extraLink] = instruction.matchAll(baseLink);
+  if (link?.index === undefined || extraLink) return;
+
+  const beforeLink = instruction.slice(0, link.index);
+  const afterLink = instruction.slice(link.index + link[0].length);
+  if (
+    !/[ \t]$/u.test(beforeLink) ||
+    !beforeLink.trimEnd().endsWith(target) ||
+    !/^(?:\s+|\s*[，,]\s*)(?:新增|添加|新建|创建|加)/u.test(afterLink) ||
+    /https?:\/\//iu.test(beforeLink + afterLink)
+  )
+    return;
+
+  // Feishu flattens an inline link to its title followed by its href.
+  const parts = /^(.+?)这个飞书多维表格[ \t]+(.+)$/u.exec(target);
+  const baseName = parts && fieldRequestName(parts[1]!);
+  const label = parts && fieldRequestName(parts[2]!);
+  if (baseName && label) return { baseName, label };
+}
+
+export function parseLarkBaseFieldRequest(instruction: string) {
+  const withoutLinks = instruction.replace(baseLink, ' ');
+  const action = withoutLinks.replace(quotedName, ' ');
+  if (
+    ![...action.matchAll(fieldOperation)].some(
+      ([, object]) => !baseMention.test(object ?? ''),
+    )
+  )
+    return;
+  if (
+    deferredBaseWrite.test(action) ||
+    negatedBaseOperation.test(action) ||
+    /怎么|如何|怎样|方案|步骤|示例|举例|例子|例如|假如|如果|先别|先不|暂不|不能|不许|不得|别|勿|不要|等.+再/u.test(
+      action,
+    )
+  )
+    return { reply: '新增字段需要明确的目标、字段名和类型。' + fieldGuide };
+  if (Buffer.byteLength(instruction) > 4_096 || !safeBaseModelData(instruction))
+    return { reply: fieldGuide };
+
+  const link = baseRequestTarget(instruction);
+  if (link.error) return { reply: link.error + fieldGuide };
+  if (link.target && !link.target.tableId)
+    return { reply: '请发包含 table= 的数据表链接。' + fieldGuide };
+  if (!link.target && /https?:\/\//iu.test(instruction))
+    return { reply: fieldGuide };
+
+  const text = withoutLinks
+    .trim()
+    .replace(/^(?:(?:请|帮我|麻烦(?:你)?|现在|直接)[\s，,]*)+/u, '')
+    .replace(/[\s。！!]+$/u, '');
+  const parsed =
+    /^(?:(?:给|为|在)\s*(.*?)\s*[，,]?\s*)?(?:新增|添加|新建|创建|加)\s*(?:一个\s*)?(名为|叫做|叫)?\s*(.+?)字段(?:[。！!]?\s+(.+))?$/su.exec(
+      text,
+    );
+  if (!parsed) return { reply: fieldGuide };
+
+  const [, rawTarget = '', namingPhrase, definition = '', rawLabel] = parsed;
+  const definitionText = definition.trim();
+  const quote = [...definitionText.matchAll(quotedName)][0];
+  const quoted = quote?.index === 0 ? quote[0] : undefined;
+  const quotedSuffix = quoted ? definitionText.slice(quoted.length).trim() : '';
+  const unquotedText =
+    !quoted && /^(\S+?)(?:\s*的\s*|\s+)文本$/u.exec(definitionText);
+  const explicitText = quoted
+    ? /^(?:的\s*)?文本$/u.test(quotedSuffix)
+    : Boolean(unquotedText && namingPhrase);
+  const rawField = quoted ?? (unquotedText ? unquotedText[1]! : definitionText);
+  const name = fieldRequestName(rawField);
+  if (
+    !name ||
+    !isSafeBaseFieldName(name) ||
+    (quoted && quotedSuffix !== '' && quotedSuffix !== '的' && !explicitText) ||
+    (!quoted &&
+      ((!namingPhrase && rawField === '文本') ||
+        /\s|字段|(?:[一两二三四五六七八九十多几数百千万0-9]+个)|(?:新增|添加|创建|新建)|以及|和|或|并且|同时/u.test(
+          rawField,
+        ) ||
+        (unquotedText && !namingPhrase)))
+  )
+    return { reply: '请只提供一个明确的字段名。' + fieldGuide };
+
+  const literalTarget = rawTarget.trim();
+  const nested =
+    /^((?:「[^」]+」|『[^』]+』|“[^”]+”|"[^"]+"|《[^》]+》))\s*(?:里(?:的)?|中的|下的)\s*(.+)$/u.exec(
+      literalTarget,
+    );
+  const inlineNames =
+    link.target?.tableId && !nested
+      ? inlineBaseLinkNames(instruction, literalTarget)
+      : undefined;
+  const baseTarget = nested?.[1] ?? literalTarget;
+  const targetWithSuffix = baseTarget.replace(tableReferencePrefix, '');
+  const suffix = tableReferenceSuffix.exec(targetWithSuffix)?.[0];
+  const namedTarget = targetWithSuffix.replace(tableReferenceSuffix, '').trim();
+  const hasSpokenBaseSuffix = spokenBaseSuffix.test(namedTarget);
+  const target = namedTarget.replace(spokenBaseSuffix, '').trim();
+  const baseName = fieldRequestName(target);
+  const tableName = nested ? fieldRequestName(nested[2]!) : undefined;
+  const labelText = rawLabel?.trim();
+  const label = labelText ? fieldRequestName(labelText) : undefined;
+  const quotedLabel = labelText?.match(quotedName)?.[0] === labelText;
+  if (
+    (nested && (!baseName || !tableName)) ||
+    (rawLabel &&
+      (!label ||
+        (!link.target &&
+          (target ||
+            (!quotedLabel &&
+              (!literalTarget || trailingModifier.test(label))))))) ||
+    (target && !baseName && !inlineNames)
+  )
+    return { reply: fieldGuide };
+
+  const lookupName = baseName ?? (link.target ? undefined : label);
+  if (!link.target && !lookupName)
+    return { reply: '请补充所属 Base 的名称或数据表链接。' + fieldGuide };
+  return {
+    request: {
+      link: link.target,
+      baseName: lookupName,
+      literalBaseName:
+        baseName &&
+        (!link.target || hasSpokenBaseSuffix) &&
+        baseTarget !== target
+          ? fieldRequestName(baseTarget)
+          : undefined,
+      baseNameOnly:
+        hasSpokenBaseSuffix || /多维表格|\bBase\b/iu.test(suffix ?? ''),
+      tableName,
+      label: link.target ? label : undefined,
+      inlineNames,
+      name,
+      type: explicitText ? ('text' as const) : undefined,
+    },
+  };
+}
+
+export type LarkBaseFieldRequest = NonNullable<
+  NonNullable<ReturnType<typeof parseLarkBaseFieldRequest>>['request']
+>;
 const privateBaseKey =
   /(?:^|[_\s-])(?:token|refresh.token|access.token|secret|password|authorization|credential|api.key|private.key|database.url|connection.string)(?:$|[_\s-])|密码|密钥|凭据|访问令牌|刷新令牌|连接字符串/iu;
 

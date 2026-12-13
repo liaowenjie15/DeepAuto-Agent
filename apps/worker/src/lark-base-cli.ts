@@ -23,6 +23,8 @@ export type LarkBaseCliPilot = {
   chatId: string;
   folderToken?: string;
   folderEditorsVerified?: boolean;
+  fieldTable?: { url: string; appToken: string; tableId: string };
+  fieldEditorsVerified?: boolean;
 };
 
 const baseResource = /多维表格|\b(?:base|bitable)\b/iu;
@@ -110,7 +112,24 @@ const planningGuidance =
   '设置「项目名称」「负责人」「状态」「截止日期」四个字段。先填几条样例，再按状态分组，确认是否满足跟踪需求。';
 const unknownResult = '创建结果待核对，请先检查飞书资源，避免重复创建。';
 
+export function isLarkBaseCreationPlan(instruction: string): boolean {
+  const firstClause =
+    instruction
+      .trimStart()
+      .replace(quotedText, ' ')
+      .split(/[，,。！？.!?；;\n]/u, 1)[0] ?? '';
+  return (
+    baseResource.test(firstClause) &&
+    !existingResource.test(firstClause) &&
+    !/(?:新增|添加|新建|创建|加)\s*(?:一个\s*)?(?:叫|名为)/u.test(
+      firstClause,
+    ) &&
+    planningRequest.test(firstClause)
+  );
+}
+
 export function isLarkBaseCliRequest(instruction: string): boolean {
+  if (isLarkBaseCreationPlan(instruction)) return true;
   const action = instruction.replace(quotedText, ' ');
   return (
     !existingResource.test(action) &&
@@ -160,7 +179,7 @@ async function extractIntent(
 
 type CliResult = { code: number | null; stdout: string; stderr: string };
 
-function runCli(args: string[]): Promise<CliResult> {
+export function runCli(args: string[]): Promise<CliResult> {
   return new Promise((resolve) => {
     const child = spawn('lark-cli', args, {
       detached: true,
@@ -213,7 +232,7 @@ type Dependencies = {
   runCli: typeof runCli;
 };
 
-function parseJson(value: string): unknown {
+export function parseJson(value: string): unknown {
   try {
     return JSON.parse(value);
   } catch {
@@ -221,19 +240,33 @@ function parseJson(value: string): unknown {
   }
 }
 
-function cliError(result: CliResult) {
+export function cliError(result: CliResult) {
   if (result.code === null || result.code === 0) return undefined;
   const parsed = errorEnvelope.safeParse(parseJson(result.stderr));
   return parsed.success ? parsed.data.error : undefined;
 }
 
-function missingScope(
+export function missingScope(
   error: NonNullable<ReturnType<typeof cliError>>,
 ): boolean {
   return (
     error.subtype === 'missing_scope' ||
     error.code === 99991672 ||
     error.code === 99991679
+  );
+}
+
+export async function matchesBotProfile(
+  execute: typeof runCli,
+  profileArgs: string[],
+  appId: string,
+): Promise<boolean> {
+  const settings = await execute([...profileArgs, 'config', 'show']).catch(
+    () => undefined,
+  );
+  const profile = profileSchema.safeParse(parseJson(settings?.stdout ?? ''));
+  return (
+    settings?.code === 0 && profile.success && profile.data.appId === appId
   );
 }
 
@@ -341,7 +374,11 @@ export async function handleLarkBaseCli(
   const { instruction } = input;
   const action = instruction.replace(quotedText, ' ');
   if (!isLarkBaseCliRequest(instruction)) return requestExample;
-  if (planningRequest.test(action.trimStart())) return planningGuidance;
+  if (
+    isLarkBaseCreationPlan(instruction) ||
+    planningRequest.test(action.trimStart())
+  )
+    return planningGuidance;
   if (
     deferredBaseWrite.test(action) ||
     negatedBaseOperation.test(action) ||
@@ -371,15 +408,7 @@ export async function handleLarkBaseCli(
     return '请明确提供要新建的一个 Base 的名称。' + requestExample;
 
   const profileArgs = ['--profile=' + pilot.profile];
-  const settings = await dependencies
-    .runCli([...profileArgs, 'config', 'show'])
-    .catch(() => undefined);
-  const profile = profileSchema.safeParse(parseJson(settings?.stdout ?? ''));
-  if (
-    settings?.code !== 0 ||
-    !profile.success ||
-    profile.data.appId !== scope.appId
-  )
+  if (!(await matchesBotProfile(dependencies.runCli, profileArgs, scope.appId)))
     return '试点 CLI profile 不可用，或未匹配接收消息的飞书应用及纯机器人配置。请联系试点管理员核对。';
 
   const claim = await claimLarkToolWrite(prisma, {
