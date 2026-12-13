@@ -4,10 +4,39 @@ import {
   baseRequestTarget,
   deferredBaseWrite,
   isBaseDraftFollowup,
+  parseLarkBaseFieldRequest,
   safeBaseModelData,
 } from './lark-base-request';
 
 const table = 'https://workspace.feishu.cn/base/base12345?table=tbl123456';
+
+test.each([
+  '给这张表新增三个文本字段',
+  '给这张表新增 2 个文本字段',
+  '给这张表新增一个叫「备注」的非文本字段',
+  '给这张表新增一个叫备注或验收备注的文本字段',
+  '给这张表新增一个叫备注 验收备注的文本字段',
+  '给这张表新增一个叫「备注」和「验收备注」的文本字段',
+])('rejects requests without one explicitly named text field: %s', (instruction) => {
+  const result = parseLarkBaseFieldRequest(instruction + ' ' + table);
+  expect(result?.reply).toBeDefined();
+  expect(result?.request).toBeUndefined();
+});
+
+test('preserves an unquoted name ending in 该表 and does not use a courtesy as a trailing target', () => {
+  const addField = '新增一个叫「验收备注」的文本字段';
+  expect(
+    parseLarkBaseFieldRequest('给验收该表' + addField)?.request,
+  ).toMatchObject({
+    baseName: '验收该表',
+  });
+  expect(
+    parseLarkBaseFieldRequest('给这张表' + addField + ' 谢谢')?.request,
+  ).toBeUndefined();
+  expect(
+    parseLarkBaseFieldRequest('给这张表' + addField + ' 明天')?.request,
+  ).toBeUndefined();
+});
 
 test('routes structure and whole-table analysis while retaining legacy record writes', () => {
   expect(

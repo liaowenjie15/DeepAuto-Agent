@@ -3,6 +3,7 @@ import { Prisma, type PrismaClient } from './generated/prisma/client';
 import type { LarkTokenCipher } from './lark-token-cipher';
 
 export const larkBaseCreateAction = 'base.app.create';
+export const larkBaseFieldCreateAction = 'base.field.create';
 
 type GroupBaseWriteScope = {
   invocationId: string;
@@ -93,6 +94,35 @@ function digest(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
+function latestBaseFieldWrite(
+  prisma: Pick<Prisma.TransactionClient, 'larkToolOperation'>,
+  scope: Pick<GroupBaseWriteScope, 'workspaceId' | 'appId' | 'tenantKey'>,
+  targetHash: string,
+) {
+  return prisma.larkToolOperation.findFirst({
+    where: {
+      action: larkBaseFieldCreateAction,
+      targetHash,
+      invocation: {
+        workspaceId: scope.workspaceId,
+        larkMessage: { appId: scope.appId, tenantKey: scope.tenantKey },
+      },
+    },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    select: { id: true, state: true },
+  });
+}
+
+// Capture before reading the provider's field list. A competing claim made
+// after this checkpoint invalidates that list as evidence a field is absent.
+export function getLarkBaseFieldWriteCheckpoint(
+  prisma: PrismaClient,
+  scope: Pick<GroupBaseWriteScope, 'workspaceId' | 'appId' | 'tenantKey'>,
+  target: string,
+) {
+  return latestBaseFieldWrite(prisma, scope, digest(target));
+}
+
 export async function claimLarkToolWrite(
   prisma: PrismaClient,
   input: {
@@ -106,10 +136,14 @@ export async function claimLarkToolWrite(
     payload: unknown;
     cipher: LarkTokenCipher;
     group?: GroupBaseWriteScope['group'];
+    previousFieldWriteId?: string | null;
   },
 ): Promise<{ operationId: string } | null> {
-  const group = input.action === larkBaseCreateAction ? input.group : undefined;
-  if (input.action === larkBaseCreateAction && !group) return null;
+  const isFieldCreate = input.action === larkBaseFieldCreateAction;
+  const requiresGroup = input.action === larkBaseCreateAction || isFieldCreate;
+  const group = requiresGroup ? input.group : undefined;
+  if (requiresGroup && !group) return null;
+  if (isFieldCreate && input.previousFieldWriteId === undefined) return null;
   const payloadHash = digest(JSON.stringify(input.payload));
   const targetHash = digest(input.target);
   const operationKey = digest(input.invocationId);
@@ -122,38 +156,71 @@ export async function claimLarkToolWrite(
     `lark-operation:${input.workspaceId}:${input.invocationId}`,
   );
   try {
-    return await prisma.$transaction(async (transaction) => {
-      const authorized = group
-        ? await checkLarkGroupBaseWrite(transaction, { ...input, group }, true)
-        : await authorizeLarkWrite(transaction, input);
-      if (!authorized) return null;
-      const operation = await transaction.larkToolOperation.create({
-        data: {
-          invocationId: input.invocationId,
-          operationKey,
-          action: input.action,
-          targetHash,
-          payloadHash,
-          snapshotEncrypted,
-        },
-        select: { id: true },
-      });
-      await transaction.auditEvent.create({
-        data: {
-          workspaceId: input.workspaceId,
-          actorId: input.actorId,
-          action: 'lark.tool_write_claimed',
-          metadata: {
-            operationId: operation.id,
+    return await prisma.$transaction(
+      async (transaction) => {
+        const authorized = group
+          ? await checkLarkGroupBaseWrite(
+              transaction,
+              { ...input, group },
+              true,
+            )
+          : await authorizeLarkWrite(transaction, input);
+        if (!authorized) return null;
+        if (isFieldCreate) {
+          const lockKey = JSON.stringify([
+            input.workspaceId,
+            input.appId,
+            input.tenantKey,
+            larkBaseFieldCreateAction,
+            targetHash,
+          ]);
+          await transaction.$queryRaw`
+          SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))
+        `;
+          const previous = await latestBaseFieldWrite(
+            transaction,
+            input,
+            targetHash,
+          );
+          if (
+            (previous?.id ?? null) !== input.previousFieldWriteId ||
+            (previous &&
+              previous.state !== 'SUCCEEDED' &&
+              previous.state !== 'REJECTED')
+          )
+            return null;
+        }
+        const operation = await transaction.larkToolOperation.create({
+          data: {
+            invocationId: input.invocationId,
+            operationKey,
             action: input.action,
             targetHash,
             payloadHash,
-            invocationId: input.invocationId,
+            snapshotEncrypted,
           },
-        },
-      });
-      return { operationId: operation.id };
-    });
+          select: { id: true },
+        });
+        await transaction.auditEvent.create({
+          data: {
+            workspaceId: input.workspaceId,
+            actorId: input.actorId,
+            action: 'lark.tool_write_claimed',
+            metadata: {
+              operationId: operation.id,
+              action: input.action,
+              targetHash,
+              payloadHash,
+              invocationId: input.invocationId,
+            },
+          },
+        });
+        return { operationId: operation.id };
+      },
+      isFieldCreate
+        ? { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted }
+        : undefined,
+    );
   } catch (error) {
     if (
       typeof error === 'object' &&
@@ -174,10 +241,16 @@ export async function finishLarkToolWrite(
     workspaceId: string;
     actorId: string;
     succeeded: boolean;
+    rejected?: true;
     result?: unknown;
     cipher: LarkTokenCipher;
   },
 ): Promise<void> {
+  const state = input.succeeded
+    ? 'SUCCEEDED'
+    : input.rejected
+      ? 'REJECTED'
+      : 'UNKNOWN';
   await prisma.$transaction(async (transaction) => {
     const operation = await transaction.larkToolOperation.findFirst({
       where: {
@@ -194,7 +267,7 @@ export async function finishLarkToolWrite(
     await transaction.larkToolOperation.update({
       where: { id: operation.id },
       data: {
-        state: input.succeeded ? 'SUCCEEDED' : 'UNKNOWN',
+        state,
         finishedAt: new Date(),
         providerResultEncrypted:
           input.result === undefined
@@ -209,9 +282,7 @@ export async function finishLarkToolWrite(
       data: {
         workspaceId: input.workspaceId,
         actorId: input.actorId,
-        action: input.succeeded
-          ? 'lark.tool_write_succeeded'
-          : 'lark.tool_write_unknown',
+        action: 'lark.tool_write_' + state.toLowerCase(),
         metadata: { operationId: operation.id, action: operation.action },
       },
     });

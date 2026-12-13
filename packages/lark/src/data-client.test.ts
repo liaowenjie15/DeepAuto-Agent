@@ -46,6 +46,29 @@ test('builds the Base table coordinate resolution request', () => {
   });
 });
 
+test('checks Base edit rights using only the supplied user access token', async () => {
+  const request = mock(async (_url: string, _options: RequestInit) =>
+    Response.json({ code: 0, data: { auth_result: false } }),
+  );
+  const client = createLarkDataClient({
+    appId: 'app-test',
+    appSecret: 'secret-test',
+    fetch: request as unknown as typeof fetch,
+  });
+  expect(await client.canEditBase('base12345', 'user-access-token')).toBe(
+    false,
+  );
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(request).toHaveBeenCalledWith(
+    'https://open.feishu.cn/open-apis/drive/v1/permissions/base12345/members/auth?type=bitable&action=edit',
+    expect.objectContaining({
+      method: 'GET',
+      redirect: 'error',
+      headers: { authorization: 'Bearer user-access-token' },
+    }),
+  );
+});
+
 test('matches the requested table in a Base with mixed block types', () => {
   expect(
     resolvedBaseTableId(

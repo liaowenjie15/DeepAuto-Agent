@@ -63,6 +63,22 @@ const defaultDependencies: LarkChatRuntimeDependencies = {
   runLarkChatAgent,
 };
 
+function waitForAcknowledgement(attempt: Promise<void>): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const deadline = setTimeout(() => resolve(false), 3_000);
+    void attempt.then(
+      () => {
+        clearTimeout(deadline);
+        resolve(true);
+      },
+      (error: unknown) => {
+        clearTimeout(deadline);
+        reject(error);
+      },
+    );
+  });
+}
+
 export function larkChatFailureCategory(
   error: unknown,
 ): LarkChatFailureCategory {
@@ -98,6 +114,7 @@ export function startLarkChatRuntime(
   let active: Promise<void> | undefined;
   let queuedActive: Promise<void> | undefined;
   const reactionPilotChatId = configuration.reactionPilotChatId;
+  const acknowledgements = new Map<string, Promise<void>>();
 
   function replyContext(workspaceId: string, invocationId: string): string {
     return `lark-reply:${workspaceId}:${invocationId}`;
@@ -199,7 +216,20 @@ export function startLarkChatRuntime(
     }
   }
 
-  async function acknowledge(
+  function acknowledge(
+    invocationId: string,
+    workspaceId: string,
+  ): Promise<void> {
+    const current = acknowledgements.get(invocationId);
+    if (current) return current;
+    const pending = sendAcknowledgement(invocationId, workspaceId).finally(() =>
+      acknowledgements.delete(invocationId),
+    );
+    acknowledgements.set(invocationId, pending);
+    return pending;
+  }
+
+  async function sendAcknowledgement(
     invocationId: string,
     workspaceId: string,
   ): Promise<void> {
@@ -249,11 +279,13 @@ export function startLarkChatRuntime(
           select: { instruction: true },
         });
         if (!invocation) return;
-        await client.react(anchor, selectLarkReaction(invocation.instruction));
+        sent = await waitForAcknowledgement(
+          client.react(anchor, selectLarkReaction(invocation.instruction)),
+        );
       } else {
         await client.react(anchor);
+        sent = true;
       }
-      sent = true;
     } finally {
       await dependencies.finishLarkDelivery(prisma, {
         workspaceId,
@@ -335,6 +367,14 @@ export function startLarkChatRuntime(
           instruction: message.instruction,
           conversationProtocol: message.conversationProtocol,
           legacyPullRequestAllowed: message.legacyPullRequestAllowed,
+          acknowledgeFieldRequest:
+            reactionPilotChatId && message.anchor.chatId === reactionPilotChatId
+              ? async () => {
+                  await waitForAcknowledgement(
+                    acknowledge(message.invocationId, message.workspaceId),
+                  ).catch(() => false);
+                }
+              : undefined,
         },
       );
       if (result.ephemeralReply && !result.waitingPr) {

@@ -58,6 +58,7 @@ enum LarkToolOperationState {
   CLAIMED
   SUCCEEDED
   UNKNOWN
+  REJECTED
 }
 
 enum JobStatus {
