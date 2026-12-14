@@ -1,4 +1,8 @@
 import {
+  codexSmokeCapabilityId,
+  codexSmokeInstruction,
+  codexSmokeRepositoryId,
+  codexSmokeSourceEventId,
   createExecutionCapabilitySnapshot,
   type ExecutionCapabilitySnapshot,
   resolveExecutionCapability,
@@ -10,7 +14,7 @@ import type {
 } from './generated/prisma/client';
 
 export type CreateInvocationJobInput = {
-  source: 'feishu' | 'github';
+  source: 'feishu' | 'github' | 'internal';
   workspaceId: string;
   actorId: string;
   conversationKey: string;
@@ -37,6 +41,7 @@ export type InvocationJob = {
 const sourceMap = {
   feishu: 'FEISHU',
   github: 'GITHUB',
+  internal: 'INTERNAL',
 } as const;
 
 const anchorMap = {
@@ -62,8 +67,27 @@ export async function createOrGetInvocationJob(
   const capabilitySnapshot =
     input.capabilitySnapshot ??
     createExecutionCapabilitySnapshot(resolveExecutionCapability());
+  if (
+    (input.source === 'internal') !==
+    (capabilitySnapshot.id === codexSmokeCapabilityId)
+  ) {
+    throw new Error('Internal source and Codex smoke capability must match');
+  }
   try {
     const invocation = await prisma.$transaction(async (transaction) => {
+      if (input.source === 'internal') {
+        const repository = await transaction.workspaceRepository.findFirst({
+          where: {
+            workspaceId: input.workspaceId,
+            providerRepositoryId: codexSmokeRepositoryId,
+            enabled: true,
+          },
+          select: { id: true },
+        });
+        if (!repository || input.repositoryId !== codexSmokeRepositoryId) {
+          throw new Error('Codex smoke repository is unavailable');
+        }
+      }
       const created = await transaction.invocation.create({
         data: {
           source: sourceMap[input.source],
@@ -123,9 +147,17 @@ export async function createOrGetInvocationJob(
       include: { job: true },
     });
 
-    if (invocation?.job) {
+    if (
+      invocation?.job &&
+      (input.source !== 'internal' ||
+        (invocation.workspaceId === input.workspaceId &&
+          invocation.repositoryId === codexSmokeRepositoryId &&
+          invocation.job.capabilityId === codexSmokeCapabilityId))
+    ) {
       return { invocation, job: invocation.job, created: false };
     }
+
+    if (input.source === 'internal') throw error;
 
     const job = await prisma.job.findUnique({
       where: { idempotencyKey: input.idempotencyKey },
@@ -138,4 +170,27 @@ export async function createOrGetInvocationJob(
 
     throw error;
   }
+}
+
+export function enqueueCodexSmoke(
+  prisma: PrismaClient,
+  workspaceId: string,
+  reference: string,
+): Promise<InvocationJob> {
+  const sourceEventId = codexSmokeSourceEventId(workspaceId, reference);
+  return createOrGetInvocationJob(prisma, {
+    source: 'internal',
+    workspaceId,
+    actorId: 'internal:codex-smoke',
+    conversationKey: sourceEventId,
+    anchor: 'message',
+    instruction: codexSmokeInstruction(reference),
+    repositoryId: codexSmokeRepositoryId,
+    sourceEventId,
+    receivedAt: new Date(),
+    idempotencyKey: sourceEventId,
+    capabilitySnapshot: createExecutionCapabilitySnapshot(
+      resolveExecutionCapability(codexSmokeCapabilityId),
+    ),
+  });
 }

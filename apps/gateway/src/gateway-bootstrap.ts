@@ -1,5 +1,10 @@
 import { existsSync } from 'node:fs';
 import {
+  codexSmokeAudience,
+  codexSmokeRepository,
+  codexSmokeRepositoryId,
+} from '@deepauto/contracts';
+import {
   createLarkTokenCipher,
   createPrismaClient,
   createRedisConnection,
@@ -102,6 +107,8 @@ const gatewayConfigurationSchema = z.object({
   DEEPAUTO_ACTIONS_OIDC_REF: optionalText,
   DEEPAUTO_ACTIONS_OIDC_EVENT_NAME: optionalText,
   DEEPAUTO_CODEX_PROXY_PUBLIC_BASE_URL: optionalText,
+  DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID: optionalText,
+  DEEPAUTO_CODEX_SMOKE_GATEWAY_URL: optionalUrl,
   DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL: optionalText,
   DEEPAUTO_CODEX_UPSTREAM_API_KEY: optionalText,
   DEEPAUTO_CODEX_MODEL: optionalText,
@@ -178,15 +185,57 @@ function parseActionsConfiguration(environment: ParsedGatewayEnvironment) {
   return policy ? { oidcTrustPolicy: policy } : undefined;
 }
 
-function parseCodexProxyConfiguration(environment: ParsedGatewayEnvironment) {
+function parseCodexProxyConfiguration(
+  environment: ParsedGatewayEnvironment,
+  publicBaseUrl = environment.DEEPAUTO_CODEX_PROXY_PUBLIC_BASE_URL,
+) {
   const configuration = requireCompleteGroup({
-    publicBaseUrl: environment.DEEPAUTO_CODEX_PROXY_PUBLIC_BASE_URL,
+    publicBaseUrl,
     upstreamResponsesUrl: environment.DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL,
     upstreamApiKey: environment.DEEPAUTO_CODEX_UPSTREAM_API_KEY,
     model: environment.DEEPAUTO_CODEX_MODEL,
     sessionTokenSecret: environment.DEEPAUTO_CODEX_SESSION_TOKEN_SECRET,
   });
   return configuration;
+}
+
+function parseCodexSmokeConfiguration(
+  environment: ParsedGatewayEnvironment,
+): GatewayConfiguration['codexSmoke'] {
+  const workspaceId = environment.DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID;
+  const gatewayUrl = environment.DEEPAUTO_CODEX_SMOKE_GATEWAY_URL;
+  if (!workspaceId && !gatewayUrl) return undefined;
+  const url = gatewayUrl && new URL(gatewayUrl);
+  if (
+    !workspaceId ||
+    !url ||
+    url.protocol !== 'https:' ||
+    url.pathname !== '/' ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    throw new Error('Gateway Codex smoke configuration is invalid');
+  }
+  const proxy = parseCodexProxyConfiguration(
+    environment,
+    `${url.origin}/codex/proxy/v1`,
+  );
+  if (!proxy) throw new Error('Gateway Codex smoke configuration is invalid');
+
+  return {
+    workspaceId,
+    oidcTrustPolicy: {
+      audience: codexSmokeAudience,
+      repository: codexSmokeRepository,
+      repositoryId: codexSmokeRepositoryId,
+      workflowRef: `${codexSmokeRepository}/.github/workflows/codex.yml@refs/heads/main`,
+      ref: 'refs/heads/main',
+      eventName: 'workflow_dispatch',
+    },
+    proxy: { ...proxy, sessionTtlMilliseconds: 10 * 60_000 },
+  };
 }
 
 function parseGitHubAutomationConfiguration(
@@ -321,7 +370,11 @@ export function parseGatewayConfiguration(
     ) {
       throw new Error('Gateway review workflow OIDC policy is invalid');
     }
-    const codexProxy = parseCodexProxyConfiguration(parsed.data);
+    const codexSmoke = parseCodexSmokeConfiguration(parsed.data);
+    const codexProxy =
+      codexSmoke && !parsed.data.DEEPAUTO_CODEX_PROXY_PUBLIC_BASE_URL
+        ? undefined
+        : parseCodexProxyConfiguration(parsed.data);
     const githubAutomation = parseGitHubAutomationConfiguration(
       parsed.data,
       githubAppCredentials,
@@ -496,6 +549,7 @@ export function parseGatewayConfiguration(
           ? createGitHubAppIssueCommentPublisher(githubAppCredentials)
           : undefined,
         codexProxy,
+        codexSmoke,
         pilotAdmission,
         larkOAuth: lark
           ? {
@@ -517,6 +571,7 @@ export function parseGatewayConfiguration(
       [
         'Gateway GitHub automation configuration is invalid',
         'Gateway review workflow OIDC policy is invalid',
+        'Gateway Codex smoke configuration is invalid',
         'Gateway repository analysis configuration is incomplete',
       ].includes(error.message)
     ) {

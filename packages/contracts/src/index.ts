@@ -1,14 +1,21 @@
 import { z } from 'zod';
 import {
+  codexSmokeAnswerLimit,
+  codexSmokeFailureStageSchema,
+} from './codex-smoke';
+import {
   codeTaskCheckSchema,
   codeTaskTestAssessmentSchema,
 } from './code-task-validation';
+import { isSafeExecutionSummary } from './execution-summary-safety';
 
 export * from './attachments';
 export * from './capability-registry';
+export * from './codex-smoke';
 export * from './code-task-validation';
 export * from './conversation-context';
 export * from './execution-progress';
+export { isSafeExecutionSummary } from './execution-summary-safety';
 export * from './pr-review';
 export * from './repository-analysis';
 
@@ -106,20 +113,6 @@ export const executionTestSummarySchema = z
   });
 
 export type ExecutionTestSummary = z.infer<typeof executionTestSummarySchema>;
-
-const sensitiveSummaryPatterns = [
-  /-----BEGIN(?: [A-Z]+)? PRIVATE KEY-----/i,
-  /\b(?:postgres(?:ql)?|mysql|mongodb):\/\/\S+/i,
-  /\b(?:ghp|github_pat)_[A-Za-z0-9_]+/,
-  /\bAKIA[0-9A-Z]{16}\b/,
-  /\bBearer\s+[A-Za-z0-9._~+/-]+=*/i,
-  /\b(?:api[_-]?key|token|secret|password)\s*[=:]\s*\S+/i,
-  /(?:^|[^\d])(?:\+?86[\s-]?)?1[3-9]\d{9}(?!\d)/,
-];
-
-export function isSafeExecutionSummary(value: string): boolean {
-  return !sensitiveSummaryPatterns.some((pattern) => pattern.test(value));
-}
 
 const safeExecutionSummarySchema = z
   .string()
@@ -245,6 +238,27 @@ export const executionResultSchema = z
   });
 
 export type ExecutionResult = z.infer<typeof executionResultSchema>;
+
+export const codexSmokeCallbackSchema = z.strictObject({
+  attemptId: z.string().trim().min(1),
+  result: z.discriminatedUnion('status', [
+    z.strictObject({
+      status: z.literal('COMPLETED'),
+      answerText: z
+        .string()
+        .trim()
+        .min(1)
+        .max(codexSmokeAnswerLimit)
+        .refine(isSafeExecutionSummary),
+    }),
+    z.strictObject({
+      status: z.literal('FAILED'),
+      failureStage: codexSmokeFailureStageSchema,
+    }),
+  ]),
+});
+
+export type CodexSmokeCallback = z.infer<typeof codexSmokeCallbackSchema>;
 
 export const executionEventSchema = z.discriminatedUnion('type', [
   executionEventBaseSchema.extend({ type: z.literal('started') }),

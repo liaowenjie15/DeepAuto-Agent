@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { codexSmokeCapabilityId } from './codex-smoke';
 import { repositoryAnalysisCapabilitySchema } from './repository-analysis';
 
 const capabilityIdSchema = z
@@ -59,9 +60,33 @@ export type ReviewExecutionCapability = z.infer<
   typeof reviewExecutionCapabilitySchema
 >;
 
+export const codexSmokeExecutionCapabilitySchema = z.object({
+  id: z.literal(codexSmokeCapabilityId),
+  allowedSources: z.array(z.literal('internal')).min(1),
+  repositoryAllowlist: z.literal('workspace-enabled'),
+  executor: z.literal('github-actions-codex'),
+  workflow: z.literal('codex.yml'),
+  workflowPath: z.literal('.github/workflows/codex.yml'),
+  workflowRef: z.literal('main'),
+  promptAdapter: z.literal('gateway-codex-smoke-bootstrap-v1'),
+  toolProfile: z.literal('codex-smoke'),
+  sandbox: z.literal('read-only'),
+  allowsAdditionalWritableDirectories: z.literal(false),
+  usesUserConfig: z.literal(false),
+  persistsSession: z.literal(false),
+  maximumDurationMinutes: z.literal(10),
+  writePolicy: z.literal('none'),
+  validationTargets: z.array(z.literal('verify:capabilities')).min(1),
+  callbackSchema: z.literal('codex-smoke-result.v1'),
+  owner: z.string().trim().min(1),
+  risk: z.literal('high'),
+  securityReview: z.literal('required'),
+});
+
 export const executionCapabilitySchema = z.discriminatedUnion('id', [
   changeExecutionCapabilitySchema,
   repositoryAnalysisCapabilitySchema,
+  codexSmokeExecutionCapabilitySchema,
 ]);
 
 export type ExecutionCapability = z.infer<typeof executionCapabilitySchema>;
@@ -132,6 +157,28 @@ export const registeredExecutionCapabilities: readonly ExecutionCapability[] = [
     writePolicy: 'none',
     validationTargets: ['verify:targets'],
     callbackSchema: 'repository-analysis-result.v1',
+    owner: 'platform-security',
+    risk: 'high',
+    securityReview: 'required',
+  },
+  {
+    id: codexSmokeCapabilityId,
+    allowedSources: ['internal'],
+    repositoryAllowlist: 'workspace-enabled',
+    executor: 'github-actions-codex',
+    workflow: 'codex.yml',
+    workflowPath: '.github/workflows/codex.yml',
+    workflowRef: 'main',
+    promptAdapter: 'gateway-codex-smoke-bootstrap-v1',
+    toolProfile: 'codex-smoke',
+    sandbox: 'read-only',
+    allowsAdditionalWritableDirectories: false,
+    usesUserConfig: false,
+    persistsSession: false,
+    maximumDurationMinutes: 10,
+    writePolicy: 'none',
+    validationTargets: ['verify:capabilities'],
+    callbackSchema: 'codex-smoke-result.v1',
     owner: 'platform-security',
     risk: 'high',
     securityReview: 'required',

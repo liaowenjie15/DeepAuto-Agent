@@ -23,6 +23,7 @@
     "lint:fix": "turbo lint:fix && biome check . --write",
     "review:plan": "bun scripts/review-plan.ts",
     "pilot:bootstrap:local": "bun scripts/bootstrap-local-pilot.ts",
+    "codex:smoke": "bun scripts/codex-runner-smoke.ts",
     "typecheck": "bun run verify:targets && bun run verify:capabilities && bun run db:generate && turbo build && tsc -p scripts/tsconfig.json --noEmit && turbo typecheck",
     "test": "bun run test:unit",
     "test:unit": "bun run verify:targets && bun run verify:capabilities && bun test scripts && turbo test:unit",

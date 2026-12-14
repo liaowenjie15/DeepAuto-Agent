@@ -4,14 +4,27 @@ import {
   executeQueuedJob,
   releaseGitHubActionsExecutionConversation,
 } from '../../apps/worker/src';
+import { startGitHubActionsExecutionReconciler } from '../../apps/worker/src/github-actions-execution-reconciler';
+import {
+  codexSmokeCapabilityId,
+  codexSmokeReconciliationGraceMilliseconds,
+  codexSmokeRepositoryId,
+  createExecutionCapabilitySnapshot,
+  resolveExecutionCapability,
+} from '../../packages/contracts/src';
 import {
   AttemptStatus,
+  beginJobAttempt,
+  consumeExecutionBootstrapCapability,
+  createExecutionBootstrapCapability,
   createOrGetInvocationJob,
   createPrismaClient,
   createRedisConnection,
+  enqueueCodexSmoke,
   getTestEnvironment,
   JobStatus,
   releaseConversationClaim,
+  startExecution,
   tryClaimConversation,
 } from '../../packages/db/src';
 import {
@@ -100,6 +113,146 @@ afterAll(async () => {
 });
 
 describe('worker execution integration', () => {
+  test('settles a claimed Codex smoke job when its callback is lost and GitHub status stays unavailable', async () => {
+    await prisma.workspaceRepository.upsert({
+      where: {
+        workspaceId_providerRepositoryId: {
+          workspaceId,
+          providerRepositoryId: codexSmokeRepositoryId,
+        },
+      },
+      create: { workspaceId, providerRepositoryId: codexSmokeRepositoryId },
+      update: { enabled: true },
+    });
+    const { job } = await enqueueCodexSmoke(prisma, workspaceId, 'lost-callback');
+    const attempt = await beginJobAttempt(prisma, job.id);
+    if (!attempt) throw new Error('Expected a running attempt');
+    const startedAt = new Date();
+    const callbackExpiresAt = new Date(startedAt.getTime() + 60_000);
+    const bootstrap = createExecutionBootstrapCapability();
+    const execution = await startExecution(
+      prisma,
+      {
+        attemptId: attempt.id,
+        callbackExpiresAt,
+        bootstrapCapabilityHash: bootstrap.hash,
+        bootstrapExpiresAt: callbackExpiresAt,
+        capabilitySnapshot: createExecutionCapabilitySnapshot(
+          resolveExecutionCapability(codexSmokeCapabilityId),
+        ),
+      },
+      startedAt,
+    );
+    expect(
+      await consumeExecutionBootstrapCapability(
+        prisma,
+        execution.id,
+        bootstrap.value,
+        BigInt(startedAt.getTime()),
+        1,
+        startedAt,
+        { smokeWorkspaceId: workspaceId },
+      ),
+    ).toBe(true);
+    expect(
+      await tryClaimConversation(redis, job.conversationKey, execution.id),
+    ).toBe(true);
+
+    let current = callbackExpiresAt;
+    let queryCount = 0;
+    let queried!: () => void;
+    let stalled!: () => void;
+    let releaseLookup!: () => void;
+    const statusQueried = new Promise<void>((resolve) => {
+      queried = resolve;
+    });
+    const lookupStalled = new Promise<void>((resolve) => {
+      stalled = resolve;
+    });
+    const unblockLookup = new Promise<void>((resolve) => {
+      releaseLookup = resolve;
+    });
+    const unavailable = async (request: { executionId: string }) => {
+      if (request.executionId === execution.id) {
+        queryCount += 1;
+        queried();
+        if (queryCount === 3) {
+          stalled();
+          await unblockLookup;
+        }
+      }
+      throw new Error('Simulated GitHub status failure');
+    };
+    const reconciler = startGitHubActionsExecutionReconciler(
+      {
+        prisma,
+        redis,
+        now: () => current,
+        githubActionsExecutor: { getStatus: unavailable },
+        smokeExecutor: {
+          getStatus: unavailable,
+          start: async () => {
+            throw new Error('Unexpected redispatch');
+          },
+          isConfiguredForRepository: () => true,
+        },
+      },
+      60_000,
+    );
+    let pendingReconciliation: Promise<number> | undefined;
+    try {
+      await statusQueried;
+      expect(
+        await prisma.execution.findUniqueOrThrow({
+          where: { id: execution.id },
+          select: { status: true },
+        }),
+      ).toEqual({ status: 'RUNNING' });
+      const cutoff =
+        callbackExpiresAt.getTime() + codexSmokeReconciliationGraceMilliseconds;
+      current = new Date(cutoff - 1);
+      await reconciler.reconcileOnce();
+      expect(queryCount).toBe(2);
+      pendingReconciliation = reconciler.reconcileOnce();
+      await lookupStalled;
+      current = new Date(cutoff);
+      await reconciler.reconcileOnce();
+      expect(
+        await prisma.execution.findUniqueOrThrow({
+          where: { id: execution.id },
+          include: { callbackClaim: true, attempt: { include: { job: true } } },
+        }),
+      ).toMatchObject({
+        status: 'TIMED_OUT',
+        failureCategory: 'TIMEOUT',
+        retryable: false,
+        reason:
+          'Codex smoke timed out locally without a callback or confirmed terminal GitHub status.',
+        finishedAt: current,
+        callbackClaim: { usedAt: current },
+        attempt: { status: 'FAILED', job: { status: 'FAILED' } },
+      });
+      const outbox = await prisma.outboxEvent.findMany({
+        where: { jobId: job.id },
+        orderBy: { kind: 'asc' },
+        select: { kind: true },
+      });
+      expect(outbox).toEqual([
+        { kind: 'JOB_ENQUEUE' },
+        { kind: 'EXECUTION_CONVERSATION_RELEASE' },
+      ]);
+      expect(
+        await tryClaimConversation(redis, job.conversationKey, testPrefix),
+      ).toBe(true);
+    } finally {
+      reconciler.stop();
+      releaseLookup();
+      await pendingReconciliation;
+      await releaseConversationClaim(redis, job.conversationKey, testPrefix);
+      await releaseConversationClaim(redis, job.conversationKey, execution.id);
+    }
+  });
+
   test('runs a claimed Job through the Harness and persists its terminal callback', async () => {
     const created = await createOrGetInvocationJob(prisma, input());
     let observedRequest: CliHarnessRequest | undefined;

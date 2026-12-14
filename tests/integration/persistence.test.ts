@@ -1,19 +1,29 @@
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
-import type { ExecutionEvent } from '../../packages/contracts/src';
+import {
+  codexSmokeCapabilityId,
+  codexSmokeRepositoryId,
+  createExecutionCapabilitySnapshot,
+  type ExecutionEvent,
+  resolveExecutionCapability,
+} from '../../packages/contracts/src';
 import {
   AttemptStatus,
+  acceptCodexSmokeCallback,
   acceptExecutionCallback,
   acceptExecutionCallbackByExecutionId,
   authorizeInboundInvocation,
   beginJobAttempt,
   CredentialProvider,
   consumeCredentialClaim,
+  consumeExecutionBootstrapCapability,
+  createExecutionBootstrapCapability,
   createJobQueue,
   createOrGetInvocationJob,
   createPrismaClient,
   createRedisConnection,
   type ExecutionControlEnqueuer,
   enqueueJob,
+  enqueueCodexSmoke,
   finishJobAttempt,
   getActiveExecutionBootstrap,
   getExecutionCancellationControl,
@@ -107,6 +117,134 @@ afterAll(async () => {
 });
 
 describe('persistence and queue integration', () => {
+  test('settles each Codex smoke job only through its bound run and answer', async () => {
+    const workspaceId = `${testPrefix}-workspace`;
+    await prisma.workspace.create({ data: { id: workspaceId } });
+    await prisma.workspaceRepository.create({
+      data: { workspaceId, providerRepositoryId: codexSmokeRepositoryId },
+    });
+    const [first, duplicate] = await Promise.all([
+      enqueueCodexSmoke(prisma, workspaceId, 'runner-001'),
+      enqueueCodexSmoke(prisma, workspaceId, 'runner-001'),
+    ]);
+    expect(duplicate.job.id).toBe(first.job.id);
+    expect(first.invocation.instruction).toContain('runner-001');
+    expect([first.created, duplicate.created].filter(Boolean)).toHaveLength(1);
+    expect(
+      await prisma.outboxEvent.count({ where: { jobId: first.job.id } }),
+    ).toBe(1);
+    const attempt = await beginJobAttempt(prisma, first.job.id);
+    if (!attempt) throw new Error('Expected a running attempt');
+    const capability = createExecutionBootstrapCapability();
+    const deadline = new Date(Date.now() + 60_000);
+    const execution = await startExecution(prisma, {
+      attemptId: attempt.id,
+      bootstrapCapabilityHash: capability.hash,
+      bootstrapExpiresAt: deadline,
+      callbackExpiresAt: deadline,
+      capabilitySnapshot: createExecutionCapabilitySnapshot(
+        resolveExecutionCapability(codexSmokeCapabilityId),
+      ),
+    });
+    const externalRunId = BigInt(Date.now());
+    expect(
+      await consumeExecutionBootstrapCapability(
+        prisma,
+        execution.id,
+        capability.value,
+        externalRunId,
+        1,
+      ),
+    ).toBe(false);
+    expect(
+      await consumeExecutionBootstrapCapability(
+        prisma,
+        execution.id,
+        capability.value,
+        externalRunId,
+        2,
+        undefined,
+        { smokeWorkspaceId: workspaceId },
+      ),
+    ).toBe(false);
+    expect(
+      await consumeExecutionBootstrapCapability(
+        prisma,
+        execution.id,
+        capability.value,
+        externalRunId,
+        1,
+        undefined,
+        { smokeWorkspaceId: workspaceId },
+      ),
+    ).toBe(true);
+    expect(
+      await recordExternalExecutionTerminalStatus(prisma, {
+        executionId: execution.id,
+        status: 'COMPLETED',
+        reason: 'GitHub reported a terminal run.',
+      }),
+    ).toBe(false);
+    const callback = {
+      executionId: execution.id,
+      attemptId: attempt.id,
+      result: { status: 'COMPLETED' as const, answerText: '42 | runner-001' },
+    };
+    const run = {
+      externalRunId,
+      externalRunAttempt: 1,
+      smokeWorkspaceId: workspaceId,
+    };
+    expect(
+      await getActiveExecutionBootstrap(
+        prisma,
+        execution.id,
+        undefined,
+        undefined,
+        run,
+      ),
+    ).toMatchObject({
+      instruction: first.invocation.instruction,
+      smokeReference: 'runner-001',
+    });
+    expect(
+      await acceptCodexSmokeCallback(prisma, callback, {
+        ...run,
+        externalRunId: externalRunId + 1n,
+      }),
+    ).toEqual({ accepted: false });
+    for (const answerText of ['42', '43 | runner-001', '42 | other-run']) {
+      expect(
+        await acceptCodexSmokeCallback(
+          prisma,
+          {
+            ...callback,
+            result: { ...callback.result, answerText },
+          },
+          run,
+        ),
+      ).toEqual({ accepted: false });
+    }
+    expect(await acceptCodexSmokeCallback(prisma, callback, run)).toEqual({
+      accepted: true,
+    });
+    expect(await acceptCodexSmokeCallback(prisma, callback, run)).toEqual({
+      accepted: false,
+    });
+    const stored = await prisma.execution.findUniqueOrThrow({
+      where: { id: execution.id },
+      include: { callbackClaim: true, attempt: { include: { job: true } } },
+    });
+    expect(stored).toMatchObject({
+      status: 'COMPLETED',
+      answerText: '42 | runner-001',
+      externalRunId,
+      externalRunAttempt: 1,
+      callbackClaim: { usedAt: expect.any(Date) },
+      attempt: { status: 'COMPLETED', job: { status: 'COMPLETED' } },
+    });
+  });
+
   test('authorizes only mapped members and allowlisted GitHub repositories', async () => {
     await prisma.workspace.create({ data: { id: `${testPrefix}-workspace` } });
     const member = await prisma.workspaceMember.create({

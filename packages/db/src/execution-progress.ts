@@ -2,6 +2,7 @@ import {
   type ExecutionProgressRequest,
   executionProgressRequestSchema,
 } from '@deepauto/contracts';
+import { codeExecutionCapabilityWhere } from './execution-service';
 import type { PrismaClient } from './generated/prisma/client';
 
 export async function acceptExecutionProgress(
@@ -11,6 +12,7 @@ export async function acceptExecutionProgress(
     externalRunId: bigint;
     externalRunAttempt: number;
     repositoryId: string;
+    analysis?: true;
     request: ExecutionProgressRequest;
     now?: Date;
   },
@@ -30,6 +32,9 @@ export async function acceptExecutionProgress(
     const execution = await tx.execution.findFirst({
       where: {
         id: input.executionId,
+        ...(input.analysis
+          ? { capabilityId: 'repository.analyze.v1' }
+          : codeExecutionCapabilityWhere),
         attemptId: request.data.attemptId,
         status: 'RUNNING',
         externalRunId: input.externalRunId,

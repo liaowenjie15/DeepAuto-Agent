@@ -1,3 +1,4 @@
+import { codexSmokeCapabilityId } from '@deepauto/contracts';
 import {
   AttemptStatus,
   ExecutionCancellationRequestStatus,
@@ -328,9 +329,14 @@ export async function recordExternalExecutionTerminalStatus(
   return prisma.$transaction(async (transaction) => {
     const execution = await transaction.execution.findFirst({
       where: { id: input.executionId, status: ExecutionStatus.RUNNING },
-      select: { id: true, attemptId: true },
+      select: { id: true, attemptId: true, capabilityId: true },
     });
-    if (!execution) return false;
+    if (
+      !execution ||
+      (execution.capabilityId === codexSmokeCapabilityId &&
+        input.status === ExecutionStatus.COMPLETED)
+    )
+      return false;
 
     const attempt = await transaction.jobAttempt.findUniqueOrThrow({
       where: { id: execution.attemptId },

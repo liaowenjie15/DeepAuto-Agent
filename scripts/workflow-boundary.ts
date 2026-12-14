@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const EXECUTION_WORKFLOW_PATH = '.github/workflows/deepauto-execute.yml';
+const CODEX_SMOKE_WORKFLOW_PATH = '.github/workflows/codex.yml';
 
 const FORBIDDEN_PATTERNS = [
   {
@@ -141,6 +142,50 @@ export function inspectWorkflowBoundary(root: string): string[] {
   for (const { message, pattern } of FORBIDDEN_PATTERNS) {
     if (pattern.test(workflow)) {
       errors.push(`${EXECUTION_WORKFLOW_PATH}: ${message}`);
+    }
+  }
+
+  const smokePath = join(root, CODEX_SMOKE_WORKFLOW_PATH);
+  if (existsSync(smokePath)) {
+    const smoke = readFileSync(smokePath, 'utf8');
+    const trigger = /^on:\s*\n([\s\S]*?)(?=^\S)/m.exec(smoke)?.[1] ?? '';
+    const events = Array.from(
+      trigger.matchAll(/^ {2}(\w+):/gm),
+      (match) => match[1],
+    );
+    if (
+      events.length !== 1 ||
+      events[0] !== 'workflow_dispatch' ||
+      !hasRequiredExecutionInput(smoke) ||
+      !/^run-name: DeepAuto Codex smoke \$\{\{\s*inputs\.execution_id\s*}}$/m.test(
+        smoke,
+      )
+    ) {
+      errors.push(
+        `${CODEX_SMOKE_WORKFLOW_PATH}: requires an execution-bound dispatch-only trigger`,
+      );
+    }
+    if (
+      !smoke.includes('runs-on: ubuntu-24.04') ||
+      !smoke.includes('id-token: write') ||
+      !smoke.includes('ACTIONS_ID_TOKEN_REQUEST_TOKEN') ||
+      !smoke.includes('ACTIONS_ID_TOKEN_REQUEST_URL') ||
+      !smoke.includes('GITHUB_EVENT_PATH') ||
+      /\$\{\{\s*inputs\.bootstrap_capability\s*}}/.test(smoke) ||
+      !smoke.includes("'@openai/codex@0.163.0'") ||
+      !smoke.includes("'exec', '--ephemeral', '--sandbox', 'read-only'") ||
+      !smoke.includes("'--output-last-message'") ||
+      /^\s*(?!id-token:)[a-z-]+:\s*write\s*$/m.test(smoke) ||
+      /(?:actions\/checkout|--add-dir|--dangerously-bypass-)/.test(smoke)
+    ) {
+      errors.push(
+        `${CODEX_SMOKE_WORKFLOW_PATH}: requires the pinned, read-only Codex CLI and OIDC-only write permission`,
+      );
+    }
+    for (const { message, pattern } of FORBIDDEN_PATTERNS) {
+      if (pattern.test(smoke)) {
+        errors.push(`${CODEX_SMOKE_WORKFLOW_PATH}: ${message}`);
+      }
     }
   }
 

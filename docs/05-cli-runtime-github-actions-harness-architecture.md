@@ -236,3 +236,41 @@ DeepAuto 控制面签发 claim
 - 已产生外部副作用的失败任务能够展示已知事实，而不是从头再执行一次。
 
 满足以上门槛后，DeepAuto 才具备以 Niuma 的可靠性模式扩展代码 Agent 的基础，同时仍保持自身的多入口、多用户和多资源平台架构。
+
+## 12. 任务一 · 本机 Codex Runner 验收
+
+`bun run codex:smoke submit <验收编号>` 在配置的测试工作区以 `INTERNAL` 来源写入 `Invocation`、`Job` 和入队 Outbox。模型收到固定的 `17 + 25` 合成题和本次验收编号，预期单行回答为 `42 | <验收编号>`。同一工作区、同一编号返回已有任务。Worker 用现有 GitHub App 向 `liaowenjie15/DeepAuto-Agent` 的 `main` 派发 `codex.yml`，输入为执行 ID 和五分钟领取凭证。
+
+Gateway 通过独立 OIDC audience `deepauto-codex-smoke-v1` 校验 `codex.yml@refs/heads/main`。领取绑定 GitHub Run ID 和尝试次数。领到任务后，GitHub-hosted Runner 运行 Codex CLI 0.163.0，使用空工作目录、独立 `CODEX_HOME`、`--ephemeral` 和 `--sandbox read-only`。Codex 通过同一个 ngrok HTTPS 入口请求 Responses 代理。代理转发上游状态码、媒体类型和响应流，并根据执行记录生成合成题。Gateway 核对回答中的计算结果和编号，在消耗回调凭证的同一事务里将回答写入 `Execution.answerText` 并结算终态。
+
+回调截止后，Worker 有五分钟查询绑定的 GitHub Run 尝试。届时仍未获得已确认的终态，Worker 将 Execution 记为本地 `TIMED_OUT`，将 Attempt 和 Job 记为 `FAILED`，消费回调凭证并释放会话占用。这个超时表示 DeepAuto 本地停止等待。已领取的工作流可以通过 `failureStage` 回调报告 `INSTALL_CLI`、`MODEL_SESSION`、`EXECUTE_CLI` 或 `VALIDATE_ANSWER`，数据库为各阶段保存对应的固定原因。
+
+### 本机和 GitHub 配置
+
+1. 经 PR 把 `codex.yml` 纳入目标仓库的 `main`。确认现有 GitHub App 安装覆盖该仓库，并有 Actions 读写权限。测试工作区须已有启用的仓库记录，GitHub Repository ID 为 `1423344804`。
+2. 在使用测试数据库的本机配置中设置 `DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID`，使验收命令、Worker 和 Gateway 指向同一工作区。对同一个数据库应用 Prisma 迁移并生成客户端，再以仓库现有方式启动 Gateway 和 Worker。如分别启动服务，可用 `DEEPAUTO_ENV_FILE` 为两个进程指定不同配置文件。
+3. 将 Gateway 入口绑定到主机 `127.0.0.1:7681`，运行 `ngrok http 7681 --inspect=false`，防止本地请求检查器保存 OIDC 和模型会话凭证。将生成的 HTTPS origin 写入 Gateway 环境变量和 GitHub Actions 仓库 Variable，二者均名为 `DEEPAUTO_CODEX_SMOKE_GATEWAY_URL`。只填写 origin。Gateway 根据它生成 `/codex/proxy/v1` 的公开地址。
+4. 在 Gateway 配置现有 `DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL`、`DEEPAUTO_CODEX_UPSTREAM_API_KEY`、`DEEPAUTO_CODEX_MODEL` 和 `DEEPAUTO_CODEX_SESSION_TOKEN_SECRET`。上游需支持 Responses SSE。Runner 用 Gateway 签发的短期模型凭证；模型 Key 从 Gateway 发送到上游。现有代码工作流继续使用其已有入口变量。
+
+用 `.env.local` 中的数据库配置执行 `bun --env-file=.env.local run --cwd packages/db migrate:deploy`。如果 Gateway 和 Worker 分开加载配置，可在构建后用 `DEEPAUTO_ENV_FILE=.env.gateway.local bun --no-env-file apps/gateway/dist/main.js` 和 `DEEPAUTO_ENV_FILE=.env.worker.local bun --no-env-file apps/worker/dist/main.js` 启动。这两个进程和本机验收命令应连接同一个测试数据库。
+
+### 提交和查询
+
+```sh
+reference="runner-$(openssl rand -hex 4)"
+bun run codex:smoke submit "$reference"
+bun run codex:smoke lookup "$reference"
+bun run codex:smoke status <execution-id>
+```
+
+`submit` 返回数据库任务状态。Worker 创建执行后，`lookup` 返回 `executionId`。领取成功后，`status` 按同一个执行 ID 返回 GitHub Run 链接、尝试次数、验收编号和数据库状态。验收时确认 Run 标题为 `DeepAuto Codex smoke <execution-id>`，`jobStatus`、`attemptStatus`、`executionStatus` 均为 `COMPLETED`，`answerText` 与 `42 | $reference` 一致。
+
+| 现象 | 排查入口 |
+| --- | --- |
+| Job 持续为 `QUEUED` | 查看 Worker、Redis 和数据库 Outbox。重复提交同一编号可以读回现有 Job。 |
+| 有执行 ID，暂无 Run ID | 在仓库 Actions 按执行 ID 查找 Run 标题。核对 GitHub App 权限、`main` 上的工作流和 Runner 排队时间。 |
+| Run 停在 `bootstrap` | 核对 ngrok 地址、Gateway 健康检查、OIDC 策略和领取凭证有效期。派发结果不明时，Worker 等待领取或过期结算。 |
+| Run 停在 `MODEL_SESSION` 或 `EXECUTE_CLI` | 核对 Actions 与 Gateway 的 HTTPS origin、上游模型和 ngrok 转发。用模拟上游发送两段 SSE，确认代理保留 `text/event-stream` 且能在关闭上游前读到第一段。再跑真实 Codex 验收。 |
+| Run 停在 `callback` | 按执行 ID 查数据库终态和回答。回调截止后，Worker 查询已绑定的 Run 尝试，持续不可查时按五分钟宽限结算本地超时。 |
+
+每次新验收使用新编号。终态任务按原编号查询；GitHub 的手工 Re-run 不会取得这个执行的领取权限。

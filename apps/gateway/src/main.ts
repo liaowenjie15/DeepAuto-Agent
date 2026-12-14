@@ -9,7 +9,12 @@ async function main(): Promise<void> {
   const configuration = parseGatewayConfiguration();
   const runtime = await startGatewayRuntime(configuration);
   const server = Bun.serve({
-    fetch: runtime.fetch,
+    fetch(request, server) {
+      if (new URL(request.url).pathname === '/codex/proxy/v1/responses') {
+        server.timeout(request, 120);
+      }
+      return runtime.fetch(request);
+    },
     hostname: configuration.host,
     port: configuration.port,
   });
