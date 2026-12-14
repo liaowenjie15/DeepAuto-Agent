@@ -14,7 +14,8 @@ export const codexSmokeReferenceSchema = z
   .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/)
   .refine(isSafeExecutionSummary)
   .refine(
-    (value) => !/^(?:sk-|gh[ours]_|xox[baprs]-)[A-Za-z0-9_-]{15,}$/i.test(value),
+    (value) =>
+      !/^(?:sk-|gh[ours]_|xox[baprs]-)[A-Za-z0-9_-]{15,}$/i.test(value),
   );
 
 function sourceEventPrefix(workspaceId: string): string {

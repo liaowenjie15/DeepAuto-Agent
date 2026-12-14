@@ -28,10 +28,13 @@ for (const capability of capabilities) {
     errors.push(`${capability.id}: workflow is not dispatchable`);
   }
   if (
-    !workflow.split('\n').some(
-      (line) =>
-        line.trim() === `timeout-minutes: ${capability.maximumDurationMinutes}`,
-    )
+    !workflow
+      .split('\n')
+      .some(
+        (line) =>
+          line.trim() ===
+          `timeout-minutes: ${capability.maximumDurationMinutes}`,
+      )
   ) {
     errors.push(`${capability.id}: workflow timeout does not match registry`);
   }

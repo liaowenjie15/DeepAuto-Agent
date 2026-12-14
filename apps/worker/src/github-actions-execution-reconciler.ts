@@ -151,15 +151,14 @@ export function startGitHubActionsExecutionReconciler(
           ? execution.callbackExpiresAt.getTime() +
             codexSmokeReconciliationGraceMilliseconds
           : Number.POSITIVE_INFINITY;
-        const executor =
-          isSmoke
-            ? dependencies.smokeExecutor
-            : execution.capabilityId === 'repository.analyze.v1'
-              ? dependencies.analysisExecutor
-              : execution.capabilityId === 'repository.change-pr.v1' ||
-                  execution.capabilityId === null
-                ? dependencies.githubActionsExecutor
-                : undefined;
+        const executor = isSmoke
+          ? dependencies.smokeExecutor
+          : execution.capabilityId === 'repository.analyze.v1'
+            ? dependencies.analysisExecutor
+            : execution.capabilityId === 'repository.change-pr.v1' ||
+                execution.capabilityId === null
+              ? dependencies.githubActionsExecutor
+              : undefined;
         if (!executor || now().getTime() >= deadline) continue;
         let state: Awaited<
           ReturnType<GitHubActionsExecutor['getStatus']>

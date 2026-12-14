@@ -7,7 +7,10 @@ import {
   codexSmokeRepositoryId,
   codexSmokeSourceEventId,
 } from '../packages/contracts/src/index';
-import { createPrismaClient, enqueueCodexSmoke } from '../packages/db/src/index';
+import {
+  createPrismaClient,
+  enqueueCodexSmoke,
+} from '../packages/db/src/index';
 
 async function main() {
   const [command, value, ...extra] = process.argv.slice(2);
