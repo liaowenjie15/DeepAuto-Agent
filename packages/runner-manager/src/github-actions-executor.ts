@@ -1,4 +1,11 @@
-import { resolveExecutionCapability } from '@deepauto/contracts';
+import {
+  codexSmokeCapabilityId,
+  codexSmokeRepository,
+  codexSmokeRepositoryId,
+  codexSmokeRunAttempt,
+  type ExecutionCapability,
+  resolveExecutionCapability,
+} from '@deepauto/contracts';
 import type {
   GitHubWorkflowController,
   GitHubWorkflowDispatch,
@@ -96,6 +103,7 @@ function executionRef(repository: string, executionId: string): string {
 
 function executionStateForWorkflowRun(
   workflowRun: GitHubWorkflowRun | null,
+  capabilityId: ExecutionCapability['id'],
 ): ExecutorExecutionState {
   if (!workflowRun) return 'queued';
   if (workflowRun.status === 'queued') return 'queued';
@@ -109,7 +117,7 @@ function executionStateForWorkflowRun(
   ) {
     return 'failed';
   }
-  return 'unknown';
+  return capabilityId === codexSmokeCapabilityId ? 'failed' : 'unknown';
 }
 
 function toGitHubRunId(externalRunId: bigint): number {
@@ -126,16 +134,17 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
   constructor(
     configuration: GitHubActionsExecutorConfig,
     private readonly controller: GitHubWorkflowController,
-    private readonly capabilityId:
-      | 'repository.change-pr.v1'
-      | 'repository.analyze.v1' = 'repository.change-pr.v1',
+    private readonly capabilityId: ExecutionCapability['id'] = 'repository.change-pr.v1',
   ) {
     this.#configuration =
       githubActionsExecutorConfigSchema.parse(configuration);
     const capability = resolveExecutionCapability(capabilityId);
     if (
       this.#configuration.workflow !== capability.workflow ||
-      this.#configuration.workflowRef !== capability.workflowRef
+      this.#configuration.workflowRef !== capability.workflowRef ||
+      (capabilityId === codexSmokeCapabilityId &&
+        (this.#configuration.repository !== codexSmokeRepository ||
+          this.#configuration.repositoryId !== codexSmokeRepositoryId))
     ) {
       throw new Error(
         `GitHub Actions workflow is not registered: ${this.#configuration.workflow}@${this.#configuration.workflowRef}`,
@@ -151,6 +160,12 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
     request: GitHubActionsExecutionRequest,
   ): Promise<GitHubActionsExecutionResult> {
     const parsedRequest = githubActionsExecutionRequestSchema.parse(request);
+    if (
+      this.capabilityId === codexSmokeCapabilityId &&
+      !parsedRequest.bootstrapCapability
+    ) {
+      throw new Error('Codex smoke bootstrap capability is required');
+    }
     const dispatch: GitHubWorkflowDispatch = {
       repository: this.#configuration.repository,
       workflow: this.#configuration.workflow,
@@ -184,22 +199,18 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
       ? await this.controller.getRun({
           repository: this.#configuration.repository,
           runId: toGitHubRunId(parsedRequest.externalRunId),
+          ...(this.capabilityId === codexSmokeCapabilityId
+            ? { runAttempt: codexSmokeRunAttempt }
+            : {}),
         })
       : null;
-    if (
-      workflowRun &&
-      this.capabilityId === 'repository.analyze.v1' &&
-      workflowRun.displayTitle !==
-        `DeepAuto analysis ${parsedRequest.executionId}`
-    ) {
-      throw new Error('Analysis workflow run identity mismatch');
-    }
+    this.assertRunIdentity(workflowRun, parsedRequest.executionId);
     return {
       executionRef: executionRef(
         this.#configuration.repository,
         parsedRequest.executionId,
       ),
-      state: executionStateForWorkflowRun(workflowRun),
+      state: executionStateForWorkflowRun(workflowRun, this.capabilityId),
       externalRunId: workflowRun ? BigInt(workflowRun.id) : undefined,
       externalUrl: workflowRun?.url,
     };
@@ -208,6 +219,10 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
   async cancel(
     request: GitHubActionsExecutionRequest,
   ): Promise<ExecutorExecutionStatus> {
+    // GitHub cancellation targets the whole Run, including any newer attempt.
+    if (this.capabilityId === codexSmokeCapabilityId)
+      return this.getStatus(request);
+
     const parsedRequest = githubActionsExecutionRequestSchema.parse(request);
     const workflowRun = parsedRequest.externalRunId
       ? await this.controller.getRun({
@@ -215,15 +230,8 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
           runId: toGitHubRunId(parsedRequest.externalRunId),
         })
       : null;
-    if (
-      workflowRun &&
-      this.capabilityId === 'repository.analyze.v1' &&
-      workflowRun.displayTitle !==
-        `DeepAuto analysis ${parsedRequest.executionId}`
-    ) {
-      throw new Error('Analysis workflow run identity mismatch');
-    }
-    const state = executionStateForWorkflowRun(workflowRun);
+    this.assertRunIdentity(workflowRun, parsedRequest.executionId);
+    const state = executionStateForWorkflowRun(workflowRun, this.capabilityId);
     if (!workflowRun || (state !== 'queued' && state !== 'running')) {
       return {
         executionRef: executionRef(
@@ -249,5 +257,24 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
       externalRunId: BigInt(workflowRun.id),
       externalUrl: workflowRun.url,
     };
+  }
+
+  private assertRunIdentity(
+    run: GitHubWorkflowRun | null,
+    executionId: string,
+  ) {
+    if (!run) return;
+    if (
+      this.capabilityId === 'repository.analyze.v1' &&
+      run.displayTitle !== `DeepAuto analysis ${executionId}`
+    ) {
+      throw new Error('Analysis workflow run identity mismatch');
+    }
+    if (
+      this.capabilityId === codexSmokeCapabilityId &&
+      run.displayTitle !== `DeepAuto Codex smoke ${executionId}`
+    ) {
+      throw new Error('Codex smoke workflow run identity mismatch');
+    }
   }
 }

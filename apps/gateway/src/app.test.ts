@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { createHmac } from 'node:crypto';
+import { codexSmokeInstruction } from '@deepauto/contracts';
 import { createGatewayApp } from './app';
 
 const rawBody = JSON.stringify({ action: 'created' });
@@ -333,6 +334,135 @@ test('accepts a terminal callback without exposing the callback claim', async ()
     result: { status: 'COMPLETED' },
   });
   expect(callbackInput).not.toHaveProperty('callbackClaimId');
+});
+
+test('streams Codex smoke SSE before the upstream finishes', async () => {
+  const now = new Date('2026-12-14T00:00:00.000Z');
+  const workflowRef =
+    'liaowenjie15/DeepAuto-Agent/.github/workflows/codex.yml@refs/heads/main';
+  const encoder = new TextEncoder();
+  const reference = 'runner-A9z';
+  const instruction = codexSmokeInstruction(reference);
+  let modelRequest: unknown;
+  const upstream: { controller?: ReadableStreamDefaultController<Uint8Array> } =
+    {};
+  const app = createGatewayApp({
+    prisma: {} as never,
+    githubWebhookSecret: 'secret',
+    githubWorkspaceId: 'workspace-1',
+    githubBotMention: '@deepauto',
+    now: () => now,
+    codexSmoke: {
+      workspaceId: 'smoke-workspace',
+      oidcTrustPolicy: {
+        audience: 'deepauto-codex-smoke-v1',
+        repository: 'liaowenjie15/DeepAuto-Agent',
+        repositoryId: '1423344804',
+        workflowRef,
+        ref: 'refs/heads/main',
+        eventName: 'workflow_dispatch',
+      },
+      verifyOidcToken: async () => ({
+        repository: 'liaowenjie15/DeepAuto-Agent',
+        repository_id: '1423344804',
+        workflow_ref: workflowRef,
+        ref: 'refs/heads/main',
+        event_name: 'workflow_dispatch',
+        run_id: '123',
+        run_attempt: 1,
+      }),
+      proxy: {
+        publicBaseUrl: 'https://gateway.example.test/codex/proxy/v1',
+        upstreamResponsesUrl: 'https://api.example.test/v1/responses',
+        upstreamApiKey: 'upstream-api-key',
+        model: 'gpt-5-codex',
+        sessionTokenSecret:
+          'a-long-test-secret-that-is-at-least-thirty-two-characters',
+        fetch: async (_url, init) => {
+          modelRequest = JSON.parse(String(init?.body));
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                upstream.controller = controller;
+                controller.enqueue(encoder.encode('data: first\n\n'));
+              },
+            }),
+            {
+              status: 201,
+              headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+            },
+          );
+        },
+      },
+    },
+    executionService: {
+      consumeExecutionBootstrapCapability: async () => true,
+      bindExecutionToExternalRun: async () => false,
+      getActiveExecutionBootstrap: async (
+        _prisma,
+        executionId,
+        _now,
+        _cipher,
+        run,
+      ) =>
+        executionId === 'smoke-execution' &&
+        run?.externalRunId === 123n &&
+        run.externalRunAttempt === 1 &&
+        run.smokeWorkspaceId === 'smoke-workspace'
+          ? {
+              executionId,
+              attemptId: 'attempt-1',
+              instruction,
+              smokeReference: reference,
+            }
+          : null,
+      acceptExecutionCallbackByExecutionId: async () => ({ accepted: false }),
+    },
+  });
+  const sessionResponse = await app.request(
+    '/github/actions/executions/smoke-execution/codex/session',
+    { method: 'POST', headers: { authorization: 'Bearer oidc-token' } },
+  );
+  expect(sessionResponse.status).toBe(200);
+  const { accessToken } = (await sessionResponse.json()) as {
+    accessToken: string;
+  };
+  const response = await app.request('/codex/proxy/v1/responses', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ input: 'caller supplied text', stream: true }),
+  });
+  expect(response.status).toBe(201);
+  expect(modelRequest).toEqual({
+    model: 'gpt-5-codex',
+    input: instruction,
+    stream: true,
+    store: false,
+    tools: [],
+  });
+  expect(instruction).toContain(reference);
+  expect(response.headers.get('content-type')).toBe(
+    'text/event-stream; charset=utf-8',
+  );
+  const reader = response.body?.getReader();
+  const controller = upstream.controller;
+  if (!reader || !controller)
+    throw new Error('Expected a live upstream stream');
+  const decoder = new TextDecoder();
+  try {
+    expect(decoder.decode((await reader.read()).value)).toBe('data: first\n\n');
+    controller.enqueue(encoder.encode('data: second\n\n'));
+    controller.close();
+    expect(decoder.decode((await reader.read()).value)).toBe(
+      'data: second\n\n',
+    );
+    expect((await reader.read()).done).toBe(true);
+  } finally {
+    await reader.cancel();
+  }
 });
 
 test('ignores signed inline PR comments authored by the configured GitHub bot', async () => {

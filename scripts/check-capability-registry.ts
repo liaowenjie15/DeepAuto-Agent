@@ -28,7 +28,13 @@ for (const capability of capabilities) {
     errors.push(`${capability.id}: workflow is not dispatchable`);
   }
   if (
-    !workflow.includes(`timeout-minutes: ${capability.maximumDurationMinutes}`)
+    !workflow
+      .split('\n')
+      .some(
+        (line) =>
+          line.trim() ===
+          `timeout-minutes: ${capability.maximumDurationMinutes}`,
+      )
   ) {
     errors.push(`${capability.id}: workflow timeout does not match registry`);
   }
@@ -49,9 +55,11 @@ for (const capability of capabilities) {
           join(root, '.github/scripts/repository-analysis-runner.mjs'),
           'utf8',
         ).includes("'--network', 'none', '--read-only'")
-      : !workflow.includes(
-          `codex exec --ephemeral --sandbox ${capability.sandbox}`,
-        )
+      : capability.id === 'codex.smoke.v1'
+        ? !workflow.includes("'exec', '--ephemeral', '--sandbox', 'read-only'")
+        : !workflow.includes(
+            `codex exec --ephemeral --sandbox ${capability.sandbox}`,
+          )
   ) {
     errors.push(`${capability.id}: workflow sandbox does not match registry`);
   }

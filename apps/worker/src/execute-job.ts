@@ -1,5 +1,7 @@
 import {
   allowsExecutionCapabilitySource,
+  codexSmokeCapabilityId,
+  codexSmokeReferenceFromSourceEvent,
   createExecutionCapabilitySnapshot,
   executionCapabilitySnapshotSchema,
   isCurrentRepositoryAnalysisBudget,
@@ -96,6 +98,11 @@ export type ExecuteQueuedGitHubActionsJobDependencies = Omit<
     'start' | 'getStatus' | 'isConfiguredForRepository'
   >;
   larkTrust?: { appId: string; tenantKey: string; workspaceId: string };
+  smokeWorkspaceId?: string;
+  smokeExecutor?: Pick<
+    GitHubActionsExecutor,
+    'start' | 'getStatus' | 'isConfiguredForRepository'
+  >;
 };
 
 export function toExecutionStatus(
@@ -263,6 +270,7 @@ export async function executeQueuedGitHubActionsJob(
           actorId: true,
           repositoryId: true,
           workspaceId: true,
+          sourceEventId: true,
           larkMessage: {
             select: {
               appId: true,
@@ -276,13 +284,29 @@ export async function executeQueuedGitHubActionsJob(
   });
   if (!job) return { status: 'skipped' };
   const isAnalysis = job.capabilityId === 'repository.analyze.v1';
-  const selectedExecutor = isAnalysis
-    ? dependencies.analysisExecutor
-    : dependencies.githubActionsExecutor;
-  if (!selectedExecutor || (isAnalysis && !dependencies.analysisEnabled)) {
+  const isSmoke = job.capabilityId === codexSmokeCapabilityId;
+  const selectedExecutor = isSmoke
+    ? dependencies.smokeExecutor
+    : isAnalysis
+      ? dependencies.analysisExecutor
+      : job.capabilityId === 'repository.change-pr.v1'
+        ? dependencies.githubActionsExecutor
+        : undefined;
+  if (
+    !selectedExecutor ||
+    (isAnalysis && !dependencies.analysisEnabled) ||
+    (isSmoke &&
+      (job.invocation.workspaceId !== dependencies.smokeWorkspaceId ||
+        !codexSmokeReferenceFromSourceEvent(
+          job.invocation.workspaceId,
+          job.invocation.sourceEventId,
+        )))
+  ) {
     return rejectQueuedGitHubActionsJob(
       input.jobId,
-      'Repository analysis is disabled.',
+      isAnalysis
+        ? 'Repository analysis is disabled.'
+        : 'The execution capability is unavailable for this job.',
       dependencies,
     );
   }
@@ -353,7 +377,7 @@ export async function executeQueuedGitHubActionsJob(
     if (
       !allowsExecutionCapabilitySource(
         parsedCapabilitySnapshot.data.policy,
-        job.invocation.source === 'FEISHU' ? 'feishu' : 'github',
+        job.invocation.source.toLowerCase(),
       )
     ) {
       return rejectQueuedGitHubActionsJob(
@@ -422,9 +446,14 @@ export async function executeQueuedGitHubActionsJob(
 
     const now = dependencies.now ?? (() => new Date());
     const bootstrapCapability = createExecutionBootstrapCapability();
-    const callbackExpiresAt = new Date(
-      now().getTime() + remoteExecutionLeaseMilliseconds,
-    );
+    const leaseMilliseconds = isSmoke
+      ? bootstrapCapabilityTtlMilliseconds +
+        resolveExecutionCapability(codexSmokeCapabilityId)
+          .maximumDurationMinutes *
+          60_000 +
+        callbackDeliverySlackMilliseconds
+      : remoteExecutionLeaseMilliseconds;
+    const callbackExpiresAt = new Date(now().getTime() + leaseMilliseconds);
     const execution = await startExecution(
       dependencies.prisma,
       {
@@ -443,7 +472,7 @@ export async function executeQueuedGitHubActionsJob(
       job.conversationKey,
       input.workerId,
       execution.id,
-      remoteExecutionLeaseMilliseconds,
+      leaseMilliseconds,
     );
     if (!lockTransferred) {
       const callback = await failExecutionBeforeDispatch(
@@ -478,7 +507,7 @@ export async function executeQueuedGitHubActionsJob(
         executionRef: started.executionRef,
       };
     } catch (error) {
-      if (isAnalysis) {
+      if (isAnalysis || isSmoke) {
         // Dispatch may have succeeded despite a lost response. Retain the
         // execution/lease for bootstrap or expiry; never issue another run.
         releaseConversation = false;
@@ -488,7 +517,7 @@ export async function executeQueuedGitHubActionsJob(
           executionId: execution.id,
         };
       }
-      const retryable = !isAnalysis && isRetryableExecutorStartError(error);
+      const retryable = isRetryableExecutorStartError(error);
       const callback = await acceptExecutionCallback(dependencies.prisma, {
         attemptId: attempt.id,
         callbackClaimId: execution.callbackClaim?.id ?? '',

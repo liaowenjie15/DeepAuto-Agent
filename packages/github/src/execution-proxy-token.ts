@@ -4,15 +4,22 @@ import { z } from 'zod';
 const issuer = 'deepauto-gateway';
 const audience = 'deepauto-codex-proxy';
 
+const smokeRunSchema = z.object({
+  runId: z.string().regex(/^[1-9]\d*$/),
+  runAttempt: z.number().int().positive(),
+});
+
 const issueInputSchema = z.object({
   executionId: z.string().trim().min(1),
   expiresAt: z.date(),
   secret: z.string().min(32),
   now: z.date().optional(),
+  smokeRun: smokeRunSchema.optional(),
 });
 
 const claimsSchema = z.object({
   execution_id: z.string().trim().min(1),
+  smoke_run: smokeRunSchema.optional(),
 });
 
 export type ExecutionProxyTokenClaims = z.infer<typeof claimsSchema>;
@@ -26,6 +33,7 @@ export async function issueExecutionProxyToken(input: {
   expiresAt: Date;
   secret: string;
   now?: Date;
+  smokeRun?: z.input<typeof smokeRunSchema>;
 }): Promise<string> {
   const parsed = issueInputSchema.parse(input);
   const now = parsed.now ?? new Date();
@@ -33,7 +41,10 @@ export async function issueExecutionProxyToken(input: {
     throw new Error('Execution proxy token expiry must be in the future');
   }
 
-  return new SignJWT({ execution_id: parsed.executionId })
+  return new SignJWT({
+    execution_id: parsed.executionId,
+    ...(parsed.smokeRun ? { smoke_run: parsed.smokeRun } : {}),
+  })
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setIssuer(issuer)
     .setAudience(audience)

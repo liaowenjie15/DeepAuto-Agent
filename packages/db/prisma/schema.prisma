@@ -10,6 +10,7 @@ datasource db {
 enum InvocationSource {
   FEISHU
   GITHUB
+  INTERNAL
 }
 
 enum InvocationAnchor {
@@ -675,6 +676,7 @@ model Execution {
   capabilityPolicy  Json?
   externalUrl     String?
   reason          String?
+  answerText      String?
   failureCategory ExecutionFailureCategory?
   retryable       Boolean                   @default(false)
   logProvider     ExecutionLogProvider?

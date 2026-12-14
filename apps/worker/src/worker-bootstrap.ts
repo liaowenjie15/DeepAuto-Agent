@@ -2,6 +2,9 @@ import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
 import {
   attachmentPolicySchema,
+  codexSmokeCapabilityId,
+  codexSmokeRepository,
+  codexSmokeRepositoryId,
   larkProgressPolicySchema,
 } from '@deepauto/contracts';
 import {
@@ -69,6 +72,7 @@ const workerConfigurationSchema = z.object({
     'deepauto-execution-control',
   ),
   DEEPAUTO_WORKER_ID: optionalText,
+  DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID: optionalText,
   LARK_APP_ID: optionalText,
   LARK_APP_SECRET: optionalText,
   LARK_TENANT_KEY: optionalText,
@@ -377,6 +381,16 @@ export function startWorkerRuntime(
     },
     controller,
   );
+  const smokeExecutor = new GitHubActionsExecutor(
+    {
+      repository: codexSmokeRepository,
+      repositoryId: codexSmokeRepositoryId,
+      workflow: 'codex.yml',
+      workflowRef: 'main',
+    },
+    controller,
+    codexSmokeCapabilityId,
+  );
   const workerId =
     dependencies.workerId ??
     configuration.DEEPAUTO_WORKER_ID ??
@@ -392,6 +406,8 @@ export function startWorkerRuntime(
       redis,
       githubActionsExecutor: executor,
       analysisExecutor,
+      smokeExecutor,
+      smokeWorkspaceId: configuration.DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID,
       analysisEnabled:
         configuration.LARK_REPOSITORY_ANALYSIS_ENABLED === 'true',
       larkTrust: larkBaseConfiguration
@@ -409,9 +425,17 @@ export function startWorkerRuntime(
       select: { capabilityId: true },
     });
     if (!execution) throw new Error('Execution unavailable');
-    return execution.capabilityId === 'repository.analyze.v1'
-      ? analysisExecutor
-      : executor;
+    switch (execution.capabilityId) {
+      case 'repository.analyze.v1':
+        return analysisExecutor;
+      case codexSmokeCapabilityId:
+        return smokeExecutor;
+      case null:
+      case 'repository.change-pr.v1':
+        return executor;
+      default:
+        throw new Error('Execution capability unavailable');
+    }
   };
   const controlExecutor = {
     getStatus: async (request: Parameters<typeof executor.getStatus>[0]) =>

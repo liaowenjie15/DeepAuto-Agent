@@ -42,12 +42,17 @@ const workflowRunCancellationSchema = z.object({
   runId: z.number().int().positive(),
 });
 
+const workflowRunLookupSchema = workflowRunCancellationSchema.extend({
+  runAttempt: z.number().int().positive().optional(),
+});
+
 const workflowRunSchema = z.object({
   id: z.number().int().positive(),
   status: z.string().trim().min(1),
   conclusion: z.string().trim().min(1).nullable(),
   display_title: z.string().trim().min(1),
   html_url: z.url(),
+  run_attempt: z.number().int().positive().optional(),
 });
 
 export type GitHubAppCredentials = z.infer<typeof appCredentialsSchema>;
@@ -58,6 +63,7 @@ export type GitHubWorkflowDispatch = z.input<typeof workflowDispatchSchema>;
 export type GitHubWorkflowRunCancellation = z.input<
   typeof workflowRunCancellationSchema
 >;
+type GitHubWorkflowRunLookup = z.input<typeof workflowRunLookupSchema>;
 export type GitHubWorkflowRun = {
   id: number;
   status: string;
@@ -87,7 +93,7 @@ export type GitHubWorkflowDispatcher = {
 };
 
 export type GitHubWorkflowController = GitHubWorkflowDispatcher & {
-  getRun(input: GitHubWorkflowRunCancellation): Promise<GitHubWorkflowRun>;
+  getRun(input: GitHubWorkflowRunLookup): Promise<GitHubWorkflowRun>;
   cancelRun(input: GitHubWorkflowRunCancellation): Promise<void>;
 };
 
@@ -215,14 +221,17 @@ export async function dispatchGitHubWorkflow(
 
 export async function getGitHubWorkflowRun(
   accessToken: string,
-  lookup: GitHubWorkflowRunCancellation,
+  lookup: GitHubWorkflowRunLookup,
   options: Omit<GitHubAppClientOptions, 'now'> = {},
 ): Promise<GitHubWorkflowRun> {
   const parsedToken = z.string().trim().min(1).parse(accessToken);
-  const parsedLookup = workflowRunCancellationSchema.parse(lookup);
+  const parsedLookup = workflowRunLookupSchema.parse(lookup);
+  const attemptPath = parsedLookup.runAttempt
+    ? `/attempts/${parsedLookup.runAttempt}`
+    : '';
   const request = options.fetch ?? fetch;
   const response = await request(
-    `${apiUrl(options)}/repos/${parsedLookup.repository}/actions/runs/${parsedLookup.runId}`,
+    `${apiUrl(options)}/repos/${parsedLookup.repository}/actions/runs/${parsedLookup.runId}${attemptPath}`,
     {
       headers: {
         Accept: 'application/vnd.github+json',
@@ -234,6 +243,13 @@ export async function getGitHubWorkflowRun(
   if (!response.ok) throw failGitHubRequest(response, 'workflow run lookup');
 
   const workflowRun = workflowRunSchema.parse(await response.json());
+  if (
+    parsedLookup.runAttempt &&
+    (workflowRun.id !== parsedLookup.runId ||
+      workflowRun.run_attempt !== parsedLookup.runAttempt)
+  ) {
+    throw new Error('GitHub workflow run attempt identity mismatch');
+  }
   return {
     id: workflowRun.id,
     status: workflowRun.status,

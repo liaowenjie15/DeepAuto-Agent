@@ -294,6 +294,7 @@ export function mountRepositoryAnalysisRoutes(
       externalRunAttempt: id.runAttempt,
       repositoryId: policy.repositoryId,
       request,
+      analysis: true,
     });
     return c.json({ status: result }, result === 'rejected' ? 409 : 202);
   });

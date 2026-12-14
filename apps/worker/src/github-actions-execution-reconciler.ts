@@ -1,13 +1,20 @@
-import type { ExecutionResult } from '@deepauto/contracts';
+import {
+  codexSmokeCapabilityId,
+  codexSmokeReconciliationGraceMilliseconds,
+  codexSmokeRunAttempt,
+  type ExecutionResult,
+} from '@deepauto/contracts';
 import {
   acceptExpiredExecutionCallback,
   getActiveBoundExecutions,
   getExpiredBoundExecutionCallbacks,
   requestJobCancellation,
+  settleOverdueCodexSmokeExecutions,
 } from '@deepauto/db';
 import type { GitHubActionsExecutor } from '@deepauto/runner-manager';
 import {
   type ExecuteQueuedGitHubActionsJobDependencies,
+  releaseGitHubActionsExecutionConversation,
   renewGitHubActionsExecutionConversation,
 } from './execute-job';
 
@@ -21,7 +28,7 @@ export type GitHubActionsExecutionReconciler = {
 
 export type GitHubActionsExecutionReconcilerDependencies = Pick<
   ExecuteQueuedGitHubActionsJobDependencies,
-  'prisma' | 'redis'
+  'prisma' | 'redis' | 'analysisExecutor' | 'smokeExecutor'
 > & {
   githubActionsExecutor: Pick<GitHubActionsExecutor, 'getStatus'>;
   now?: () => Date;
@@ -30,13 +37,16 @@ export type GitHubActionsExecutionReconcilerDependencies = Pick<
 export function resultForState(
   state: Awaited<ReturnType<GitHubActionsExecutor['getStatus']>>['state'],
   now: Date,
+  capabilityId?: string | null,
 ): ExecutionResult | null {
   if (state === 'completed') {
     return {
       status: 'FAILED',
       failureCategory: 'CALLBACK_REJECTED',
       safeSummary:
-        'GitHub Actions finished without an accepted code task result.',
+        capabilityId === codexSmokeCapabilityId
+          ? 'GitHub Actions finished without an accepted Codex smoke answer.'
+          : 'GitHub Actions finished without an accepted code task result.',
       retryable: false,
       artifacts: [],
       finishedAt: now.toISOString(),
@@ -74,9 +84,33 @@ export function startGitHubActionsExecutionReconciler(
   }
   const now = dependencies.now ?? (() => new Date());
   let reconciling = false;
+  let settlingOverdueSmoke = false;
   let lastLeaseRenewalAt = 0;
+  const settleOverdueSmoke = async () => {
+    if (settlingOverdueSmoke) return 0;
+    settlingOverdueSmoke = true;
+    let settled: string[];
+    try {
+      settled = await settleOverdueCodexSmokeExecutions(
+        dependencies.prisma,
+        now(),
+      );
+    } finally {
+      settlingOverdueSmoke = false;
+    }
+    for (const executionId of settled) {
+      // The release Outbox survives a failed immediate Redis release.
+      await releaseGitHubActionsExecutionConversation(
+        executionId,
+        dependencies,
+      ).catch(() => undefined);
+    }
+    return settled.length;
+  };
   const reconcileOnce = async () => {
-    if (reconciling) return 0;
+    // An in-flight GitHub read must not hold the local timeout sweep open.
+    const settled = await settleOverdueSmoke();
+    if (reconciling) return settled;
     reconciling = true;
     try {
       const current = now();
@@ -110,12 +144,28 @@ export function startGitHubActionsExecutionReconciler(
       );
       let reconciled = 0;
       for (const execution of expired) {
+        const isSmoke = execution.capabilityId === codexSmokeCapabilityId;
+        if (isSmoke && execution.externalRunAttempt !== codexSmokeRunAttempt)
+          continue;
+        const deadline = isSmoke
+          ? execution.callbackExpiresAt.getTime() +
+            codexSmokeReconciliationGraceMilliseconds
+          : Number.POSITIVE_INFINITY;
+        const executor = isSmoke
+          ? dependencies.smokeExecutor
+          : execution.capabilityId === 'repository.analyze.v1'
+            ? dependencies.analysisExecutor
+            : execution.capabilityId === 'repository.change-pr.v1' ||
+                execution.capabilityId === null
+              ? dependencies.githubActionsExecutor
+              : undefined;
+        if (!executor || now().getTime() >= deadline) continue;
         let state: Awaited<
           ReturnType<GitHubActionsExecutor['getStatus']>
         >['state'];
         try {
           state = (
-            await dependencies.githubActionsExecutor.getStatus({
+            await executor.getStatus({
               executionId: execution.executionId,
               externalRunId: execution.externalRunId,
             })
@@ -123,18 +173,24 @@ export function startGitHubActionsExecutionReconciler(
         } catch {
           state = 'unknown';
         }
-        const result = resultForState(state, now());
+        const observedAt = now();
+        if (observedAt.getTime() >= deadline) continue;
+        const result = resultForState(
+          state,
+          observedAt,
+          execution.capabilityId,
+        );
         if (!result) continue;
         const accepted = await acceptExpiredExecutionCallback(
           dependencies.prisma,
           execution,
           result,
-          now(),
+          observedAt,
         );
         if (!accepted.accepted) continue;
         reconciled += 1;
       }
-      return reconciled;
+      return settled + reconciled;
     } finally {
       reconciling = false;
     }

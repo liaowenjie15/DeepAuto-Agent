@@ -1,10 +1,16 @@
 import {
+  codexSmokeAudience,
+  codexSmokeCallbackSchema,
+  codexSmokeRepository,
+  codexSmokeRepositoryId,
+  codexSmokeRunAttempt,
   executionEventSchema,
   executionProgressRequestSchema,
   executionResultSchema,
   prReviewResultSchema,
 } from '@deepauto/contracts';
 import {
+  acceptCodexSmokeCallback,
   acceptExecutionCallbackByExecutionId,
   acceptExecutionProgress,
   acceptPrReviewCallback,
@@ -13,8 +19,7 @@ import {
   consumeGitHubOAuthState,
   consumeLarkOAuthState,
   consumePrReviewBootstrap,
-  type ExecutionBootstrap,
-  type ExecutionCallbackByExecutionIdInput,
+  type ExecutionRunIdentity,
   failPrReviewRun,
   getActiveExecutionBootstrap,
   getActivePrReviewRun,
@@ -122,30 +127,11 @@ export type GitHubActionsGatewayConfiguration = {
 };
 
 export type GatewayExecutionService = {
-  consumeExecutionBootstrapCapability: (
-    prisma: PrismaClient,
-    executionId: string,
-    capability: string,
-    externalRunId: bigint,
-    externalRunAttempt: number,
-    now?: Date,
-  ) => Promise<boolean>;
-  bindExecutionToExternalRun: (
-    prisma: PrismaClient,
-    executionId: string,
-    externalRunId: bigint,
-    externalRunAttempt: number,
-  ) => Promise<boolean>;
-  getActiveExecutionBootstrap: (
-    prisma: PrismaClient,
-    executionId: string,
-    now?: Date,
-    cipher?: LarkTokenCipher,
-  ) => Promise<ExecutionBootstrap | null>;
-  acceptExecutionCallbackByExecutionId: (
-    prisma: PrismaClient,
-    input: ExecutionCallbackByExecutionIdInput,
-  ) => Promise<{ accepted: boolean }>;
+  consumeExecutionBootstrapCapability: typeof consumeExecutionBootstrapCapability;
+  bindExecutionToExternalRun: typeof bindExecutionToExternalRun;
+  getActiveExecutionBootstrap: typeof getActiveExecutionBootstrap;
+  acceptExecutionCallbackByExecutionId: typeof acceptExecutionCallbackByExecutionId;
+  acceptCodexSmokeCallback?: typeof acceptCodexSmokeCallback;
 };
 
 export type GitHubCommentReceiptPublisher = GitHubIssueCommentPublisher;
@@ -168,6 +154,10 @@ export type GatewayConfiguration = {
   };
   githubCommentReceiptPublisher?: GitHubCommentReceiptPublisher;
   codexProxy?: CodexProxyConfiguration;
+  codexSmoke?: GitHubActionsGatewayConfiguration & {
+    workspaceId: string;
+    proxy: CodexProxyConfiguration;
+  };
   pilotAdmission?: PilotAdmissionProvider;
   executionService?: GatewayExecutionService;
   now?: () => Date;
@@ -224,6 +214,28 @@ function configuredCodexProxy(configuration: CodexProxyConfiguration) {
   return codexProxyConfigurationSchema.parse(configuration);
 }
 
+async function readBoundedJson(request: Request, maximumBytes: number) {
+  const reader = request.body?.getReader();
+  if (!reader) return undefined;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maximumBytes) return undefined;
+      chunks.push(value);
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+  } catch {
+    return undefined;
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
 export function createGatewayApp(configuration: GatewayConfiguration) {
   if (configuration.githubReviewActions) {
     const policy = configuration.githubReviewActions.oidcTrustPolicy;
@@ -236,8 +248,26 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       throw new Error('GitHub review workflow OIDC policy is invalid');
     }
   }
+  const smoke = configuration.codexSmoke;
+  if (smoke) {
+    const policy = smoke.oidcTrustPolicy;
+    if (
+      !smoke.workspaceId.trim() ||
+      policy.audience !== codexSmokeAudience ||
+      policy.repository !== codexSmokeRepository ||
+      policy.repositoryId !== codexSmokeRepositoryId ||
+      policy.workflowRef !==
+        `${codexSmokeRepository}/.github/workflows/codex.yml@refs/heads/main` ||
+      policy.ref !== 'refs/heads/main' ||
+      policy.eventName !== 'workflow_dispatch' ||
+      configuration.githubActions?.oidcTrustPolicy.workflowRef ===
+        policy.workflowRef
+    ) {
+      throw new Error('GitHub Codex smoke workflow OIDC policy is invalid');
+    }
+  }
   const app = new Hono();
-  const executionService =
+  const executionService: GatewayExecutionService =
     configuration.executionService ??
     ({
       getActiveExecutionBootstrap,
@@ -248,6 +278,42 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
   const codexProxy = configuration.codexProxy
     ? configuredCodexProxy(configuration.codexProxy)
     : undefined;
+  const smokeProxy = smoke && configuredCodexProxy(smoke.proxy);
+  if (
+    codexProxy &&
+    smokeProxy &&
+    codexProxy.sessionTokenSecret !== smokeProxy.sessionTokenSecret
+  ) {
+    throw new Error(
+      'Codex proxy session signing configuration is inconsistent',
+    );
+  }
+
+  async function workflowRun(
+    authorization: string | undefined,
+  ): Promise<ExecutionRunIdentity | null> {
+    const codeClaims =
+      configuration.githubActions &&
+      (await verifyActionsRequest(authorization, configuration.githubActions));
+    const smokeClaims =
+      !codeClaims &&
+      smoke &&
+      (await verifyActionsRequest(authorization, smoke));
+    const claims = codeClaims || smokeClaims;
+    if (
+      !claims ||
+      !/^[1-9]\d*$/.test(String(claims.run_id)) ||
+      !Number.isSafeInteger(Number(claims.run_id)) ||
+      (smokeClaims && claims.run_attempt !== codexSmokeRunAttempt)
+    )
+      return null;
+
+    return {
+      externalRunId: BigInt(claims.run_id),
+      externalRunAttempt: claims.run_attempt,
+      smokeWorkspaceId: smokeClaims ? smoke?.workspaceId : undefined,
+    };
+  }
 
   if (configuration.attachments)
     mountArtifactRoutes(app, configuration.prisma, configuration.attachments);
@@ -600,23 +666,22 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
   app.post(
     '/github/actions/executions/:executionId/bootstrap',
     async (context) => {
-      if (!configuration.githubActions) {
+      if (!configuration.githubActions && !smoke) {
         return context.json(
           { error: 'GitHub Actions execution is not configured' },
           404,
         );
       }
-      const claims = await verifyActionsRequest(
-        context.req.header('authorization'),
-        configuration.githubActions,
-      );
-      if (!claims) {
+      const run = await workflowRun(context.req.header('authorization'));
+      if (!run) {
         return context.json(
           { error: 'invalid GitHub Actions OIDC token' },
           401,
         );
       }
-      const body = executionBootstrapSchema.safeParse(await context.req.json());
+      const body = executionBootstrapSchema.safeParse(
+        await readBoundedJson(context.req.raw, 1024),
+      );
       if (!body.success)
         return context.json({ error: 'invalid bootstrap payload' }, 400);
       if (
@@ -624,9 +689,12 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
           configuration.prisma,
           context.req.param('executionId'),
           body.data.capability,
-          BigInt(claims.run_id),
-          claims.run_attempt,
+          run.externalRunId,
+          run.externalRunAttempt,
           configuration.now?.(),
+          run.smokeWorkspaceId
+            ? { smokeWorkspaceId: run.smokeWorkspaceId }
+            : undefined,
         ))
       ) {
         return context.json({ error: 'execution is unavailable' }, 404);
@@ -637,6 +705,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         context.req.param('executionId'),
         configuration.now?.(),
         configuration.larkOAuth?.cipher,
+        run,
       );
       if (!bootstrap)
         return context.json({ error: 'execution is unavailable' }, 404);
@@ -648,53 +717,53 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
   app.post(
     '/github/actions/executions/:executionId/codex/session',
     async (context) => {
-      if (!configuration.githubActions || !codexProxy) {
+      if (!codexProxy && !smokeProxy) {
         return context.json({ error: 'Codex proxy is not configured' }, 404);
       }
-      const claims = await verifyActionsRequest(
-        context.req.header('authorization'),
-        configuration.githubActions,
-      );
-      if (!claims) {
+      const run = await workflowRun(context.req.header('authorization'));
+      if (!run) {
         return context.json(
           { error: 'invalid GitHub Actions OIDC token' },
           401,
         );
       }
 
+      const proxy = run.smokeWorkspaceId ? smokeProxy : codexProxy;
+      if (!proxy) {
+        return context.json({ error: 'Codex proxy is not configured' }, 404);
+      }
       const now = configuration.now?.() ?? new Date();
       const executionId = context.req.param('executionId');
-      if (
-        !(await executionService.bindExecutionToExternalRun(
-          configuration.prisma,
-          executionId,
-          BigInt(claims.run_id),
-          claims.run_attempt,
-        ))
-      )
-        return context.json({ error: 'execution is unavailable' }, 404);
       const bootstrap = await executionService.getActiveExecutionBootstrap(
         configuration.prisma,
         executionId,
         now,
         configuration.larkOAuth?.cipher,
+        run,
       );
       if (!bootstrap)
         return context.json({ error: 'execution is unavailable' }, 404);
 
       const expiresAt = new Date(
         now.getTime() +
-          (codexProxy.sessionTtlMilliseconds ??
-            defaultCodexSessionTtlMilliseconds),
+          (proxy.sessionTtlMilliseconds ?? defaultCodexSessionTtlMilliseconds),
       );
       const accessToken = await issueExecutionProxyToken({
         executionId,
         expiresAt,
-        secret: codexProxy.sessionTokenSecret,
+        secret: proxy.sessionTokenSecret,
         now,
+        smokeRun: run.smokeWorkspaceId
+          ? {
+              runId: run.externalRunId.toString(),
+              runAttempt: run.externalRunAttempt,
+            }
+          : undefined,
       });
+      context.header('Cache-Control', 'no-store');
       return context.json({
-        baseUrl: codexProxy.publicBaseUrl,
+        baseUrl: proxy.publicBaseUrl,
+        ...(run.smokeWorkspaceId ? { model: proxy.model } : {}),
         accessToken,
         expiresAt: expiresAt.toISOString(),
       });
@@ -863,7 +932,8 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
   );
 
   app.post('/codex/proxy/v1/responses', async (context) => {
-    if (!codexProxy) {
+    const signing = codexProxy ?? smokeProxy;
+    if (!signing) {
       return context.json({ error: 'Codex proxy is not configured' }, 404);
     }
     const token = bearerToken(context.req.header('authorization'));
@@ -872,21 +942,46 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     const now = configuration.now?.() ?? new Date();
     let authorized = false;
     let reviewSession = false;
+    let proxy = codexProxy;
+    let fetchUpstream = configuration.codexProxy?.fetch ?? fetch;
+    let smokeInstruction: string | undefined;
     try {
       const claims = await verifyExecutionProxyToken(
         token,
-        codexProxy.sessionTokenSecret,
+        signing.sessionTokenSecret,
         now,
       );
-      authorized = Boolean(
-        await executionService.getActiveExecutionBootstrap(
+      if (claims.smoke_run) {
+        if (!smoke || !smokeProxy)
+          return context.json({ error: 'execution is unavailable' }, 403);
+        proxy = smokeProxy;
+        fetchUpstream = smoke.proxy.fetch ?? fetch;
+        const bootstrap = await executionService.getActiveExecutionBootstrap(
           configuration.prisma,
           claims.execution_id,
           now,
-          configuration.larkOAuth?.cipher,
-        ),
-      );
+          undefined,
+          {
+            externalRunId: BigInt(claims.smoke_run.runId),
+            externalRunAttempt: claims.smoke_run.runAttempt,
+            smokeWorkspaceId: smoke.workspaceId,
+          },
+        );
+        smokeInstruction = bootstrap?.instruction;
+        authorized = Boolean(smokeInstruction);
+      } else if (proxy) {
+        authorized = Boolean(
+          await executionService.getActiveExecutionBootstrap(
+            configuration.prisma,
+            claims.execution_id,
+            now,
+            configuration.larkOAuth?.cipher,
+          ),
+        );
+      }
     } catch {
+      if (!codexProxy)
+        return context.json({ error: 'invalid proxy token' }, 401);
       try {
         const review = await verifyPrReviewProxyToken(
           token,
@@ -904,7 +999,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         return context.json({ error: 'invalid proxy token' }, 401);
       }
     }
-    if (!authorized)
+    if (!authorized || !proxy)
       return context.json({ error: 'execution is unavailable' }, 403);
 
     const contentLength = Number(context.req.header('content-length'));
@@ -918,7 +1013,9 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
 
     let body: unknown;
     try {
-      body = await context.req.json();
+      body = smokeInstruction
+        ? await readBoundedJson(context.req.raw, maximumCodexRequestBytes)
+        : await context.req.json();
     } catch {
       return context.json({ error: 'invalid Codex request JSON' }, 400);
     }
@@ -927,20 +1024,32 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     }
 
     try {
-      const response = await (configuration.codexProxy?.fetch ?? fetch)(
-        codexProxy.upstreamResponsesUrl,
-        {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${codexProxy.upstreamApiKey}`,
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify({ ...body, model: codexProxy.model }),
+      const response = await fetchUpstream(proxy.upstreamResponsesUrl, {
+        method: 'POST',
+        redirect: 'manual',
+        signal: context.req.raw.signal,
+        headers: {
+          authorization: `Bearer ${proxy.upstreamApiKey}`,
+          'content-type': 'application/json',
         },
-      );
+        body: JSON.stringify(
+          smokeInstruction
+            ? {
+                model: proxy.model,
+                input: smokeInstruction,
+                stream: body.stream === true,
+                store: false,
+                tools: [],
+              }
+            : { ...body, model: proxy.model },
+        ),
+      });
+      const headers = new Headers({ 'cache-control': 'no-store' });
+      const contentType = response.headers.get('content-type');
+      if (contentType) headers.set('content-type', contentType);
       return new Response(response.body, {
         status: response.status,
-        headers: { 'content-type': 'application/json' },
+        headers,
       });
     } catch {
       return context.json({ error: 'Codex upstream is unavailable' }, 502);
@@ -950,34 +1059,63 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
   app.post(
     '/github/actions/executions/:executionId/callback',
     async (context) => {
-      if (!configuration.githubActions) {
+      if (!configuration.githubActions && !smoke) {
         return context.json(
           { error: 'GitHub Actions execution is not configured' },
           404,
         );
       }
-      const claims = await verifyActionsRequest(
-        context.req.header('authorization'),
-        configuration.githubActions,
-      );
-      if (!claims) {
+      const run = await workflowRun(context.req.header('authorization'));
+      if (!run) {
         return context.json(
           { error: 'invalid GitHub Actions OIDC token' },
           401,
         );
       }
 
+      const executionId = context.req.param('executionId');
+      const now = configuration.now?.();
+      if (run.smokeWorkspaceId) {
+        const body = codexSmokeCallbackSchema.safeParse(
+          await readBoundedJson(context.req.raw, 32 * 1024),
+        );
+        if (!body.success)
+          return context.json({ error: 'invalid callback payload' }, 400);
+        try {
+          const accept =
+            executionService.acceptCodexSmokeCallback ??
+            acceptCodexSmokeCallback;
+          const result = await accept(
+            configuration.prisma,
+            {
+              executionId,
+              ...body.data,
+              now,
+            },
+            { ...run, smokeWorkspaceId: run.smokeWorkspaceId },
+          );
+          return context.json(
+            { status: result.accepted ? 'accepted' : 'rejected' },
+            result.accepted ? 202 : 409,
+          );
+        } catch {
+          return context.json({ error: 'callback unavailable' }, 503);
+        }
+      }
+
       if (
         !(await executionService.bindExecutionToExternalRun(
           configuration.prisma,
-          context.req.param('executionId'),
-          BigInt(claims.run_id),
-          claims.run_attempt,
+          executionId,
+          run.externalRunId,
+          run.externalRunAttempt,
         ))
       )
         return context.json({ error: 'execution is unavailable' }, 404);
 
-      const body = executionCallbackSchema.safeParse(await context.req.json());
+      const body = executionCallbackSchema.safeParse(
+        await context.req.json().catch(() => undefined),
+      );
       if (!body.success)
         return context.json({ error: 'invalid callback payload' }, 400);
 
@@ -985,10 +1123,11 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         await executionService.acceptExecutionCallbackByExecutionId(
           configuration.prisma,
           {
-            executionId: context.req.param('executionId'),
+            executionId,
             ...body.data,
-            now: configuration.now?.(),
+            now,
           },
+          run,
         );
       return context.json(
         { status: result.accepted ? 'accepted' : 'rejected' },
