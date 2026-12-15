@@ -1,4 +1,5 @@
 import {
+  codexFeishuCapabilityId,
   codexSmokeCapabilityId,
   codexSmokeInstruction,
   codexSmokeRepositoryId,
@@ -60,6 +61,34 @@ function isUniqueConstraintError(error: unknown): boolean {
   );
 }
 
+export function invocationJobData(
+  conversationKey: string,
+  idempotencyKey: string,
+  snapshot: ExecutionCapabilitySnapshot,
+) {
+  return {
+    conversationKey,
+    idempotencyKey,
+    capabilityId: snapshot.id,
+    capabilityPolicyHash: snapshot.policyHash,
+    capabilityPolicy: snapshot.policy as Prisma.InputJsonValue,
+  };
+}
+
+export async function enqueueInvocationJob(
+  transaction: Prisma.TransactionClient,
+  jobId: string,
+): Promise<void> {
+  await transaction.outboxEvent.create({
+    data: {
+      jobId,
+      kind: 'JOB_ENQUEUE',
+      queueSequence: 0,
+      dedupeKey: `job:${jobId}:enqueue`,
+    },
+  });
+}
+
 export async function createOrGetInvocationJob(
   prisma: PrismaClient,
   input: CreateInvocationJobInput,
@@ -67,6 +96,9 @@ export async function createOrGetInvocationJob(
   const capabilitySnapshot =
     input.capabilitySnapshot ??
     createExecutionCapabilitySnapshot(resolveExecutionCapability());
+  if (capabilitySnapshot.id === codexFeishuCapabilityId) {
+    throw new Error('Feishu Codex requires an admitted Lark message');
+  }
   if (
     (input.source === 'internal') !==
     (capabilitySnapshot.id === codexSmokeCapabilityId)
@@ -100,14 +132,11 @@ export async function createOrGetInvocationJob(
           sourceEventId: input.sourceEventId,
           receivedAt: input.receivedAt,
           job: {
-            create: {
-              conversationKey: input.conversationKey,
-              idempotencyKey: input.idempotencyKey,
-              capabilityId: capabilitySnapshot.id,
-              capabilityPolicyHash: capabilitySnapshot.policyHash,
-              capabilityPolicy:
-                capabilitySnapshot.policy as Prisma.InputJsonValue,
-            },
+            create: invocationJobData(
+              input.conversationKey,
+              input.idempotencyKey,
+              capabilitySnapshot,
+            ),
           },
         },
         include: { job: true },
@@ -117,14 +146,7 @@ export async function createOrGetInvocationJob(
         throw new Error('Created invocation has no job');
       }
 
-      await transaction.outboxEvent.create({
-        data: {
-          jobId: created.job.id,
-          kind: 'JOB_ENQUEUE',
-          queueSequence: 0,
-          dedupeKey: `job:${created.job.id}:enqueue`,
-        },
-      });
+      await enqueueInvocationJob(transaction, created.job.id);
 
       return created;
     });

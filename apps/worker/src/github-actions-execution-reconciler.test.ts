@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { executionResultSchema } from '@deepauto/contracts';
 import {
   resultForState,
   startGitHubActionsExecutionReconciler,
@@ -34,5 +35,11 @@ test('synthesizes a callback only for a confirmed terminal run', () => {
   expect(resultForState('cancelled', now)).toMatchObject({
     status: 'CANCELLED',
     retryable: false,
+  });
+  expect(
+    executionResultSchema.parse(resultForState('timed_out', now)),
+  ).toMatchObject({
+    status: 'TIMED_OUT',
+    failureCategory: 'TIMEOUT',
   });
 });

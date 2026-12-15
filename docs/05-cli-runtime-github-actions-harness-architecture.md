@@ -274,3 +274,42 @@ bun run codex:smoke status <execution-id>
 | Run 停在 `callback` | 按执行 ID 查数据库终态和回答。回调截止后，Worker 查询已绑定的 Run 尝试，持续不可查时按五分钟宽限结算本地超时。 |
 
 每次新验收使用新编号。终态任务按原编号查询；GitHub 的手工 Re-run 不会取得这个执行的领取权限。
+
+## 13. 任务二 · 飞书 Codex 问答试点
+
+Gateway 沿用飞书长连接、应用与租户校验、群 @ 和成员映射。启用试点后，仅接收指定成员在试点群 @ 机器人后发出的匹配文本，或该成员私聊发出的匹配文本。入站用飞书消息 ID 确定路由，在一个事务中写入 `CODEX_FEISHU_QA` 消息、`codex.feishu-qa.v1` Job 和入队 Outbox。重投读取原路由和原 Job。同一线程或私聊的 Job 按现有会话键串行。
+
+Worker 独立处理表情、状态卡和最终回复。表情选择使用 Worker 本机已有的 `LARK_REACTION_DEEPSEEK_API_KEY`，请求 DeepSeek 官方 `deepseek-flash`，正文只包含试点消息当前文本。模型请求上限为 1.5 秒，超时、错误、无效枚举或缺少 Key 时用现有本地规则。状态卡首次显示「已排队」，Runner 领取后更新为「运行中」，终态更新为「完成」「失败」或「超时」。领取和完成相隔很短时可从已排队直接到终态。最终回复由 Worker 发送到原消息所在的线程或私聊。卡片和回复单独记录领取与发送结果，结果不明时记为 `UNKNOWN`。
+
+新工作流 `deepauto-feishu-codex.yml` 通过独立 audience `deepauto-codex-feishu-v1` 领取 `liaowenjie15/DeepAuto-Agent` 的 `main` 上的执行。派发仅携带执行 ID 和一次性凭证。Gateway 绑定工作流、仓库、分支、Run ID 和首次尝试，按这个执行提供落库问句和 Responses SSE。Runner 以只读沙箱和临时会话运行 Codex，将回答通过受控回调写入 `Execution.answerText`。Actions 日志仅保留固定阶段信息。已绑定执行错过回调时沿用任务一的五分钟对账宽限。
+
+### 本机配置
+
+1. 将新工作流经 PR 纳入目标仓库的 `main` 后，沿用任务一的 GitHub App 安装、上游 Responses 配置和 HTTPS Gateway 回连。将同一个 HTTPS origin 填入 Gateway 和 Worker 的 `DEEPAUTO_CODEX_FEISHU_GATEWAY_URL`，并设置同名 GitHub Actions 仓库 Variable。地址省略路径。使用 ngrok 时沿用 `--inspect=false`。
+2. 为 Gateway 和 Worker 配置同一飞书应用、租户、工作区和数据库，应用迁移 `20261215010000_codex_feishu_qa` 并生成 Prisma 客户端。工作区需要启用目标仓库。飞书应用需有表情、回复消息和更新机器人已发送卡片的权限。
+3. 在 Gateway 本机配置填写 `LARK_CODEX_PILOT_MEMBER_ID`，使用 `LARK_WORKSPACE_ID` 中已绑定飞书 open ID 的活跃成员记录 ID。将现有试点群的 chat ID 写入 `LARK_CODEX_PILOT_CHAT_ID`，并确认它已在 `LARK_ALLOWED_GROUP_CHAT_IDS`。在 `LARK_CODEX_PILOT_TEXTS` 中填写 JSON 字符串数组，包含 1 至 10 条无敏感纯文本，每条最多 1,000 个字符。将群聊、私聊和同线程连续发问要使用的文案都列入数组。未配置数组时兼容原有的单条 `LARK_CODEX_PILOT_TEXT`。群聊从正文去掉开头的机器人 @ 和其后的分隔空白。剩余文本须与数组中的一项逐字匹配，私聊直接匹配原始文本。账号标识、问句和凭据保留在本机配置。
+4. 在 Worker 的本机配置使用现有 `LARK_REACTION_DEEPSEEK_API_KEY`。确认两端就绪后，将 Gateway 的 `LARK_CODEX_PILOT_ENABLED` 设为 `true`。恢复为 `false` 只关闭新试点消息的准入。保留 Gateway 地址、Worker 和数据库配置直至已入队任务的回执收尾。
+
+### 试点验收
+
+用试点成员在群里 @ 核动力牛马，或在私聊中发送选定文本。检查原会话收到一次表情、一张持续更新的状态卡，以及终态后的回答。在库内使用飞书原消息 ID 查询执行记录，在仓库 Actions 中用标题 `DeepAuto Feishu Codex <execution-id>` 查找同一个 Run。以下查询仅显示本地关联和交付状态。
+
+```sql
+SELECT m."kind", m."acknowledgement", m."codexCardStage",
+       m."codexCardDelivery", m."finalReply", j."status" AS "jobStatus",
+       a."status" AS "attemptStatus", e."status" AS "executionStatus",
+       e."id" AS "executionId", e."externalRunId", e."externalRunAttempt",
+       e."answerText" IS NOT NULL AS "hasAnswer"
+FROM "LarkMessage" m
+JOIN "Invocation" i ON i."id" = m."invocationId"
+JOIN "Job" j ON j."invocationId" = i."id"
+LEFT JOIN "JobAttempt" a ON a."jobId" = j."id" AND a."number" = j."currentAttemptNumber"
+LEFT JOIN "Execution" e ON e."attemptId" = a."id"
+WHERE i."workspaceId" = :'workspace_id'
+  AND m."appId" = :'app_id'
+  AND m."tenantKey" = :'tenant_key'
+  AND m."messageId" = :'message_id'
+  AND m."kind" = 'CODEX_FEISHU_QA';
+```
+
+在本机 `psql` 会话用 `\set` 为这四个变量赋值。成功时检查 Job、Attempt 和 Execution 为 `COMPLETED`，`externalRunAttempt` 为 `1`，`hasAnswer` 为真，以及 `finalReply` 为 `SENT`。在同一线程内连续向机器人发送两条不同的白名单文本，核对不同执行 ID 和串行领取。验证开关关闭时，可对同一消息 ID 做重投，原任务和原会话回执应保持唯一。

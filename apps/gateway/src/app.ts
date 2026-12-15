@@ -1,4 +1,8 @@
 import {
+  codexFeishuAudience,
+  codexFeishuCallbackSchema,
+  codexFeishuRunAttempt,
+  codexFeishuWorkflow,
   codexSmokeAudience,
   codexSmokeCallbackSchema,
   codexSmokeRepository,
@@ -10,6 +14,7 @@ import {
   prReviewResultSchema,
 } from '@deepauto/contracts';
 import {
+  acceptCodexFeishuCallback,
   acceptCodexSmokeCallback,
   acceptExecutionCallbackByExecutionId,
   acceptExecutionProgress,
@@ -132,6 +137,7 @@ export type GatewayExecutionService = {
   getActiveExecutionBootstrap: typeof getActiveExecutionBootstrap;
   acceptExecutionCallbackByExecutionId: typeof acceptExecutionCallbackByExecutionId;
   acceptCodexSmokeCallback?: typeof acceptCodexSmokeCallback;
+  acceptCodexFeishuCallback?: typeof acceptCodexFeishuCallback;
 };
 
 export type GitHubCommentReceiptPublisher = GitHubIssueCommentPublisher;
@@ -156,6 +162,10 @@ export type GatewayConfiguration = {
   codexProxy?: CodexProxyConfiguration;
   codexSmoke?: GitHubActionsGatewayConfiguration & {
     workspaceId: string;
+    proxy: CodexProxyConfiguration;
+  };
+  codexFeishu?: GitHubActionsGatewayConfiguration & {
+    scope: NonNullable<ExecutionRunIdentity['feishu']>;
     proxy: CodexProxyConfiguration;
   };
   pilotAdmission?: PilotAdmissionProvider;
@@ -249,6 +259,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     }
   }
   const smoke = configuration.codexSmoke;
+  const feishu = configuration.codexFeishu;
   if (smoke) {
     const policy = smoke.oidcTrustPolicy;
     if (
@@ -266,6 +277,22 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       throw new Error('GitHub Codex smoke workflow OIDC policy is invalid');
     }
   }
+  if (feishu) {
+    const policy = feishu.oidcTrustPolicy;
+    if (
+      !Object.values(feishu.scope).every((value) => value.trim()) ||
+      policy.audience !== codexFeishuAudience ||
+      policy.repository !== codexSmokeRepository ||
+      policy.repositoryId !== codexSmokeRepositoryId ||
+      policy.workflowRef !==
+        `${codexSmokeRepository}/.github/workflows/${codexFeishuWorkflow}@refs/heads/main` ||
+      policy.ref !== 'refs/heads/main' ||
+      policy.eventName !== 'workflow_dispatch' ||
+      configuration.githubActions?.oidcTrustPolicy.workflowRef ===
+        policy.workflowRef
+    )
+      throw new Error('GitHub Feishu Codex workflow OIDC policy is invalid');
+  }
   const app = new Hono();
   const executionService: GatewayExecutionService =
     configuration.executionService ??
@@ -279,10 +306,13 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     ? configuredCodexProxy(configuration.codexProxy)
     : undefined;
   const smokeProxy = smoke && configuredCodexProxy(smoke.proxy);
+  const feishuProxy = feishu && configuredCodexProxy(feishu.proxy);
+  const signingProxy = codexProxy ?? smokeProxy ?? feishuProxy;
   if (
-    codexProxy &&
-    smokeProxy &&
-    codexProxy.sessionTokenSecret !== smokeProxy.sessionTokenSecret
+    [codexProxy, smokeProxy, feishuProxy].some(
+      (proxy) =>
+        proxy && proxy.sessionTokenSecret !== signingProxy?.sessionTokenSecret,
+    )
   ) {
     throw new Error(
       'Codex proxy session signing configuration is inconsistent',
@@ -299,12 +329,18 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       !codeClaims &&
       smoke &&
       (await verifyActionsRequest(authorization, smoke));
-    const claims = codeClaims || smokeClaims;
+    const feishuClaims =
+      !codeClaims &&
+      !smokeClaims &&
+      feishu &&
+      (await verifyActionsRequest(authorization, feishu));
+    const claims = codeClaims || smokeClaims || feishuClaims;
     if (
       !claims ||
       !/^[1-9]\d*$/.test(String(claims.run_id)) ||
       !Number.isSafeInteger(Number(claims.run_id)) ||
-      (smokeClaims && claims.run_attempt !== codexSmokeRunAttempt)
+      (smokeClaims && claims.run_attempt !== codexSmokeRunAttempt) ||
+      (feishuClaims && claims.run_attempt !== codexFeishuRunAttempt)
     )
       return null;
 
@@ -312,6 +348,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       externalRunId: BigInt(claims.run_id),
       externalRunAttempt: claims.run_attempt,
       smokeWorkspaceId: smokeClaims ? smoke?.workspaceId : undefined,
+      ...(feishuClaims ? { feishu: feishu?.scope } : {}),
     };
   }
 
@@ -666,7 +703,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
   app.post(
     '/github/actions/executions/:executionId/bootstrap',
     async (context) => {
-      if (!configuration.githubActions && !smoke) {
+      if (!configuration.githubActions && !smoke && !feishu) {
         return context.json(
           { error: 'GitHub Actions execution is not configured' },
           404,
@@ -692,9 +729,11 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
           run.externalRunId,
           run.externalRunAttempt,
           configuration.now?.(),
-          run.smokeWorkspaceId
-            ? { smokeWorkspaceId: run.smokeWorkspaceId }
-            : undefined,
+          run.feishu
+            ? { feishu: run.feishu }
+            : run.smokeWorkspaceId
+              ? { smokeWorkspaceId: run.smokeWorkspaceId }
+              : undefined,
         ))
       ) {
         return context.json({ error: 'execution is unavailable' }, 404);
@@ -710,6 +749,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       if (!bootstrap)
         return context.json({ error: 'execution is unavailable' }, 404);
 
+      context.header('Cache-Control', 'no-store');
       return context.json(bootstrap);
     },
   );
@@ -717,7 +757,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
   app.post(
     '/github/actions/executions/:executionId/codex/session',
     async (context) => {
-      if (!codexProxy && !smokeProxy) {
+      if (!signingProxy) {
         return context.json({ error: 'Codex proxy is not configured' }, 404);
       }
       const run = await workflowRun(context.req.header('authorization'));
@@ -728,7 +768,11 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         );
       }
 
-      const proxy = run.smokeWorkspaceId ? smokeProxy : codexProxy;
+      const proxy = run.feishu
+        ? feishuProxy
+        : run.smokeWorkspaceId
+          ? smokeProxy
+          : codexProxy;
       if (!proxy) {
         return context.json({ error: 'Codex proxy is not configured' }, 404);
       }
@@ -748,22 +792,22 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         now.getTime() +
           (proxy.sessionTtlMilliseconds ?? defaultCodexSessionTtlMilliseconds),
       );
+      const boundRun = {
+        runId: run.externalRunId.toString(),
+        runAttempt: run.externalRunAttempt,
+      };
       const accessToken = await issueExecutionProxyToken({
         executionId,
         expiresAt,
         secret: proxy.sessionTokenSecret,
         now,
-        smokeRun: run.smokeWorkspaceId
-          ? {
-              runId: run.externalRunId.toString(),
-              runAttempt: run.externalRunAttempt,
-            }
-          : undefined,
+        smokeRun: run.smokeWorkspaceId ? boundRun : undefined,
+        feishuRun: run.feishu ? boundRun : undefined,
       });
       context.header('Cache-Control', 'no-store');
       return context.json({
         baseUrl: proxy.publicBaseUrl,
-        ...(run.smokeWorkspaceId ? { model: proxy.model } : {}),
+        ...(run.smokeWorkspaceId || run.feishu ? { model: proxy.model } : {}),
         accessToken,
         expiresAt: expiresAt.toISOString(),
       });
@@ -932,7 +976,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
   );
 
   app.post('/codex/proxy/v1/responses', async (context) => {
-    const signing = codexProxy ?? smokeProxy;
+    const signing = signingProxy;
     if (!signing) {
       return context.json({ error: 'Codex proxy is not configured' }, 404);
     }
@@ -944,14 +988,28 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     let reviewSession = false;
     let proxy = codexProxy;
     let fetchUpstream = configuration.codexProxy?.fetch ?? fetch;
-    let smokeInstruction: string | undefined;
+    let scopedInstruction: string | undefined;
+    let feishuExecution: { id: string; run: ExecutionRunIdentity } | undefined;
     try {
       const claims = await verifyExecutionProxyToken(
         token,
         signing.sessionTokenSecret,
         now,
       );
-      if (claims.smoke_run) {
+      if (claims.feishu_run) {
+        if (!feishu || !feishuProxy)
+          return context.json({ error: 'execution is unavailable' }, 403);
+        proxy = feishuProxy;
+        fetchUpstream = feishu.proxy.fetch ?? fetch;
+        feishuExecution = {
+          id: claims.execution_id,
+          run: {
+            externalRunId: BigInt(claims.feishu_run.runId),
+            externalRunAttempt: claims.feishu_run.runAttempt,
+            feishu: feishu.scope,
+          },
+        };
+      } else if (claims.smoke_run) {
         if (!smoke || !smokeProxy)
           return context.json({ error: 'execution is unavailable' }, 403);
         proxy = smokeProxy;
@@ -967,8 +1025,8 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
             smokeWorkspaceId: smoke.workspaceId,
           },
         );
-        smokeInstruction = bootstrap?.instruction;
-        authorized = Boolean(smokeInstruction);
+        scopedInstruction = bootstrap?.instruction;
+        authorized = Boolean(scopedInstruction);
       } else if (proxy) {
         authorized = Boolean(
           await executionService.getActiveExecutionBootstrap(
@@ -999,7 +1057,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         return context.json({ error: 'invalid proxy token' }, 401);
       }
     }
-    if (!authorized || !proxy)
+    if ((!authorized && !feishuExecution) || !proxy)
       return context.json({ error: 'execution is unavailable' }, 403);
 
     const contentLength = Number(context.req.header('content-length'));
@@ -1013,14 +1071,37 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
 
     let body: unknown;
     try {
-      body = smokeInstruction
-        ? await readBoundedJson(context.req.raw, maximumCodexRequestBytes)
-        : await context.req.json();
+      body =
+        scopedInstruction || feishuExecution
+          ? await readBoundedJson(context.req.raw, maximumCodexRequestBytes)
+          : await context.req.json();
     } catch {
       return context.json({ error: 'invalid Codex request JSON' }, 400);
     }
     if (!isJsonObject(body)) {
       return context.json({ error: 'invalid Codex request JSON' }, 400);
+    }
+    if (feishuExecution) {
+      const current = configuration.now?.() ?? new Date();
+      try {
+        await verifyExecutionProxyToken(
+          token,
+          signing.sessionTokenSecret,
+          current,
+        );
+        const bootstrap = await executionService.getActiveExecutionBootstrap(
+          configuration.prisma,
+          feishuExecution.id,
+          current,
+          undefined,
+          feishuExecution.run,
+        );
+        scopedInstruction = bootstrap?.instruction;
+      } catch {
+        return context.json({ error: 'execution is unavailable' }, 403);
+      }
+      if (!scopedInstruction)
+        return context.json({ error: 'execution is unavailable' }, 403);
     }
 
     try {
@@ -1033,10 +1114,10 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
           'content-type': 'application/json',
         },
         body: JSON.stringify(
-          smokeInstruction
+          scopedInstruction
             ? {
                 model: proxy.model,
-                input: smokeInstruction,
+                input: scopedInstruction,
                 stream: body.stream === true,
                 store: false,
                 tools: [],
@@ -1059,7 +1140,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
   app.post(
     '/github/actions/executions/:executionId/callback',
     async (context) => {
-      if (!configuration.githubActions && !smoke) {
+      if (!configuration.githubActions && !smoke && !feishu) {
         return context.json(
           { error: 'GitHub Actions execution is not configured' },
           404,
@@ -1075,6 +1156,29 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
 
       const executionId = context.req.param('executionId');
       const now = configuration.now?.();
+      if (run.feishu) {
+        const body = codexFeishuCallbackSchema.safeParse(
+          await readBoundedJson(context.req.raw, 32 * 1024),
+        );
+        if (!body.success)
+          return context.json({ error: 'invalid callback payload' }, 400);
+        try {
+          const accept =
+            executionService.acceptCodexFeishuCallback ??
+            acceptCodexFeishuCallback;
+          const result = await accept(
+            configuration.prisma,
+            { executionId, ...body.data, now: configuration.now?.() },
+            { ...run, feishu: run.feishu },
+          );
+          return context.json(
+            { status: result.accepted ? 'accepted' : 'rejected' },
+            result.accepted ? 202 : 409,
+          );
+        } catch {
+          return context.json({ error: 'callback unavailable' }, 503);
+        }
+      }
       if (run.smokeWorkspaceId) {
         const body = codexSmokeCallbackSchema.safeParse(
           await readBoundedJson(context.req.raw, 32 * 1024),

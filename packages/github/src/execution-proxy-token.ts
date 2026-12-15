@@ -4,7 +4,7 @@ import { z } from 'zod';
 const issuer = 'deepauto-gateway';
 const audience = 'deepauto-codex-proxy';
 
-const smokeRunSchema = z.object({
+const boundRunSchema = z.object({
   runId: z.string().regex(/^[1-9]\d*$/),
   runAttempt: z.number().int().positive(),
 });
@@ -14,12 +14,14 @@ const issueInputSchema = z.object({
   expiresAt: z.date(),
   secret: z.string().min(32),
   now: z.date().optional(),
-  smokeRun: smokeRunSchema.optional(),
+  smokeRun: boundRunSchema.optional(),
+  feishuRun: boundRunSchema.optional(),
 });
 
 const claimsSchema = z.object({
   execution_id: z.string().trim().min(1),
-  smoke_run: smokeRunSchema.optional(),
+  smoke_run: boundRunSchema.optional(),
+  feishu_run: boundRunSchema.optional(),
 });
 
 export type ExecutionProxyTokenClaims = z.infer<typeof claimsSchema>;
@@ -33,9 +35,12 @@ export async function issueExecutionProxyToken(input: {
   expiresAt: Date;
   secret: string;
   now?: Date;
-  smokeRun?: z.input<typeof smokeRunSchema>;
+  smokeRun?: z.input<typeof boundRunSchema>;
+  feishuRun?: z.input<typeof boundRunSchema>;
 }): Promise<string> {
   const parsed = issueInputSchema.parse(input);
+  if (parsed.smokeRun && parsed.feishuRun)
+    throw new Error('Execution proxy token has multiple workflow bindings');
   const now = parsed.now ?? new Date();
   if (parsed.expiresAt <= now) {
     throw new Error('Execution proxy token expiry must be in the future');
@@ -44,6 +49,7 @@ export async function issueExecutionProxyToken(input: {
   return new SignJWT({
     execution_id: parsed.executionId,
     ...(parsed.smokeRun ? { smoke_run: parsed.smokeRun } : {}),
+    ...(parsed.feishuRun ? { feishu_run: parsed.feishuRun } : {}),
   })
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setIssuer(issuer)
@@ -67,7 +73,10 @@ export async function verifyExecutionProxyToken(
     currentDate: now,
   });
   const claims = claimsSchema.parse(payload);
-  if (payload.sub !== claims.execution_id) {
+  if (
+    payload.sub !== claims.execution_id ||
+    (claims.smoke_run && claims.feishu_run)
+  ) {
     throw new Error('Execution proxy token subject does not match execution');
   }
   return claims;

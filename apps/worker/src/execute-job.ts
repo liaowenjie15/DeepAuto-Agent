@@ -1,5 +1,6 @@
 import {
   allowsExecutionCapabilitySource,
+  codexFeishuCapabilityId,
   codexSmokeCapabilityId,
   codexSmokeReferenceFromSourceEvent,
   createExecutionCapabilitySnapshot,
@@ -18,12 +19,15 @@ import {
   releaseConversationClaim,
   renewConversationClaim,
   startExecution,
+  startQueuedJobExecution,
   transferConversationClaim,
   tryClaimConversation,
 } from '@deepauto/db';
+import { GitHubRequestError } from '@deepauto/github';
 import {
   type CliHarnessRequest,
   type CliHarnessResult,
+  ExecutorStartError,
   type GitHubActionsExecutor,
   isRetryableExecutorStartError,
   normalizeCliHarnessResult,
@@ -97,9 +101,18 @@ export type ExecuteQueuedGitHubActionsJobDependencies = Omit<
     GitHubActionsExecutor,
     'start' | 'getStatus' | 'isConfiguredForRepository'
   >;
-  larkTrust?: { appId: string; tenantKey: string; workspaceId: string };
+  larkTrust?: {
+    appId: string;
+    tenantKey: string;
+    workspaceId: string;
+    allowedGroupChatIds?: readonly string[];
+  };
   smokeWorkspaceId?: string;
   smokeExecutor?: Pick<
+    GitHubActionsExecutor,
+    'start' | 'getStatus' | 'isConfiguredForRepository'
+  >;
+  feishuCodexExecutor?: Pick<
     GitHubActionsExecutor,
     'start' | 'getStatus' | 'isConfiguredForRepository'
   >;
@@ -276,6 +289,9 @@ export async function executeQueuedGitHubActionsJob(
               appId: true,
               tenantKey: true,
               senderOpenId: true,
+              kind: true,
+              chatId: true,
+              chatType: true,
             },
           },
         },
@@ -285,13 +301,16 @@ export async function executeQueuedGitHubActionsJob(
   if (!job) return { status: 'skipped' };
   const isAnalysis = job.capabilityId === 'repository.analyze.v1';
   const isSmoke = job.capabilityId === codexSmokeCapabilityId;
+  const isFeishuCodex = job.capabilityId === codexFeishuCapabilityId;
   const selectedExecutor = isSmoke
     ? dependencies.smokeExecutor
-    : isAnalysis
-      ? dependencies.analysisExecutor
-      : job.capabilityId === 'repository.change-pr.v1'
-        ? dependencies.githubActionsExecutor
-        : undefined;
+    : isFeishuCodex
+      ? dependencies.feishuCodexExecutor
+      : isAnalysis
+        ? dependencies.analysisExecutor
+        : job.capabilityId === 'repository.change-pr.v1'
+          ? dependencies.githubActionsExecutor
+          : undefined;
   if (
     !selectedExecutor ||
     (isAnalysis && !dependencies.analysisEnabled) ||
@@ -375,6 +394,19 @@ export async function executeQueuedGitHubActionsJob(
       );
     }
     if (
+      isFeishuCodex &&
+      parsedCapabilitySnapshot.data.policyHash !==
+        createExecutionCapabilitySnapshot(
+          resolveExecutionCapability(codexFeishuCapabilityId),
+        ).policyHash
+    ) {
+      return rejectQueuedGitHubActionsJob(
+        input.jobId,
+        'The Feishu Codex capability policy is unavailable.',
+        dependencies,
+      );
+    }
+    if (
       !allowsExecutionCapabilitySource(
         parsedCapabilitySnapshot.data.policy,
         job.invocation.source.toLowerCase(),
@@ -394,7 +426,11 @@ export async function executeQueuedGitHubActionsJob(
         !anchor ||
         trust.workspaceId !== job.invocation.workspaceId ||
         trust.appId !== anchor.appId ||
-        trust.tenantKey !== anchor.tenantKey
+        trust.tenantKey !== anchor.tenantKey ||
+        (anchor.kind === 'CODEX_FEISHU_QA') !== isFeishuCodex ||
+        (isFeishuCodex &&
+          anchor.chatType === 'GROUP' &&
+          !trust.allowedGroupChatIds?.includes(anchor.chatId))
       ) {
         return rejectQueuedGitHubActionsJob(
           input.jobId,
@@ -407,7 +443,7 @@ export async function executeQueuedGitHubActionsJob(
           id: job.invocation.actorId,
           workspaceId: trust.workspaceId,
           larkOpenId: anchor.senderOpenId,
-          ...(isAnalysis
+          ...(isAnalysis || isFeishuCodex
             ? {}
             : {
                 githubUserId: { not: null },
@@ -420,7 +456,7 @@ export async function executeQueuedGitHubActionsJob(
       if (!member) {
         return rejectQueuedGitHubActionsJob(
           input.jobId,
-          'The Feishu member is not authorized for code execution.',
+          'The Feishu member is not authorized for this execution.',
           dependencies,
         );
       }
@@ -441,32 +477,31 @@ export async function executeQueuedGitHubActionsJob(
         dependencies,
       );
     }
-    const attempt = await beginJobAttempt(dependencies.prisma, input.jobId);
-    if (!attempt) return { status: 'skipped' };
-
     const now = dependencies.now ?? (() => new Date());
     const bootstrapCapability = createExecutionBootstrapCapability();
-    const leaseMilliseconds = isSmoke
-      ? bootstrapCapabilityTtlMilliseconds +
-        resolveExecutionCapability(codexSmokeCapabilityId)
-          .maximumDurationMinutes *
-          60_000 +
-        callbackDeliverySlackMilliseconds
-      : remoteExecutionLeaseMilliseconds;
-    const callbackExpiresAt = new Date(now().getTime() + leaseMilliseconds);
-    const execution = await startExecution(
+    const leaseMilliseconds =
+      isSmoke || isFeishuCodex
+        ? bootstrapCapabilityTtlMilliseconds +
+          parsedCapabilitySnapshot.data.policy.maximumDurationMinutes * 60_000 +
+          callbackDeliverySlackMilliseconds
+        : remoteExecutionLeaseMilliseconds;
+    const current = now();
+    const callbackExpiresAt = new Date(current.getTime() + leaseMilliseconds);
+    const execution = await startQueuedJobExecution(
       dependencies.prisma,
+      input.jobId,
       {
-        attemptId: attempt.id,
         callbackExpiresAt,
         bootstrapCapabilityHash: bootstrapCapability.hash,
         bootstrapExpiresAt: new Date(
-          now().getTime() + bootstrapCapabilityTtlMilliseconds,
+          current.getTime() + bootstrapCapabilityTtlMilliseconds,
         ),
         capabilitySnapshot: parsedCapabilitySnapshot.data,
       },
-      now(),
+      current,
     );
+    if (!execution) return { status: 'skipped' };
+    const attemptId = execution.attemptId;
     const lockTransferred = await transferConversationClaim(
       dependencies.redis,
       job.conversationKey,
@@ -478,7 +513,7 @@ export async function executeQueuedGitHubActionsJob(
       const callback = await failExecutionBeforeDispatch(
         dependencies.prisma,
         execution,
-        attempt.id,
+        attemptId,
         'Worker lost the conversation claim before GitHub Actions dispatch',
         now(),
       );
@@ -488,7 +523,7 @@ export async function executeQueuedGitHubActionsJob(
           : callback.accepted
             ? 'failed'
             : 'rejected',
-        attemptId: attempt.id,
+        attemptId,
         executionId: execution.id,
       };
     }
@@ -502,24 +537,28 @@ export async function executeQueuedGitHubActionsJob(
       releaseConversation = false;
       return {
         status: 'dispatched',
-        attemptId: attempt.id,
+        attemptId,
         executionId: execution.id,
         executionRef: started.executionRef,
       };
     } catch (error) {
-      if (isAnalysis || isSmoke) {
+      const githubRejection =
+        error instanceof ExecutorStartError &&
+        error.cause instanceof GitHubRequestError &&
+        [400, 401, 403, 404, 422].includes(error.cause.status);
+      if (isAnalysis || isSmoke || (isFeishuCodex && !githubRejection)) {
         // Dispatch may have succeeded despite a lost response. Retain the
         // execution/lease for bootstrap or expiry; never issue another run.
         releaseConversation = false;
         return {
           status: 'dispatched',
-          attemptId: attempt.id,
+          attemptId,
           executionId: execution.id,
         };
       }
       const retryable = isRetryableExecutorStartError(error);
       const callback = await acceptExecutionCallback(dependencies.prisma, {
-        attemptId: attempt.id,
+        attemptId,
         callbackClaimId: execution.callbackClaim?.id ?? '',
         result: {
           status: 'FAILED',
@@ -544,7 +583,7 @@ export async function executeQueuedGitHubActionsJob(
           : accepted
             ? 'failed'
             : 'rejected',
-        attemptId: attempt.id,
+        attemptId,
         executionId: execution.id,
       };
     }

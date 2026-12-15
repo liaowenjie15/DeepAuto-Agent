@@ -1,4 +1,6 @@
 import {
+  codexFeishuCapabilityId,
+  codexFeishuRunAttempt,
   codexSmokeCapabilityId,
   codexSmokeReconciliationGraceMilliseconds,
   codexSmokeRunAttempt,
@@ -9,7 +11,7 @@ import {
   getActiveBoundExecutions,
   getExpiredBoundExecutionCallbacks,
   requestJobCancellation,
-  settleOverdueCodexSmokeExecutions,
+  settleOverdueCodexQuestionExecutions,
 } from '@deepauto/db';
 import type { GitHubActionsExecutor } from '@deepauto/runner-manager';
 import {
@@ -28,7 +30,11 @@ export type GitHubActionsExecutionReconciler = {
 
 export type GitHubActionsExecutionReconcilerDependencies = Pick<
   ExecuteQueuedGitHubActionsJobDependencies,
-  'prisma' | 'redis' | 'analysisExecutor' | 'smokeExecutor'
+  | 'prisma'
+  | 'redis'
+  | 'analysisExecutor'
+  | 'smokeExecutor'
+  | 'feishuCodexExecutor'
 > & {
   githubActionsExecutor: Pick<GitHubActionsExecutor, 'getStatus'>;
   now?: () => Date;
@@ -39,6 +45,16 @@ export function resultForState(
   now: Date,
   capabilityId?: string | null,
 ): ExecutionResult | null {
+  if (state === 'timed_out') {
+    return {
+      status: 'TIMED_OUT',
+      failureCategory: 'TIMEOUT',
+      safeSummary: 'GitHub Actions reported a timeout.',
+      retryable: true,
+      artifacts: [],
+      finishedAt: now.toISOString(),
+    };
+  }
   if (state === 'completed') {
     return {
       status: 'FAILED',
@@ -46,7 +62,9 @@ export function resultForState(
       safeSummary:
         capabilityId === codexSmokeCapabilityId
           ? 'GitHub Actions finished without an accepted Codex smoke answer.'
-          : 'GitHub Actions finished without an accepted code task result.',
+          : capabilityId === codexFeishuCapabilityId
+            ? 'GitHub Actions finished without an accepted Feishu Codex answer.'
+            : 'GitHub Actions finished without an accepted code task result.',
       retryable: false,
       artifacts: [],
       finishedAt: now.toISOString(),
@@ -84,19 +102,19 @@ export function startGitHubActionsExecutionReconciler(
   }
   const now = dependencies.now ?? (() => new Date());
   let reconciling = false;
-  let settlingOverdueSmoke = false;
+  let settlingOverdueQuestions = false;
   let lastLeaseRenewalAt = 0;
-  const settleOverdueSmoke = async () => {
-    if (settlingOverdueSmoke) return 0;
-    settlingOverdueSmoke = true;
+  const settleOverdueQuestions = async () => {
+    if (settlingOverdueQuestions) return 0;
+    settlingOverdueQuestions = true;
     let settled: string[];
     try {
-      settled = await settleOverdueCodexSmokeExecutions(
+      settled = await settleOverdueCodexQuestionExecutions(
         dependencies.prisma,
         now(),
       );
     } finally {
-      settlingOverdueSmoke = false;
+      settlingOverdueQuestions = false;
     }
     for (const executionId of settled) {
       // The release Outbox survives a failed immediate Redis release.
@@ -109,7 +127,7 @@ export function startGitHubActionsExecutionReconciler(
   };
   const reconcileOnce = async () => {
     // An in-flight GitHub read must not hold the local timeout sweep open.
-    const settled = await settleOverdueSmoke();
+    const settled = await settleOverdueQuestions();
     if (reconciling) return settled;
     reconciling = true;
     try {
@@ -145,20 +163,29 @@ export function startGitHubActionsExecutionReconciler(
       let reconciled = 0;
       for (const execution of expired) {
         const isSmoke = execution.capabilityId === codexSmokeCapabilityId;
-        if (isSmoke && execution.externalRunAttempt !== codexSmokeRunAttempt)
+        const isFeishuCodex =
+          execution.capabilityId === codexFeishuCapabilityId;
+        if (
+          (isSmoke && execution.externalRunAttempt !== codexSmokeRunAttempt) ||
+          (isFeishuCodex &&
+            execution.externalRunAttempt !== codexFeishuRunAttempt)
+        )
           continue;
-        const deadline = isSmoke
-          ? execution.callbackExpiresAt.getTime() +
-            codexSmokeReconciliationGraceMilliseconds
-          : Number.POSITIVE_INFINITY;
+        const deadline =
+          isSmoke || isFeishuCodex
+            ? execution.callbackExpiresAt.getTime() +
+              codexSmokeReconciliationGraceMilliseconds
+            : Number.POSITIVE_INFINITY;
         const executor = isSmoke
           ? dependencies.smokeExecutor
-          : execution.capabilityId === 'repository.analyze.v1'
-            ? dependencies.analysisExecutor
-            : execution.capabilityId === 'repository.change-pr.v1' ||
-                execution.capabilityId === null
-              ? dependencies.githubActionsExecutor
-              : undefined;
+          : isFeishuCodex
+            ? dependencies.feishuCodexExecutor
+            : execution.capabilityId === 'repository.analyze.v1'
+              ? dependencies.analysisExecutor
+              : execution.capabilityId === 'repository.change-pr.v1' ||
+                  execution.capabilityId === null
+                ? dependencies.githubActionsExecutor
+                : undefined;
         if (!executor || now().getTime() >= deadline) continue;
         let state: Awaited<
           ReturnType<GitHubActionsExecutor['getStatus']>

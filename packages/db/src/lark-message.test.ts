@@ -56,6 +56,7 @@ test('returns the existing invocation for a repeated Lark event', async () => {
       chatId: 'chat-1',
       senderOpenId: 'ou-user',
       chatType: 'P2P',
+      kind: 'CHAT',
       id: 'message-1',
       invocationId: 'invocation-1',
       invocation: {
@@ -93,6 +94,8 @@ test('returns the existing invocation for a repeated Lark event', async () => {
   ).resolves.toEqual({
     invocationId: 'invocation-1',
     larkMessageId: 'message-1',
+    kind: 'CHAT',
+    jobId: undefined,
     created: false,
   });
   expect(invocation.create).toHaveBeenCalledTimes(1);

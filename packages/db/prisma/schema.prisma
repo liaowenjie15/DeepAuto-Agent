@@ -53,6 +53,15 @@ enum LarkMessageKind {
   REPOSITORY_ANALYSIS
   ATTACHMENT
   ARTIFACT_CONTROL
+  CODEX_FEISHU_QA
+}
+
+enum LarkCodexCardStage {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+  TIMED_OUT
 }
 
 enum LarkToolOperationState {
@@ -490,6 +499,10 @@ model LarkMessage {
   finalReply         LarkDeliveryState @default(PENDING)
   finalReplyAt       DateTime?
   finalReplyMessageId String?
+  codexCardDelivery  LarkDeliveryState @default(SKIPPED)
+  codexCardStage     LarkCodexCardStage?
+  codexCardMessageId String?
+  codexCardClaimedAt DateTime?
   finalText          String?
   processingState    LarkProcessingState @default(QUEUED)
   processingStartedAt DateTime?
@@ -513,6 +526,7 @@ model LarkMessage {
   @@index([processingState, processingStartedAt])
   @@index([processingState, createdAt])
   @@index([appId, tenantKey, kind, processingState, createdAt])
+  @@index([appId, tenantKey, kind, codexCardDelivery, createdAt], map: "LarkMessage_codex_card_delivery_idx")
   @@index([progressScannedAt, id])
 }
 

@@ -1,22 +1,33 @@
 import {
+  codexFeishuCapabilityId,
+  codexFeishuPilotTextSchema,
+} from '@deepauto/contracts';
+import {
   analysisAAD,
   type ConversationConfiguration,
+  claimLarkCodexCard,
   claimLarkDelivery,
   claimNextLarkMessage,
   claimRepositoryAnalysisReceipt,
+  finishLarkCodexCard,
   finishLarkDelivery,
   finishLarkProcessing,
   finishRepositoryAnalysisReceipt,
+  type LarkCodexCardStage,
+  larkCodexMessageWhere,
+  listPendingLarkCodexCards,
+  markStaleLarkCodexCardsUnknown,
   markStaleLarkDeliveriesUnknown,
   markStaleLarkMessagesUnknown,
   type PrismaClient,
+  terminalLarkCodexJobs,
 } from '@deepauto/db';
 import { createFeishuClient, type FeishuClient } from '@deepauto/lark';
 import {
   type LarkChatConfiguration,
   runLarkChatAgent,
 } from './lark-chat-agent';
-import { selectLarkReaction } from './lark-reaction';
+import { selectCodexFeishuReaction, selectLarkReaction } from './lark-reaction';
 
 export type LarkChatRuntime = { close(): Promise<void> };
 type LarkDeliveryConfiguration = {
@@ -63,13 +74,13 @@ const defaultDependencies: LarkChatRuntimeDependencies = {
   runLarkChatAgent,
 };
 
-function waitForAcknowledgement(attempt: Promise<void>): Promise<boolean> {
+function waitForLarkDelivery<T>(attempt: Promise<T>): Promise<T | undefined> {
   return new Promise((resolve, reject) => {
-    const deadline = setTimeout(() => resolve(false), 3_000);
+    const deadline = setTimeout(() => resolve(undefined), 3_000);
     void attempt.then(
-      () => {
+      (value) => {
         clearTimeout(deadline);
-        resolve(true);
+        resolve(value);
       },
       (error: unknown) => {
         clearTimeout(deadline);
@@ -78,6 +89,31 @@ function waitForAcknowledgement(attempt: Promise<void>): Promise<boolean> {
     );
   });
 }
+
+async function waitForAcknowledgement(
+  attempt: Promise<void>,
+): Promise<boolean> {
+  return Boolean(await waitForLarkDelivery(attempt.then(() => true)));
+}
+
+const codexCards = {
+  QUEUED: { title: '已排队', text: '等待 Codex Runner 领取。', status: 'info' },
+  RUNNING: {
+    title: '运行中',
+    text: 'Codex Runner 已领取任务。',
+    status: 'info',
+  },
+  COMPLETED: { title: '完成', text: '回答将发回此会话。', status: 'success' },
+  FAILED: { title: '失败', text: '本次 Codex 问答未能完成。', status: 'error' },
+  TIMED_OUT: {
+    title: '超时',
+    text: '等待 Codex 执行结果超时。',
+    status: 'warning',
+  },
+} as const satisfies Record<
+  LarkCodexCardStage,
+  Parameters<FeishuClient['replyStatusCard']>[1]
+>;
 
 export function larkChatFailureCategory(
   error: unknown,
@@ -104,6 +140,7 @@ export function startLarkChatRuntime(
   configuration: (LarkChatConfiguration | LarkDeliveryConfiguration) & {
     repository: string;
     reactionPilotChatId?: string;
+    codexReceipts?: { reactionApiKey?: string };
   },
   preparedClient?: FeishuClient,
   dependencies: LarkChatRuntimeDependencies = defaultDependencies,
@@ -114,6 +151,8 @@ export function startLarkChatRuntime(
   let active: Promise<void> | undefined;
   let queuedActive: Promise<void> | undefined;
   const reactionPilotChatId = configuration.reactionPilotChatId;
+  const codexReceipts = configuration.codexReceipts;
+  const codexWhere = larkCodexMessageWhere(configuration);
   const acknowledgements = new Map<string, Promise<void>>();
 
   function replyContext(workspaceId: string, invocationId: string): string {
@@ -200,11 +239,15 @@ export function startLarkChatRuntime(
     if (!anchor) return;
     let replyMessageId: string | undefined;
     try {
-      replyMessageId = await client.reply(
+      const reply = client.reply(
         anchor,
         text.slice(0, 3_500),
         `lark-final:${invocationId}`,
       );
+      replyMessageId =
+        message.kind === 'CODEX_FEISHU_QA'
+          ? await waitForLarkDelivery(reply)
+          : await reply;
     } finally {
       await dependencies.finishLarkDelivery(prisma, {
         workspaceId,
@@ -249,6 +292,7 @@ export function startLarkChatRuntime(
       },
     });
     if (!message) return;
+    const isFeishuCodex = message.kind === 'CODEX_FEISHU_QA';
     const useDynamicReaction =
       !!reactionPilotChatId &&
       message.chatType === 'GROUP' &&
@@ -273,15 +317,22 @@ export function startLarkChatRuntime(
     if (!anchor) return;
     let sent = false;
     try {
-      if (useDynamicReaction) {
+      if (useDynamicReaction || isFeishuCodex) {
         const invocation = await prisma.invocation.findFirst({
           where: { id: invocationId, workspaceId, actorId: member.id },
           select: { instruction: true },
         });
         if (!invocation) return;
-        sent = await waitForAcknowledgement(
-          client.react(anchor, selectLarkReaction(invocation.instruction)),
-        );
+        const pilotText = isFeishuCodex
+          ? codexFeishuPilotTextSchema.safeParse(invocation.instruction)
+          : undefined;
+        const emoji = pilotText?.success
+          ? await selectCodexFeishuReaction(
+              pilotText.data,
+              codexReceipts?.reactionApiKey,
+            )
+          : selectLarkReaction(invocation.instruction);
+        sent = await waitForAcknowledgement(client.react(anchor, emoji));
       } else {
         await client.react(anchor);
         sent = true;
@@ -342,6 +393,182 @@ export function startLarkChatRuntime(
     for (const message of messages) {
       await acknowledge(message.invocationId, message.invocation.workspaceId);
     }
+  }
+
+  async function canDeliverCodexReceipt(
+    message: {
+      id: string;
+      chatType: 'GROUP' | 'P2P';
+      chatId: string;
+      senderOpenId: string;
+      invocation: { actorId: string };
+    },
+    kind: 'acknowledgement' | 'finalReply' | 'codexCardDelivery',
+  ): Promise<boolean> {
+    const member = await prisma.workspaceMember.findFirst({
+      where: {
+        id: message.invocation.actorId,
+        workspaceId: configuration.workspaceId,
+        larkOpenId: message.senderOpenId,
+        active: true,
+      },
+      select: { id: true },
+    });
+    if (
+      member &&
+      (message.chatType === 'P2P' ||
+        configuration.allowedGroupChatIds?.includes(message.chatId))
+    )
+      return true;
+    await prisma.larkMessage.updateMany({
+      where: {
+        ...codexWhere,
+        id: message.id,
+        [kind]:
+          kind === 'codexCardDelivery'
+            ? { in: ['PENDING', 'SENT'] }
+            : 'PENDING',
+      },
+      data: { [kind]: 'SKIPPED' },
+    });
+    return false;
+  }
+
+  async function processCodexAcknowledgements(): Promise<void> {
+    const messages = await prisma.larkMessage.findMany({
+      where: { ...codexWhere, acknowledgement: 'PENDING' },
+      orderBy: { ingressSequence: 'asc' },
+      take: 20,
+      select: {
+        id: true,
+        invocationId: true,
+        chatId: true,
+        chatType: true,
+        senderOpenId: true,
+        invocation: { select: { actorId: true } },
+      },
+    });
+    await Promise.allSettled(
+      messages.map(async (message) => {
+        if (await canDeliverCodexReceipt(message, 'acknowledgement'))
+          await acknowledge(message.invocationId, configuration.workspaceId);
+      }),
+    );
+  }
+
+  async function processCodexCards(): Promise<void> {
+    const messages = await listPendingLarkCodexCards(prisma, configuration);
+    await Promise.allSettled(
+      messages.map(async (message) => {
+        const job = message.invocation.job;
+        if (
+          !job ||
+          !(await canDeliverCodexReceipt(message, 'codexCardDelivery'))
+        )
+          return;
+        const status = job.attempts[0]?.execution?.status;
+        const stage: LarkCodexCardStage =
+          message.codexCardDelivery === 'PENDING'
+            ? 'QUEUED'
+            : job.status === 'COMPLETED'
+              ? 'COMPLETED'
+              : status === 'TIMED_OUT'
+                ? 'TIMED_OUT'
+                : job.status === 'FAILED' || job.status === 'CANCELLED'
+                  ? 'FAILED'
+                  : 'RUNNING';
+        const claimedAt = await claimLarkCodexCard(
+          prisma,
+          configuration,
+          message,
+        );
+        if (!claimedAt) return;
+        let messageId: string | undefined;
+        try {
+          const card = codexCards[stage];
+          const existing = message.codexCardMessageId;
+          const send = existing
+            ? client
+                .updateStatusCard({ ...message, messageId: existing }, card)
+                .then(() => existing)
+            : client.replyStatusCard(
+                message,
+                card,
+                `lark-codex-card:${message.invocationId}`,
+              );
+          messageId = await waitForLarkDelivery(send);
+        } finally {
+          await finishLarkCodexCard(prisma, configuration, {
+            id: message.id,
+            claimedAt,
+            stage,
+            messageId,
+          });
+        }
+      }),
+    );
+  }
+
+  async function processCodexFinals(): Promise<void> {
+    const messages = await prisma.larkMessage.findMany({
+      where: {
+        ...codexWhere,
+        finalReply: 'PENDING',
+        invocation: {
+          ...codexWhere.invocation,
+          job: { is: terminalLarkCodexJobs() },
+        },
+      },
+      orderBy: { ingressSequence: 'asc' },
+      take: 20,
+      select: {
+        id: true,
+        invocationId: true,
+        chatId: true,
+        chatType: true,
+        senderOpenId: true,
+        invocation: {
+          select: {
+            actorId: true,
+            job: {
+              select: {
+                attempts: {
+                  orderBy: { number: 'desc' },
+                  take: 1,
+                  select: {
+                    execution: {
+                      select: {
+                        capabilityId: true,
+                        status: true,
+                        answerText: true,
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    await Promise.allSettled(
+      messages.map(async (message) => {
+        if (!(await canDeliverCodexReceipt(message, 'finalReply'))) return;
+        const execution = message.invocation.job?.attempts[0]?.execution;
+        const text =
+          execution?.status === 'COMPLETED' &&
+          execution.capabilityId === codexFeishuCapabilityId
+            ? execution.answerText
+            : execution?.status === 'TIMED_OUT'
+              ? '本次 Codex 问答超时。'
+              : '本次 Codex 问答未能完成。';
+        await deliver(
+          message.invocationId,
+          configuration.workspaceId,
+          text ?? '本次问答未收到可交付的回答。',
+        );
+      }),
+    );
   }
 
   async function processQueued(): Promise<void> {
@@ -713,6 +940,44 @@ export function startLarkChatRuntime(
     void tick().catch(() => undefined);
     void tickQueued();
   }, 1_000);
+  function startReceiptPump(
+    process: () => Promise<void>,
+    intervalMilliseconds = 1_000,
+  ) {
+    let inFlight: Promise<void> | undefined;
+    const poll = () => {
+      if (stopped || inFlight) return;
+      inFlight = process()
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight = undefined;
+        });
+    };
+    const interval = setInterval(poll, intervalMilliseconds);
+    poll();
+    return async () => {
+      clearInterval(interval);
+      await inFlight;
+    };
+  }
+  const stopCodexPumps = codexReceipts
+    ? [
+        startReceiptPump(processCodexAcknowledgements),
+        startReceiptPump(processCodexCards),
+        startReceiptPump(processCodexFinals),
+        startReceiptPump(async () => {
+          const before = new Date(Date.now() - 10 * 60_000);
+          await Promise.all([
+            dependencies.markStaleLarkDeliveriesUnknown(prisma, {
+              ...configuration,
+              before,
+              kind: { in: ['CODEX_FEISHU_QA'] },
+            }),
+            markStaleLarkCodexCardsUnknown(prisma, configuration, before),
+          ]);
+        }, 60_000),
+      ]
+    : [];
   async function tickQueued(): Promise<void> {
     if (stopped || queuedActive) return;
     queuedActive = processQueued();
@@ -728,6 +993,7 @@ export function startLarkChatRuntime(
     async close() {
       stopped = true;
       clearInterval(timer);
+      await Promise.all(stopCodexPumps.map((stop) => stop()));
       await active;
       await queuedActive;
       client.close();

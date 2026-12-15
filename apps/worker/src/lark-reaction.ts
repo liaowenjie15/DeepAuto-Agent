@@ -1,4 +1,69 @@
 import type { LarkReactionEmoji } from '@deepauto/lark';
+import { z } from 'zod';
+
+const supportedReactions = [
+  'OK',
+  'OnIt',
+  'THANKS',
+  'WAVE',
+  'THINKING',
+  'THUMBSUP',
+  'PARTY',
+  'LAUGH',
+  'HUG',
+] as const satisfies readonly LarkReactionEmoji[];
+const modelReaction = z.enum(supportedReactions);
+const deepSeekResponse = z.object({
+  choices: z
+    .array(
+      z.object({
+        message: z.object({ content: z.string().trim().pipe(modelReaction) }),
+      }),
+    )
+    .min(1),
+});
+
+export async function selectCodexFeishuReaction(
+  instruction: string,
+  apiKey?: string,
+): Promise<LarkReactionEmoji> {
+  if (!apiKey) return selectLarkReaction(instruction);
+  const signal = AbortSignal.timeout(1_500);
+  try {
+    const response = await fetch('https://api.deepseek.com/chat/completions', {
+      method: 'POST',
+      redirect: 'error',
+      signal,
+      headers: {
+        authorization: `Bearer ${apiKey}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'deepseek-flash',
+        thinking: { type: 'disabled' },
+        max_tokens: 16,
+        messages: [
+          {
+            role: 'system',
+            content: `Classify the message. Return exactly one of: ${supportedReactions.join(', ')}.`,
+          },
+          { role: 'user', content: instruction },
+        ],
+      }),
+    });
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      return selectLarkReaction(instruction);
+    }
+    const result = deepSeekResponse.safeParse(await response.json());
+    if (result.success && !signal.aborted) {
+      return result.data.choices[0]!.message.content;
+    }
+  } catch {
+    // The existing local selector handles timeouts and provider errors.
+  }
+  return selectLarkReaction(instruction);
+}
 
 export function selectLarkReaction(instruction: string): LarkReactionEmoji {
   const text = instruction.trim();

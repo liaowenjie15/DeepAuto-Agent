@@ -64,32 +64,39 @@ export async function beginJobAttempt(
   prisma: PrismaClient,
   jobId: string,
 ): Promise<JobAttempt | null> {
-  return prisma.$transaction(async (transaction) => {
-    const claimed = await transaction.job.updateMany({
-      where: {
-        id: jobId,
-        status: JobStatus.QUEUED,
-        cancelledAt: null,
-      },
-      data: {
-        status: JobStatus.RUNNING,
-        currentAttemptNumber: { increment: 1 },
-      },
-    });
+  return prisma.$transaction((transaction) =>
+    beginJobAttemptInTransaction(transaction, jobId),
+  );
+}
 
-    if (claimed.count === 0) return null;
+export async function beginJobAttemptInTransaction(
+  transaction: Prisma.TransactionClient,
+  jobId: string,
+): Promise<JobAttempt | null> {
+  const claimed = await transaction.job.updateMany({
+    where: {
+      id: jobId,
+      status: JobStatus.QUEUED,
+      cancelledAt: null,
+    },
+    data: {
+      status: JobStatus.RUNNING,
+      currentAttemptNumber: { increment: 1 },
+    },
+  });
 
-    const job = await transaction.job.findUniqueOrThrow({
-      where: { id: jobId },
-      select: { currentAttemptNumber: true },
-    });
+  if (claimed.count === 0) return null;
 
-    return transaction.jobAttempt.create({
-      data: {
-        jobId,
-        number: job.currentAttemptNumber,
-      },
-    });
+  const job = await transaction.job.findUniqueOrThrow({
+    where: { id: jobId },
+    select: { currentAttemptNumber: true },
+  });
+
+  return transaction.jobAttempt.create({
+    data: {
+      jobId,
+      number: job.currentAttemptNumber,
+    },
   });
 }
 
