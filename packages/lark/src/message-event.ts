@@ -35,9 +35,8 @@ const sdkMessageEventSchema = z.object({
   }),
 });
 
-const textContentSchema = z.object({
-  text: z.string().trim().min(1).max(16_000),
-});
+const instructionSchema = z.string().trim().min(1).max(16_000);
+const textContentSchema = z.object({ text: z.string() });
 
 const postElementSchema = z.object({
   tag: z.string().trim().min(1),
@@ -86,25 +85,6 @@ function reject(
 ): null {
   observer?.(reason);
   return null;
-}
-
-function instructionFromContent(
-  messageType: 'text' | 'post',
-  content: unknown,
-): string | null {
-  if (messageType === 'text') {
-    const text = textContentSchema.safeParse(content);
-    return text.success ? text.data.text : null;
-  }
-  const post = postContentSchema.safeParse(content);
-  if (!post.success) return null;
-  const parts = Object.values(post.data).flatMap((locale) =>
-    locale.content.flatMap((line) =>
-      line.flatMap((element) => [element.text, element.href].filter(Boolean)),
-    ),
-  );
-  const text = textContentSchema.safeParse({ text: parts.join(' ') });
-  return text.success ? text.data.text : null;
 }
 
 export function parseLarkSdkMessage(
@@ -159,28 +139,33 @@ export function parseLarkSdkMessage(
     );
     if (!attachment.success) return reject(onRejected, 'invalid_content');
     attachments = [attachment.data];
+  } else if (message.message_type === 'text') {
+    const payload = textContentSchema.safeParse(content);
+    if (!payload.success) return reject(onRejected, 'invalid_content');
+    const text = instructionSchema.safeParse(payload.data.text);
+    if (!text.success) return reject(onRejected, 'invalid_content');
+    plainText = payload.data.text;
+    instruction = text.data;
   } else {
-    instruction = instructionFromContent(message.message_type, content);
-    if (message.message_type === 'text' && instruction) {
-      // The existing normalizer trims messages. Retain the original text for
-      // the pilot's exact match and strip only a recognized leading bot mention.
-      plainText = (content as { text: string }).text;
-    }
-    if (message.message_type === 'post') {
-      const post = postContentSchema.safeParse(content);
-      if (!post.success) return reject(onRejected, 'invalid_content');
-      // Locale variants describe the same message. Require one unambiguous
-      // representation instead of mixing attachment identity across locales.
-      const locales = Object.values(post.data);
-      if (locales.length !== 1) return reject(onRejected, 'invalid_content');
-      attachments = locales[0]!.content.flatMap((line) =>
-        line.flatMap((element) =>
-          element.tag === 'img' && element.image_key
-            ? [{ kind: 'image' as const, resourceKey: element.image_key }]
-            : [],
-        ),
-      );
-    }
+    const post = postContentSchema.safeParse(content);
+    if (!post.success) return reject(onRejected, 'invalid_content');
+    // Locale variants describe the same message. Require one unambiguous
+    // representation instead of mixing attachment identity across locales.
+    const [locale, ...additionalLocales] = Object.values(post.data);
+    if (!locale || additionalLocales.length)
+      return reject(onRejected, 'invalid_content');
+    const parts = locale.content.flatMap((line) =>
+      line.flatMap((element) => [element.text, element.href].filter(Boolean)),
+    );
+    const text = instructionSchema.safeParse(parts.join(' '));
+    if (text.success) instruction = text.data;
+    attachments = locale.content.flatMap((line) =>
+      line.flatMap((element) =>
+        element.tag === 'img' && element.image_key
+          ? [{ kind: 'image' as const, resourceKey: element.image_key }]
+          : [],
+      ),
+    );
   }
   if (!z.array(inboundAttachmentReferenceSchema).safeParse(attachments).success)
     return reject(onRejected, 'invalid_content');
