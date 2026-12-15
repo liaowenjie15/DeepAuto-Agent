@@ -2,6 +2,8 @@ import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
 import {
   attachmentPolicySchema,
+  codexFeishuCapabilityId,
+  codexFeishuWorkflow,
   codexSmokeCapabilityId,
   codexSmokeRepository,
   codexSmokeRepositoryId,
@@ -73,6 +75,7 @@ const workerConfigurationSchema = z.object({
   ),
   DEEPAUTO_WORKER_ID: optionalText,
   DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID: optionalText,
+  DEEPAUTO_CODEX_FEISHU_GATEWAY_URL: optionalText,
   LARK_APP_ID: optionalText,
   LARK_APP_SECRET: optionalText,
   LARK_TENANT_KEY: optionalText,
@@ -137,6 +140,7 @@ const workerConfigurationSchema = z.object({
   DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL: optionalText,
   DEEPAUTO_CODEX_UPSTREAM_API_KEY: optionalText,
   DEEPAUTO_CODEX_MODEL: optionalText,
+  LARK_REACTION_DEEPSEEK_API_KEY: optionalText,
 });
 
 export type WorkerConfiguration = z.infer<typeof workerConfigurationSchema>;
@@ -173,6 +177,11 @@ export function parseWorkerConfiguration(
   if (larkFields.some(Boolean) && !larkFields.every(Boolean)) {
     throw new Error('Worker Lark configuration is incomplete');
   }
+  if (
+    parsed.data.DEEPAUTO_CODEX_FEISHU_GATEWAY_URL &&
+    !larkFields.every(Boolean)
+  )
+    throw new Error('Worker Feishu Codex receipt configuration is incomplete');
   const chatFields = [
     parsed.data.LARK_OAUTH_REDIRECT_URI,
     parsed.data.DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL,
@@ -360,11 +369,12 @@ export function startWorkerRuntime(
     dependencies.prisma ?? createPrismaClient(configuration.DATABASE_URL);
   const redis =
     dependencies.redis ?? createRedisConnection(configuration.REDIS_URL);
-  const controller = createGitHubAppWorkflowController({
+  const githubAppCredentials = {
     appId: configuration.GITHUB_APP_ID,
     installationId: configuration.GITHUB_APP_INSTALLATION_ID,
     privateKey: configuration.GITHUB_APP_PRIVATE_KEY,
-  });
+  };
+  const controller = createGitHubAppWorkflowController(githubAppCredentials);
   const executor = new GitHubActionsExecutor(
     {
       repository: configuration.DEEPAUTO_GITHUB_REPOSITORY,
@@ -391,6 +401,23 @@ export function startWorkerRuntime(
     controller,
     codexSmokeCapabilityId,
   );
+  const feishuCodexExecutor = new GitHubActionsExecutor(
+    {
+      repository: codexSmokeRepository,
+      repositoryId: codexSmokeRepositoryId,
+      workflow: codexFeishuWorkflow,
+      workflowRef: 'main',
+    },
+    createGitHubAppWorkflowController(githubAppCredentials, {
+      fetch: (input, init) =>
+        fetch(input, {
+          ...init,
+          redirect: 'error',
+          signal: AbortSignal.timeout(15_000),
+        }),
+    }),
+    codexFeishuCapabilityId,
+  );
   const workerId =
     dependencies.workerId ??
     configuration.DEEPAUTO_WORKER_ID ??
@@ -407,6 +434,7 @@ export function startWorkerRuntime(
       githubActionsExecutor: executor,
       analysisExecutor,
       smokeExecutor,
+      feishuCodexExecutor,
       smokeWorkspaceId: configuration.DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID,
       analysisEnabled:
         configuration.LARK_REPOSITORY_ANALYSIS_ENABLED === 'true',
@@ -415,6 +443,7 @@ export function startWorkerRuntime(
             appId: larkBaseConfiguration.appId,
             tenantKey: larkBaseConfiguration.tenantKey,
             workspaceId: larkBaseConfiguration.workspaceId,
+            allowedGroupChatIds: larkBaseConfiguration.allowedGroupChatIds,
           }
         : undefined,
     },
@@ -430,6 +459,8 @@ export function startWorkerRuntime(
         return analysisExecutor;
       case codexSmokeCapabilityId:
         return smokeExecutor;
+      case codexFeishuCapabilityId:
+        return feishuCodexExecutor;
       case null:
       case 'repository.change-pr.v1':
         return executor;
@@ -479,6 +510,9 @@ export function startWorkerRuntime(
             configuration.LARK_DYNAMIC_REACTIONS_ENABLED === 'true'
               ? configuration.LARK_BASE_CLI_CHAT_ID
               : undefined,
+          codexReceipts: configuration.DEEPAUTO_CODEX_FEISHU_GATEWAY_URL
+            ? { reactionApiKey: configuration.LARK_REACTION_DEEPSEEK_API_KEY }
+            : undefined,
         },
         larkClient,
       )

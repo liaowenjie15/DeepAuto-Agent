@@ -1,4 +1,7 @@
-import { codexSmokeCapabilityId } from '@deepauto/contracts';
+import {
+  codexFeishuCapabilityId,
+  codexSmokeCapabilityId,
+} from '@deepauto/contracts';
 import {
   AttemptStatus,
   ExecutionCancellationRequestStatus,
@@ -333,7 +336,8 @@ export async function recordExternalExecutionTerminalStatus(
     });
     if (
       !execution ||
-      (execution.capabilityId === codexSmokeCapabilityId &&
+      ((execution.capabilityId === codexSmokeCapabilityId ||
+        execution.capabilityId === codexFeishuCapabilityId) &&
         input.status === ExecutionStatus.COMPLETED)
     )
       return false;

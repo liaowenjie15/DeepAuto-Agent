@@ -12,6 +12,7 @@ import { isSafeExecutionSummary } from './execution-summary-safety';
 export * from './attachments';
 export * from './capability-registry';
 export * from './code-task-validation';
+export * from './codex-feishu';
 export * from './codex-smoke';
 export * from './conversation-context';
 export * from './execution-progress';

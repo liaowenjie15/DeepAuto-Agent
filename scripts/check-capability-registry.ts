@@ -55,7 +55,8 @@ for (const capability of capabilities) {
           join(root, '.github/scripts/repository-analysis-runner.mjs'),
           'utf8',
         ).includes("'--network', 'none', '--read-only'")
-      : capability.id === 'codex.smoke.v1'
+      : capability.id === 'codex.smoke.v1' ||
+          capability.id === 'codex.feishu-qa.v1'
         ? !workflow.includes("'exec', '--ephemeral', '--sandbox', 'read-only'")
         : !workflow.includes(
             `codex exec --ephemeral --sandbox ${capability.sandbox}`,

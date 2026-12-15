@@ -48,10 +48,12 @@ function terminalStatusForExecutorState(
   | typeof ExecutionStatus.COMPLETED
   | typeof ExecutionStatus.FAILED
   | typeof ExecutionStatus.CANCELLED
+  | typeof ExecutionStatus.TIMED_OUT
   | undefined {
   if (state === 'completed') return ExecutionStatus.COMPLETED;
   if (state === 'failed') return ExecutionStatus.FAILED;
   if (state === 'cancelled') return ExecutionStatus.CANCELLED;
+  if (state === 'timed_out') return ExecutionStatus.TIMED_OUT;
   return undefined;
 }
 

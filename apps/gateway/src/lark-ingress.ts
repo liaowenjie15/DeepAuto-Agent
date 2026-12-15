@@ -5,6 +5,7 @@ import {
   createOrGetGitHubAutomationRequest,
   createOrGetLarkMessage,
   getActiveGitHubIdentityBinding,
+  isLarkRepositoryAnalysisInstruction,
 } from '@deepauto/db';
 import type {
   GitHubOAuthProvider,
@@ -31,6 +32,11 @@ export type LarkIngressConfiguration = {
   repositoryAnalysisEnabled?: boolean;
   attachmentsEnabled?: boolean;
   attachmentCipher?: import('@deepauto/db').LarkTokenCipher;
+  codexPilot?: {
+    memberId: string;
+    groupChatId: string;
+    texts: readonly string[];
+  };
   githubAutomation?: {
     repository: string;
     repositoryId: string;
@@ -115,16 +121,37 @@ export function createLarkIngress(
     const automation = configuration.githubAutomation;
     if (!automation || !authorized) return false;
 
-    // First-phase automation has no P2P path. Do not turn unrelated direct
-    // chats into automation requests, but never accept a GitHub target there.
-    if (message.chatType !== 'group') {
-      if (/github\.com/iu.test(authorized.instruction)) {
-        reportRejected('automation_not_group');
-        return true;
-      }
+    const direct = message.chatType === 'p2p';
+    if (
+      direct
+        ? !/github\.com/iu.test(authorized.instruction)
+        : !isGitHubAutomationRequest(authorized.instruction)
+    )
       return false;
+
+    // Commit the legacy route before its first externally visible receipt.
+    // A concurrent or repeated event cannot fall through from Codex to GitHub.
+    const route = {
+      authorized,
+      anchor: message.anchor,
+      senderOpenId: message.senderOpenId,
+      chatType: message.chatType,
+      conversationEnabled: false,
+    };
+    try {
+      const persisted = await dependencies.createOrGetLarkMessage(prisma, {
+        ...route,
+        githubAutomation: 'reserve',
+      });
+      if (persisted.kind !== 'GITHUB_AUTOMATION') return true;
+    } catch {
+      reportRejected('automation_route_unavailable');
+      return true;
     }
-    if (!isGitHubAutomationRequest(authorized.instruction)) return false;
+    if (direct) {
+      reportRejected('automation_not_group');
+      return true;
+    }
 
     const target = dependencies.parseGitHubAutomationTarget(
       authorized.instruction,
@@ -209,13 +236,10 @@ export function createLarkIngress(
 
     try {
       const persisted = await dependencies.createOrGetLarkMessage(prisma, {
-        authorized,
-        anchor: message.anchor,
-        senderOpenId: message.senderOpenId,
-        chatType: message.chatType,
-        conversationEnabled: false,
-        githubAutomation: true,
+        ...route,
+        githubAutomation: 'authorized',
       });
+      if (persisted.kind !== 'GITHUB_AUTOMATION') return true;
       const request = await dependencies.createOrGetGitHubAutomationRequest(
         prisma,
         {
@@ -296,6 +320,30 @@ export function createLarkIngress(
     if (attachmentRequest && !configuration.attachmentsEnabled) return;
 
     const command = parseLarkTaskControlCommand(authorized.instruction);
+    const pilot = configuration.codexPilot;
+    const plainText = message.plainText;
+    if (
+      pilot &&
+      !attachmentRequest &&
+      !command &&
+      !isLarkRepositoryAnalysisInstruction(authorized.instruction) &&
+      authorized.workspaceId === configuration.workspaceId &&
+      authorized.actorId === pilot.memberId &&
+      (message.chatType === 'p2p' ||
+        message.anchor.chatId === pilot.groupChatId) &&
+      plainText !== undefined &&
+      authorized.instruction === plainText &&
+      pilot.texts.includes(plainText)
+    ) {
+      await dependencies.createOrGetLarkMessage(prisma, {
+        authorized,
+        anchor: message.anchor,
+        senderOpenId: message.senderOpenId,
+        chatType: message.chatType,
+        codexFeishu: { idempotencyKey: message.invocation.idempotencyKey },
+      });
+      return;
+    }
     if (configuration.taskControlEnabled === false && command) return;
     if (
       configuration.conversationEnabled === false &&

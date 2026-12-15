@@ -65,6 +65,7 @@ export type ParsedLarkMessage = {
   anchor: LarkMessageAnchor;
   chatType: 'p2p' | 'group';
   senderOpenId: string;
+  plainText?: string;
   attachments?: InboundAttachmentReference[];
 };
 
@@ -137,6 +138,8 @@ export function parseLarkSdkMessage(
   }
   let attachments: InboundAttachmentReference[] = [];
   let instruction: string | null = null;
+  let plainText: string | undefined;
+  let strippedBotMention = false;
   if (message.message_type === 'image' || message.message_type === 'file') {
     const reference =
       message.message_type === 'image'
@@ -158,6 +161,11 @@ export function parseLarkSdkMessage(
     attachments = [attachment.data];
   } else {
     instruction = instructionFromContent(message.message_type, content);
+    if (message.message_type === 'text' && instruction) {
+      // The existing normalizer trims messages. Retain the original text for
+      // the pilot's exact match and strip only a recognized leading bot mention.
+      plainText = (content as { text: string }).text;
+    }
     if (message.message_type === 'post') {
       const post = postContentSchema.safeParse(content);
       if (!post.success) return reject(onRejected, 'invalid_content');
@@ -197,6 +205,10 @@ export function parseLarkSdkMessage(
       )
     ) {
       instruction = instruction.slice(leadingMention.length).trimStart();
+      if (plainText?.startsWith(leadingMention)) {
+        plainText = plainText.slice(leadingMention.length).trimStart();
+        strippedBotMention = true;
+      }
     }
   }
   if (!instruction && attachments.length)
@@ -235,6 +247,7 @@ export function parseLarkSdkMessage(
     attachments: attachments.length ? attachments : undefined,
     chatType: message.chat_type,
     senderOpenId: sender.sender_id.open_id,
+    ...(message.chat_type === 'p2p' || strippedBotMention ? { plainText } : {}),
     anchor: {
       appId: input.appId,
       tenantKey,

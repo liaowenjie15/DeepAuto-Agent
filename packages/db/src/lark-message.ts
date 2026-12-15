@@ -1,9 +1,21 @@
+import { createHash } from 'node:crypto';
 import {
+  codexFeishuCapabilityId,
+  codexFeishuPilotTextSchema,
+  codexSmokeRepositoryId,
+  createExecutionCapabilitySnapshot,
   type InboundAttachmentReference,
   inboundAttachmentReferenceSchema,
+  resolveExecutionCapability,
 } from '@deepauto/contracts';
 import type { AuthorizedInvocation } from './authorization';
-import type { PrismaClient } from './generated/prisma/client';
+import type {
+  LarkCodexCardStage,
+  LarkMessageKind,
+  Prisma,
+  PrismaClient,
+} from './generated/prisma/client';
+import { enqueueInvocationJob, invocationJobData } from './invocation-service';
 import { parseLarkTaskControlCommand } from './lark-task-control-command';
 import type { LarkTokenCipher } from './lark-token-cipher';
 
@@ -15,6 +27,193 @@ type LarkAnchor = {
 };
 
 const githubAutomationGroupContext = 'GITHUB_AUTOMATION_GROUP';
+const githubAutomationRoutePrefix = 'GITHUB_AUTOMATION_ROUTE:';
+type LarkScope = { appId: string; tenantKey: string; workspaceId: string };
+
+type PersistedLarkMessage = {
+  invocationId: string;
+  larkMessageId: string;
+  kind: LarkMessageKind;
+  jobId?: string;
+  created: boolean;
+};
+
+export function isLarkRepositoryAnalysisInstruction(
+  instruction: string,
+): boolean {
+  return /^(?:\/analy[sz]e|\/analysis|分析仓库|分析代码)(?:\s|$)|^PR编号|^最近.*PR/i.test(
+    instruction.trim(),
+  );
+}
+
+const codexJobWhere = { capabilityId: codexFeishuCapabilityId } as const;
+const terminalJobStatuses = ['COMPLETED', 'FAILED', 'CANCELLED'] as const;
+
+export function larkCodexMessageWhere(scope: LarkScope) {
+  return {
+    appId: scope.appId,
+    tenantKey: scope.tenantKey,
+    kind: 'CODEX_FEISHU_QA',
+    invocation: {
+      source: 'FEISHU',
+      workspaceId: scope.workspaceId,
+      repositoryId: codexSmokeRepositoryId,
+      job: { is: codexJobWhere },
+    },
+  } satisfies Prisma.LarkMessageWhereInput;
+}
+
+export function terminalLarkCodexJobs() {
+  return { ...codexJobWhere, status: { in: [...terminalJobStatuses] } };
+}
+
+export async function listPendingLarkCodexCards(
+  prisma: PrismaClient,
+  scope: LarkScope,
+) {
+  const where = larkCodexMessageWhere(scope);
+  return prisma.larkMessage.findMany({
+    where: {
+      ...where,
+      OR: [
+        { codexCardDelivery: 'PENDING' },
+        {
+          codexCardDelivery: 'SENT',
+          codexCardStage: 'QUEUED',
+          invocation: {
+            ...where.invocation,
+            job: {
+              is: {
+                ...codexJobWhere,
+                status: 'RUNNING',
+                attempts: {
+                  some: {
+                    status: 'RUNNING',
+                    execution: {
+                      is: {
+                        capabilityId: codexFeishuCapabilityId,
+                        status: 'RUNNING',
+                        externalRunId: { not: null },
+                        bootstrapUsedAt: { not: null },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        {
+          codexCardDelivery: 'SENT',
+          codexCardStage: { in: ['QUEUED', 'RUNNING'] },
+          invocation: {
+            ...where.invocation,
+            job: { is: terminalLarkCodexJobs() },
+          },
+        },
+      ],
+    },
+    orderBy: { ingressSequence: 'asc' },
+    take: 20,
+    select: {
+      id: true,
+      invocationId: true,
+      appId: true,
+      tenantKey: true,
+      chatId: true,
+      chatType: true,
+      messageId: true,
+      senderOpenId: true,
+      codexCardStage: true,
+      codexCardMessageId: true,
+      codexCardDelivery: true,
+      invocation: {
+        select: {
+          actorId: true,
+          job: {
+            select: {
+              status: true,
+              attempts: {
+                orderBy: { number: 'desc' },
+                take: 1,
+                select: { execution: { select: { status: true } } },
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+}
+
+export async function claimLarkCodexCard(
+  prisma: PrismaClient,
+  scope: LarkScope,
+  candidate: Pick<
+    Awaited<ReturnType<typeof listPendingLarkCodexCards>>[number],
+    'id' | 'codexCardDelivery' | 'codexCardStage' | 'codexCardMessageId'
+  >,
+): Promise<Date | null> {
+  if (
+    candidate.codexCardDelivery !== 'PENDING' &&
+    candidate.codexCardDelivery !== 'SENT'
+  )
+    return null;
+  const now = new Date();
+  const claimed = await prisma.larkMessage.updateMany({
+    where: {
+      ...larkCodexMessageWhere(scope),
+      id: candidate.id,
+      codexCardDelivery: candidate.codexCardDelivery,
+      codexCardStage: candidate.codexCardStage,
+      codexCardMessageId: candidate.codexCardMessageId,
+    },
+    data: { codexCardDelivery: 'CLAIMED', codexCardClaimedAt: now },
+  });
+  return claimed.count === 1 ? now : null;
+}
+
+export async function finishLarkCodexCard(
+  prisma: PrismaClient,
+  scope: LarkScope,
+  input: {
+    id: string;
+    claimedAt: Date;
+    stage: LarkCodexCardStage;
+    messageId?: string;
+  },
+): Promise<void> {
+  await prisma.larkMessage.updateMany({
+    where: {
+      ...larkCodexMessageWhere(scope),
+      id: input.id,
+      codexCardDelivery: 'CLAIMED',
+      codexCardClaimedAt: input.claimedAt,
+    },
+    data: input.messageId
+      ? {
+          codexCardDelivery: 'SENT',
+          codexCardMessageId: input.messageId,
+          codexCardStage: input.stage,
+        }
+      : { codexCardDelivery: 'UNKNOWN' },
+  });
+}
+
+export async function markStaleLarkCodexCardsUnknown(
+  prisma: PrismaClient,
+  scope: LarkScope,
+  before: Date,
+): Promise<void> {
+  await prisma.larkMessage.updateMany({
+    where: {
+      ...larkCodexMessageWhere(scope),
+      codexCardDelivery: 'CLAIMED',
+      codexCardClaimedAt: { lt: before },
+    },
+    data: { codexCardDelivery: 'UNKNOWN' },
+  });
+}
 
 function isUniqueConstraintError(error: unknown): boolean {
   return (
@@ -34,12 +233,13 @@ export async function createOrGetLarkMessage(
     chatType: 'p2p' | 'group';
     conversationEnabled?: boolean;
     repositoryAnalysisEnabled?: boolean;
-    githubAutomation?: boolean;
+    githubAutomation?: 'reserve' | 'authorized';
     githubAutomationGroup?: boolean;
+    codexFeishu?: { idempotencyKey: string };
     attachments?: readonly InboundAttachmentReference[];
     attachmentCipher?: LarkTokenCipher;
   },
-): Promise<{ invocationId: string; larkMessageId: string; created: boolean }> {
+): Promise<PersistedLarkMessage> {
   if (input.authorized.source !== 'feishu') {
     throw new Error('Lark message requires a Feishu invocation');
   }
@@ -56,14 +256,25 @@ export async function createOrGetLarkMessage(
   const attachmentCommand = /^(?:\/attachment|\/artifact)(?:\s|$)/i.test(
     input.authorized.instruction.trim(),
   );
-  const analysisCommand =
-    /^(?:\/analy[sz]e|\/analysis|分析仓库|分析代码)(?:\s|$)|^PR编号|^最近.*PR/i.test(
-      input.authorized.instruction.trim(),
-    );
+  const analysisCommand = isLarkRepositoryAnalysisInstruction(
+    input.authorized.instruction,
+  );
   const control = parseLarkTaskControlCommand(input.authorized.instruction);
+  const codex = input.codexFeishu;
+  if (
+    codex &&
+    (attachmentReferences.length ||
+      attachmentCommand ||
+      analysisCommand ||
+      control ||
+      !codexFeishuPilotTextSchema.safeParse(input.authorized.instruction)
+        .success)
+  )
+    throw new Error('Feishu Codex message admission is invalid');
   // This is server configuration, never an event-supplied kind. Once a scope
   // has used v1, keep routing it to v1 workers even while the flag is disabled.
   const conversationProtocol =
+    !codex &&
     !control &&
     (input.conversationEnabled === true ||
       (input.conversationEnabled === false &&
@@ -82,28 +293,72 @@ export async function createOrGetLarkMessage(
   // CONVERSATION messages are ineligible for the legacy CHAT PR tool at the DB boundary.
   const restrictLegacyPullRequest =
     input.chatType === 'group' && input.githubAutomationGroup === true;
+  // An OAuth or rejection receipt must not hold the body of an unadmitted
+  // automation request. Bind the reservation to the original text by digest.
+  const automationRoute = input.githubAutomation
+    ? githubAutomationRoutePrefix +
+      createHash('sha256').update(input.authorized.instruction).digest('hex')
+    : undefined;
+  const kind: LarkMessageKind = codex
+    ? 'CODEX_FEISHU_QA'
+    : attachmentReferences.length ||
+        /^\/attachment(?:\s|$)/i.test(input.authorized.instruction.trim())
+      ? 'ATTACHMENT'
+      : attachmentCommand
+        ? 'ARTIFACT_CONTROL'
+        : input.githubAutomation
+          ? 'GITHUB_AUTOMATION'
+          : analysisCommand
+            ? 'REPOSITORY_ANALYSIS'
+            : control
+              ? /^(?:\/plan|\/execute|方案|执行方案)(?:\s|$)/.test(
+                  input.authorized.instruction.trim(),
+                )
+                ? 'PLAN_CONTROL'
+                : 'TASK_CONTROL'
+              : conversationProtocol || restrictLegacyPullRequest
+                ? 'CONVERSATION'
+                : 'CHAT';
   try {
-    const invocation = await prisma.invocation.create({
+    const query = {
       data: {
         source: 'FEISHU',
         workspaceId: input.authorized.workspaceId,
         actorId: input.authorized.actorId,
         conversationKey: input.authorized.conversationKey,
         anchor: 'MESSAGE',
-        instruction: input.authorized.instruction,
+        instruction:
+          input.githubAutomation === 'reserve'
+            ? ''
+            : input.authorized.instruction,
         sourceEventId: input.authorized.sourceEventId,
         receivedAt: new Date(input.authorized.receivedAt),
+        ...(codex
+          ? {
+              repositoryId: codexSmokeRepositoryId,
+              job: {
+                create: invocationJobData(
+                  input.authorized.conversationKey,
+                  codex.idempotencyKey,
+                  createExecutionCapabilitySnapshot(
+                    resolveExecutionCapability(codexFeishuCapabilityId),
+                  ),
+                ),
+              },
+            }
+          : {}),
         larkMessage: {
           create: {
             ...input.anchor,
             senderOpenId: input.senderOpenId,
             chatType: input.chatType === 'p2p' ? 'P2P' : 'GROUP',
             contextSource:
-              attachmentReferences.length || attachmentCommand
+              automationRoute ??
+              (attachmentReferences.length || attachmentCommand
                 ? 'ATTACHMENT_BOUND'
                 : restrictLegacyPullRequest && !conversationProtocol
                   ? githubAutomationGroupContext
-                  : 'UNCLASSIFIED',
+                  : 'UNCLASSIFIED'),
             ...(attachmentReferences.length
               ? {
                   inboundAttachments: {
@@ -129,27 +384,10 @@ export async function createOrGetLarkMessage(
                   },
                 }
               : {}),
-            kind:
-              attachmentReferences.length ||
-              /^\/attachment(?:\s|$)/i.test(input.authorized.instruction.trim())
-                ? 'ATTACHMENT'
-                : attachmentCommand
-                  ? 'ARTIFACT_CONTROL'
-                  : input.githubAutomation
-                    ? 'GITHUB_AUTOMATION'
-                    : analysisCommand
-                      ? 'REPOSITORY_ANALYSIS'
-                      : control
-                        ? /^(?:\/plan|\/execute|方案|执行方案)(?:\s|$)/.test(
-                            input.authorized.instruction.trim(),
-                          )
-                          ? 'PLAN_CONTROL'
-                          : 'TASK_CONTROL'
-                        : conversationProtocol || restrictLegacyPullRequest
-                          ? 'CONVERSATION'
-                          : 'CHAT',
+            kind,
             // Controls reply directly; no separate reaction is required.
             acknowledgement: control ? 'SKIPPED' : 'PENDING',
+            ...(codex ? { codexCardDelivery: 'PENDING' } : {}),
             ...(control
               ? {
                   taskControl: {
@@ -170,15 +408,56 @@ export async function createOrGetLarkMessage(
         },
       },
       select: { id: true, larkMessage: { select: { id: true } } },
-    });
+    } satisfies Prisma.InvocationCreateArgs;
+    if (codex) {
+      return await prisma.$transaction(
+        async (transaction): Promise<PersistedLarkMessage> => {
+          const created = await transaction.invocation.create({
+            ...query,
+            select: { ...query.select, job: { select: { id: true } } },
+          });
+          if (!created.job || !created.larkMessage)
+            throw new Error('Feishu Codex admission is incomplete');
+          const [member, repository] = await Promise.all([
+            transaction.workspaceMember.findFirst({
+              where: {
+                id: input.authorized.actorId,
+                workspaceId: input.authorized.workspaceId,
+                larkOpenId: input.senderOpenId,
+                active: true,
+              },
+              select: { id: true },
+            }),
+            transaction.workspaceRepository.findFirst({
+              where: {
+                workspaceId: input.authorized.workspaceId,
+                providerRepositoryId: codexSmokeRepositoryId,
+                enabled: true,
+              },
+              select: { id: true },
+            }),
+          ]);
+          if (!member || !repository)
+            throw new Error('Feishu Codex authorization is unavailable');
+          await enqueueInvocationJob(transaction, created.job.id);
+          return {
+            invocationId: created.id,
+            larkMessageId: created.larkMessage.id,
+            kind,
+            jobId: created.job.id,
+            created: true,
+          };
+        },
+      );
+    }
+    const invocation = await prisma.invocation.create(query);
+    if (!invocation.larkMessage)
+      throw new Error('Lark message creation was not returned');
     return {
       invocationId: invocation.id,
-      larkMessageId:
-        invocation.larkMessage?.id ??
-        (() => {
-          throw new Error('Lark message creation was not returned');
-        })(),
+      larkMessageId: invocation.larkMessage.id,
       created: true,
+      kind,
     };
   } catch (error) {
     if (!isUniqueConstraintError(error)) throw error;
@@ -196,6 +475,7 @@ export async function createOrGetLarkMessage(
         senderOpenId: true,
         chatType: true,
         kind: true,
+        contextSource: true,
         id: true,
         invocationId: true,
         invocation: {
@@ -204,6 +484,7 @@ export async function createOrGetLarkMessage(
             actorId: true,
             sourceEventId: true,
             conversationKey: true,
+            job: { select: { id: true, capabilityId: true } },
           },
         },
       },
@@ -220,13 +501,43 @@ export async function createOrGetLarkMessage(
     ) {
       throw new Error('Lark message identity conflict');
     }
-    if (input.githubAutomation && existing.kind !== 'GITHUB_AUTOMATION') {
-      throw new Error('Lark message was already admitted to another route');
+    const job = existing.invocation.job;
+    if (
+      existing.kind === 'CODEX_FEISHU_QA' &&
+      job?.capabilityId !== codexFeishuCapabilityId
+    )
+      throw new Error('Feishu Codex route has no matching job');
+    if (
+      automationRoute &&
+      existing.kind === 'GITHUB_AUTOMATION' &&
+      existing.contextSource.startsWith(githubAutomationRoutePrefix)
+    ) {
+      if (existing.contextSource !== automationRoute)
+        throw new Error('GitHub automation route identity conflict');
+      if (input.githubAutomation === 'authorized') {
+        const updated = await prisma.invocation.updateMany({
+          where: {
+            id: existing.invocationId,
+            source: 'FEISHU',
+            workspaceId: input.authorized.workspaceId,
+            actorId: input.authorized.actorId,
+            larkMessage: {
+              is: { id: existing.id, contextSource: automationRoute },
+            },
+            instruction: { in: ['', input.authorized.instruction] },
+          },
+          data: { instruction: input.authorized.instruction },
+        });
+        if (updated.count !== 1)
+          throw new Error('GitHub automation admission route is unavailable');
+      }
     }
     return {
       invocationId: existing.invocationId,
       larkMessageId: existing.id,
       created: false,
+      kind: existing.kind,
+      jobId: job?.id,
     };
   }
 }
@@ -482,6 +793,7 @@ export async function markStaleLarkDeliveriesUnknown(
       | {
           in: Array<
             | 'CHAT'
+            | 'CODEX_FEISHU_QA'
             | 'PLAN_EXECUTION'
             | 'CONVERSATION'
             | 'REPOSITORY_ANALYSIS'

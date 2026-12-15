@@ -1,5 +1,8 @@
 import { existsSync } from 'node:fs';
 import {
+  codexFeishuAudience,
+  codexFeishuPilotTextSchema,
+  codexFeishuWorkflow,
   codexSmokeAudience,
   codexSmokeRepository,
   codexSmokeRepositoryId,
@@ -24,7 +27,10 @@ import { createFeishuClient, createLarkOAuthProvider } from '@deepauto/lark';
 import { config as loadEnvironmentFile } from 'dotenv';
 import { z } from 'zod';
 import { createGatewayApp, type GatewayConfiguration } from './app';
-import { createLarkIngress } from './lark-ingress';
+import {
+  createLarkIngress,
+  type LarkIngressConfiguration,
+} from './lark-ingress';
 import {
   type LarkIngressLeader,
   type LarkIngressLeaseStore,
@@ -78,6 +84,11 @@ const gatewayConfigurationSchema = z.object({
   LARK_BOT_OPEN_ID: optionalText,
   LARK_WORKSPACE_ID: optionalText,
   LARK_ALLOWED_GROUP_CHAT_IDS: optionalText,
+  LARK_CODEX_PILOT_ENABLED: z.enum(['true', 'false']).default('false'),
+  LARK_CODEX_PILOT_MEMBER_ID: optionalText,
+  LARK_CODEX_PILOT_CHAT_ID: optionalText,
+  LARK_CODEX_PILOT_TEXT: z.string().optional(),
+  LARK_CODEX_PILOT_TEXTS: optionalText,
   LARK_TASK_CONTROL_ENABLED: z.enum(['true', 'false']).default('false'),
   LARK_CONVERSATION_ENABLED: z.enum(['true', 'false']).default('false'),
   LARK_ATTACHMENTS_ENABLED: z.enum(['true', 'false']).default('false'),
@@ -109,6 +120,7 @@ const gatewayConfigurationSchema = z.object({
   DEEPAUTO_CODEX_PROXY_PUBLIC_BASE_URL: optionalText,
   DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID: optionalText,
   DEEPAUTO_CODEX_SMOKE_GATEWAY_URL: optionalUrl,
+  DEEPAUTO_CODEX_FEISHU_GATEWAY_URL: optionalUrl,
   DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL: optionalText,
   DEEPAUTO_CODEX_UPSTREAM_API_KEY: optionalText,
   DEEPAUTO_CODEX_MODEL: optionalText,
@@ -141,6 +153,7 @@ export type GatewayRuntimeConfiguration = {
     conversationEnabled?: boolean;
     attachmentsEnabled?: boolean;
     attachmentCipher?: import('@deepauto/db').LarkTokenCipher;
+    codexPilot?: LarkIngressConfiguration['codexPilot'];
     redisUrl: string;
   };
 };
@@ -236,6 +249,70 @@ function parseCodexSmokeConfiguration(
     },
     proxy: { ...proxy, sessionTtlMilliseconds: 10 * 60_000 },
   };
+}
+
+function parseCodexFeishuConfiguration(
+  environment: ParsedGatewayEnvironment,
+  scope?: NonNullable<GatewayConfiguration['codexFeishu']>['scope'],
+): GatewayConfiguration['codexFeishu'] {
+  const gatewayUrl = environment.DEEPAUTO_CODEX_FEISHU_GATEWAY_URL;
+  if (!gatewayUrl) return undefined;
+  const url = new URL(gatewayUrl);
+  if (!scope || url.protocol !== 'https:' || url.href !== `${url.origin}/`)
+    throw new Error('Gateway Feishu Codex configuration is invalid');
+  const proxy = parseCodexProxyConfiguration(
+    environment,
+    `${url.origin}/codex/proxy/v1`,
+  );
+  if (!proxy) throw new Error('Gateway Feishu Codex configuration is invalid');
+  return {
+    scope: {
+      workspaceId: scope.workspaceId,
+      appId: scope.appId,
+      tenantKey: scope.tenantKey,
+    },
+    oidcTrustPolicy: {
+      audience: codexFeishuAudience,
+      repository: codexSmokeRepository,
+      repositoryId: codexSmokeRepositoryId,
+      workflowRef: `${codexSmokeRepository}/.github/workflows/${codexFeishuWorkflow}@refs/heads/main`,
+      ref: 'refs/heads/main',
+      eventName: 'workflow_dispatch',
+    },
+    proxy: { ...proxy, sessionTtlMilliseconds: 10 * 60_000 },
+  };
+}
+
+function parseLarkCodexPilot(
+  environment: ParsedGatewayEnvironment,
+  codexFeishu: GatewayConfiguration['codexFeishu'],
+  allowedGroups: readonly string[],
+): LarkIngressConfiguration['codexPilot'] {
+  if (environment.LARK_CODEX_PILOT_ENABLED !== 'true') return undefined;
+  const memberId = environment.LARK_CODEX_PILOT_MEMBER_ID;
+  const groupChatId = environment.LARK_CODEX_PILOT_CHAT_ID;
+  let entries: unknown = [environment.LARK_CODEX_PILOT_TEXT];
+  if (environment.LARK_CODEX_PILOT_TEXTS) {
+    try {
+      entries = JSON.parse(environment.LARK_CODEX_PILOT_TEXTS);
+    } catch {
+      throw new Error('Gateway Feishu Codex configuration is invalid');
+    }
+  }
+  const texts = z
+    .array(codexFeishuPilotTextSchema)
+    .min(1)
+    .max(10)
+    .safeParse(entries);
+  if (
+    !codexFeishu ||
+    !memberId ||
+    !groupChatId ||
+    !allowedGroups.includes(groupChatId) ||
+    !texts.success
+  )
+    throw new Error('Gateway Feishu Codex configuration is invalid');
+  return { memberId, groupChatId, texts: texts.data };
 }
 
 function parseGitHubAutomationConfiguration(
@@ -372,7 +449,8 @@ export function parseGatewayConfiguration(
     }
     const codexSmoke = parseCodexSmokeConfiguration(parsed.data);
     const codexProxy =
-      codexSmoke && !parsed.data.DEEPAUTO_CODEX_PROXY_PUBLIC_BASE_URL
+      (codexSmoke || parsed.data.DEEPAUTO_CODEX_FEISHU_GATEWAY_URL) &&
+      !parsed.data.DEEPAUTO_CODEX_PROXY_PUBLIC_BASE_URL
         ? undefined
         : parseCodexProxyConfiguration(parsed.data);
     const githubAutomation = parseGitHubAutomationConfiguration(
@@ -388,6 +466,16 @@ export function parseGatewayConfiguration(
       redirectUri: parsed.data.LARK_OAUTH_REDIRECT_URI,
       encryptionKey: parsed.data.LARK_TOKEN_ENCRYPTION_KEY,
     });
+    const allowedGroupChatIds = (parsed.data.LARK_ALLOWED_GROUP_CHAT_IDS ?? '')
+      .split(',')
+      .map((value) => value.trim())
+      .filter(Boolean);
+    const codexFeishu = parseCodexFeishuConfiguration(parsed.data, lark);
+    const codexPilot = parseLarkCodexPilot(
+      parsed.data,
+      codexFeishu,
+      allowedGroupChatIds,
+    );
     if (
       parsed.data.LARK_REPOSITORY_ANALYSIS_ENABLED === 'true' &&
       (!githubActions || !githubAppCredentials || !lark || !codexProxy)
@@ -442,12 +530,8 @@ export function parseGatewayConfiguration(
               attachmentCipher: createLarkTokenCipher(lark.encryptionKey),
               taskControlEnabled:
                 parsed.data.LARK_TASK_CONTROL_ENABLED === 'true',
-              allowedGroupChatIds: (
-                parsed.data.LARK_ALLOWED_GROUP_CHAT_IDS ?? ''
-              )
-                .split(',')
-                .map((value) => value.trim())
-                .filter(Boolean),
+              allowedGroupChatIds,
+              codexPilot,
               redisUrl,
             }
           : undefined,
@@ -550,6 +634,7 @@ export function parseGatewayConfiguration(
           : undefined,
         codexProxy,
         codexSmoke,
+        codexFeishu,
         pilotAdmission,
         larkOAuth: lark
           ? {
@@ -572,6 +657,7 @@ export function parseGatewayConfiguration(
         'Gateway GitHub automation configuration is invalid',
         'Gateway review workflow OIDC policy is invalid',
         'Gateway Codex smoke configuration is invalid',
+        'Gateway Feishu Codex configuration is invalid',
         'Gateway repository analysis configuration is incomplete',
       ].includes(error.message)
     ) {

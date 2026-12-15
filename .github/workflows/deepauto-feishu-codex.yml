@@ -1,0 +1,184 @@
+name: DeepAuto Feishu Codex
+run-name: DeepAuto Feishu Codex ${{ inputs.execution_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      execution_id:
+        description: Already-authorized Feishu Codex execution
+        required: true
+        type: string
+      bootstrap_capability:
+        description: One-time Feishu Codex bootstrap capability
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: deepauto-codex-feishu-${{ inputs.execution_id }}
+  cancel-in-progress: false
+
+jobs:
+  feishu-qa:
+    if: ${{ github.repository == 'liaowenjie15/DeepAuto-Agent' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - name: Run Codex through the DeepAuto Gateway
+        shell: bash
+        env:
+          DEEPAUTO_CODEX_FEISHU_GATEWAY_URL: ${{ vars.DEEPAUTO_CODEX_FEISHU_GATEWAY_URL }}
+          EXECUTION_ID: ${{ inputs.execution_id }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'JS'
+          import { spawnSync } from 'node:child_process';
+          import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+          import { join } from 'node:path';
+
+          let phase = 'configuration';
+          let state;
+          try {
+            const gateway = new URL(process.env.DEEPAUTO_CODEX_FEISHU_GATEWAY_URL);
+            if (gateway.protocol !== 'https:' || gateway.pathname !== '/' ||
+                gateway.username || gateway.password || gateway.search || gateway.hash)
+              throw new Error();
+            const executionId = process.env.EXECUTION_ID;
+            // The runner prints step env before shell code can mask values.
+            const event = JSON.parse(await readFile(process.env.GITHUB_EVENT_PATH, 'utf8'));
+            const capability = event.inputs?.bootstrap_capability;
+            if (!/^[A-Za-z0-9_-]{1,128}$/.test(executionId ?? '') ||
+                !/^[A-Za-z0-9_-]{43}$/.test(capability ?? ''))
+              throw new Error();
+            console.log(`::add-mask::${capability}`);
+
+            async function post(endpoint, payload) {
+              const oidcUrl = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
+              oidcUrl.searchParams.set('audience', 'deepauto-codex-feishu-v1');
+              const oidc = await fetch(oidcUrl, {
+                redirect: 'error',
+                signal: AbortSignal.timeout(10_000),
+                headers: { authorization: `Bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` },
+              });
+              if (!oidc.ok) throw new Error();
+              const { value } = await oidc.json();
+              if (typeof value !== 'string' || !value) throw new Error();
+              const response = await fetch(
+                new URL(`/github/actions/executions/${executionId}/${endpoint}`, gateway),
+                {
+                  method: 'POST',
+                  redirect: 'error',
+                  signal: AbortSignal.timeout(20_000),
+                  headers: { authorization: `Bearer ${value}`, 'content-type': 'application/json' },
+                  body: payload === undefined ? undefined : JSON.stringify(payload),
+                },
+              );
+              if (!response.ok) throw new Error();
+              return response.json();
+            }
+
+            phase = 'bootstrap';
+            const bootstrap = await post('bootstrap', { capability });
+            if (bootstrap.executionId !== executionId ||
+                typeof bootstrap.attemptId !== 'string' ||
+                typeof bootstrap.instruction !== 'string' || !bootstrap.instruction ||
+                bootstrap.instruction.length > 1_000)
+              throw new Error();
+
+            let result;
+            try {
+              phase = 'INSTALL_CLI';
+              state = await mkdtemp(join(process.env.RUNNER_TEMP, 'deepauto-codex-feishu-'));
+              const home = join(state, 'home');
+              const codexHome = join(state, 'codex-home');
+              const work = join(state, 'work');
+              const install = join(state, 'install');
+              const answerFile = join(state, 'answer.txt');
+              await Promise.all([home, codexHome, work].map((path) => mkdir(path, { mode: 0o700 })));
+              const env = { PATH: process.env.PATH, HOME: home, LANG: 'C.UTF-8' };
+              const npm = spawnSync('npm', [
+                'install', '--global', '--ignore-scripts', '--no-audit', '--no-fund',
+                '--prefix', install, '@openai/codex@0.163.0',
+              ], { cwd: work, env, stdio: 'ignore', timeout: 60_000, killSignal: 'SIGKILL' });
+              if (npm.status !== 0) throw new Error();
+
+              phase = 'MODEL_SESSION';
+              const session = await post('codex/session');
+              const proxyUrl = new URL('/codex/proxy/v1', gateway).href;
+              if (session.baseUrl !== proxyUrl ||
+                  typeof session.model !== 'string' || !session.model ||
+                  !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(session.accessToken ?? ''))
+                throw new Error();
+              console.log(`::add-mask::${session.accessToken}`);
+              await writeFile(join(codexHome, 'config.toml'), [
+                'model_provider = "deepauto"',
+                `model = ${JSON.stringify(session.model)}`,
+                'approval_policy = "never"',
+                'web_search = "disabled"',
+                'project_doc_max_bytes = 0',
+                '[features]',
+                'shell_tool = false',
+                'unified_exec = false',
+                'apply_patch_freeform = false',
+                'hooks = false',
+                'codex_hooks = false',
+                'plugins = false',
+                'apps = false',
+                'multi_agent = false',
+                'request_permissions = false',
+                'request_permissions_tool = false',
+                '[model_providers.deepauto]',
+                'name = "DeepAuto execution proxy"',
+                'wire_api = "responses"',
+                'requires_openai_auth = false',
+                'supports_websockets = false',
+                'request_max_retries = 0',
+                'stream_max_retries = 0',
+                `base_url = ${JSON.stringify(proxyUrl)}`,
+                'env_key = "DEEPAUTO_CODEX_PROXY_TOKEN"',
+                '[shell_environment_policy]',
+                'inherit = "none"',
+                'exclude = ["DEEPAUTO_CODEX_PROXY_TOKEN"]',
+                '',
+              ].join('\n'), { mode: 0o600 });
+
+              phase = 'EXECUTE_CLI';
+              const codex = spawnSync(join(install, 'bin', 'codex'), [
+                'exec', '--ephemeral', '--sandbox', 'read-only',
+                '--skip-git-repo-check', '--output-last-message', answerFile, '-',
+              ], {
+                cwd: work,
+                env: { ...env, CODEX_HOME: codexHome, DEEPAUTO_CODEX_PROXY_TOKEN: session.accessToken },
+                input: bootstrap.instruction,
+                stdio: ['pipe', 'ignore', 'ignore'],
+                timeout: 7 * 60_000,
+                killSignal: 'SIGKILL',
+              });
+              if (codex.error) throw codex.error;
+              if (codex.status !== 0) throw new Error();
+              phase = 'VALIDATE_ANSWER';
+              if ((await stat(answerFile)).size > 16_000) throw new Error();
+              const answerText = (await readFile(answerFile, 'utf8')).trim();
+              if (!answerText || answerText.length > 3_500) throw new Error();
+              result = { status: 'COMPLETED', answerText };
+            } catch (error) {
+              console.error(`Feishu Codex failed during ${phase}`);
+              result = phase === 'EXECUTE_CLI' && error?.code === 'ETIMEDOUT'
+                ? { status: 'TIMED_OUT' }
+                : { status: 'FAILED', failureStage: phase };
+            }
+
+            phase = 'callback';
+            const callback = await post('callback', { attemptId: bootstrap.attemptId, result });
+            if (callback.status !== 'accepted') throw new Error();
+            if (result.status !== 'COMPLETED') process.exitCode = 1;
+          } catch {
+            console.error(`Feishu Codex failed during ${phase}`);
+            process.exitCode = 1;
+          } finally {
+            if (state) await rm(state, { recursive: true, force: true });
+          }
+          JS

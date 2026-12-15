@@ -22,6 +22,12 @@ export type LarkReactionEmoji =
   | 'LAUGH'
   | 'HUG';
 
+type LarkStatusCard = {
+  title: string;
+  text: string;
+  status: 'info' | 'warning' | 'error' | 'success';
+};
+
 export type FeishuClient = {
   react(anchor: LarkMessageAnchor, emoji?: LarkReactionEmoji): Promise<void>;
   reply(
@@ -31,13 +37,13 @@ export type FeishuClient = {
   ): Promise<string>;
   replyStatusCard(
     anchor: LarkMessageAnchor,
-    card: {
-      title: string;
-      text: string;
-      status: 'info' | 'warning' | 'error' | 'success';
-    },
+    card: LarkStatusCard,
     deliveryKey: string,
   ): Promise<string>;
+  updateStatusCard(
+    cardAnchor: LarkMessageAnchor,
+    card: LarkStatusCard,
+  ): Promise<void>;
   replyCard(
     anchor: LarkMessageAnchor,
     card: {
@@ -51,6 +57,23 @@ export type FeishuClient = {
   start(onMessage: (event: unknown) => Promise<void>): Promise<void>;
   close(): void;
 };
+
+function statusCardContent(card: LarkStatusCard): string {
+  const template = {
+    info: 'blue',
+    warning: 'yellow',
+    error: 'red',
+    success: 'green',
+  }[card.status];
+  return JSON.stringify({
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      title: { tag: 'plain_text', content: card.title },
+      template,
+    },
+    elements: [{ tag: 'div', text: { tag: 'lark_md', content: card.text } }],
+  });
+}
 
 function deliveryUuid(key: string): string {
   const bytes = createHash('sha256').update(key).digest().subarray(0, 16);
@@ -122,25 +145,10 @@ export function createFeishuClient(configuration: {
     },
     async replyStatusCard(anchor, card, key) {
       assertTenant(anchor);
-      const template = {
-        info: 'blue',
-        warning: 'yellow',
-        error: 'red',
-        success: 'green',
-      }[card.status];
       const result = await client.im.message.reply({
         path: { message_id: anchor.messageId },
         data: {
-          content: JSON.stringify({
-            config: { wide_screen_mode: true },
-            header: {
-              title: { tag: 'plain_text', content: card.title },
-              template,
-            },
-            elements: [
-              { tag: 'div', text: { tag: 'lark_md', content: card.text } },
-            ],
-          }),
+          content: statusCardContent(card),
           msg_type: 'interactive',
           reply_in_thread: true,
           uuid: deliveryUuid(key),
@@ -154,6 +162,15 @@ export function createFeishuClient(configuration: {
         throw new Error('Lark status card reply was rejected');
       }
       return result.data.message_id;
+    },
+    async updateStatusCard(anchor, card) {
+      assertTenant(anchor);
+      const result = await client.im.message.patch({
+        path: { message_id: anchor.messageId },
+        data: { content: statusCardContent(card) },
+      });
+      if (result.code !== 0)
+        throw new Error('Lark status card update was rejected');
     },
     async replyCard(anchor, card, key) {
       assertTenant(anchor);

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { codexFeishuCapabilityId, codexFeishuWorkflow } from './codex-feishu';
 import { codexSmokeCapabilityId } from './codex-smoke';
 import { repositoryAnalysisCapabilitySchema } from './repository-analysis';
 
@@ -83,10 +84,22 @@ export const codexSmokeExecutionCapabilitySchema = z.object({
   securityReview: z.literal('required'),
 });
 
+const codexFeishuExecutionCapabilitySchema =
+  codexSmokeExecutionCapabilitySchema.extend({
+    id: z.literal(codexFeishuCapabilityId),
+    allowedSources: z.tuple([z.literal('feishu')]),
+    workflow: z.literal(codexFeishuWorkflow),
+    workflowPath: z.literal(`.github/workflows/${codexFeishuWorkflow}`),
+    promptAdapter: z.literal('gateway-codex-feishu-bootstrap-v1'),
+    toolProfile: z.literal('codex-feishu-qa'),
+    callbackSchema: z.literal('codex-feishu-result.v1'),
+  });
+
 export const executionCapabilitySchema = z.discriminatedUnion('id', [
   changeExecutionCapabilitySchema,
   repositoryAnalysisCapabilitySchema,
   codexSmokeExecutionCapabilitySchema,
+  codexFeishuExecutionCapabilitySchema,
 ]);
 
 export type ExecutionCapability = z.infer<typeof executionCapabilitySchema>;
@@ -179,6 +192,28 @@ export const registeredExecutionCapabilities: readonly ExecutionCapability[] = [
     writePolicy: 'none',
     validationTargets: ['verify:capabilities'],
     callbackSchema: 'codex-smoke-result.v1',
+    owner: 'platform-security',
+    risk: 'high',
+    securityReview: 'required',
+  },
+  {
+    id: codexFeishuCapabilityId,
+    allowedSources: ['feishu'],
+    repositoryAllowlist: 'workspace-enabled',
+    executor: 'github-actions-codex',
+    workflow: codexFeishuWorkflow,
+    workflowPath: `.github/workflows/${codexFeishuWorkflow}`,
+    workflowRef: 'main',
+    promptAdapter: 'gateway-codex-feishu-bootstrap-v1',
+    toolProfile: 'codex-feishu-qa',
+    sandbox: 'read-only',
+    allowsAdditionalWritableDirectories: false,
+    usesUserConfig: false,
+    persistsSession: false,
+    maximumDurationMinutes: 10,
+    writePolicy: 'none',
+    validationTargets: ['verify:capabilities'],
+    callbackSchema: 'codex-feishu-result.v1',
     owner: 'platform-security',
     risk: 'high',
     securityReview: 'required',

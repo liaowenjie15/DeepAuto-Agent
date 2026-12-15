@@ -3,6 +3,8 @@ import { join } from 'node:path';
 
 const EXECUTION_WORKFLOW_PATH = '.github/workflows/deepauto-execute.yml';
 const CODEX_SMOKE_WORKFLOW_PATH = '.github/workflows/codex.yml';
+const CODEX_FEISHU_WORKFLOW_PATH =
+  '.github/workflows/deepauto-feishu-codex.yml';
 
 const FORBIDDEN_PATTERNS = [
   {
@@ -186,6 +188,60 @@ export function inspectWorkflowBoundary(root: string): string[] {
       if (pattern.test(smoke)) {
         errors.push(`${CODEX_SMOKE_WORKFLOW_PATH}: ${message}`);
       }
+    }
+  }
+
+  const feishuPath = join(root, CODEX_FEISHU_WORKFLOW_PATH);
+  if (existsSync(feishuPath)) {
+    const feishu = readFileSync(feishuPath, 'utf8');
+    const trigger = /^on:\s*\n([\s\S]*?)(?=^\S)/m.exec(feishu)?.[1] ?? '';
+    const events = [...trigger.matchAll(/^ {2}(\w+):/gm)].map(
+      (match) => match[1],
+    );
+    const inputs = [...trigger.matchAll(/^ {6}(\w+):/gm)].map(
+      (match) => match[1],
+    );
+    if (
+      events.join(',') !== 'workflow_dispatch' ||
+      inputs.sort().join(',') !== 'bootstrap_capability,execution_id' ||
+      !hasRequiredExecutionInput(feishu) ||
+      !/^ {6}bootstrap_capability:\n(?:^ {8}.*\n)*?^ {8}required: true$/m.test(
+        feishu,
+      ) ||
+      !/^run-name: DeepAuto Feishu Codex \$\{\{\s*inputs\.execution_id\s*}}$/m.test(
+        feishu,
+      )
+    ) {
+      errors.push(
+        `${CODEX_FEISHU_WORKFLOW_PATH}: requires execution-bound dispatch with only a bootstrap capability`,
+      );
+    }
+    if (
+      !/^permissions: \{\}$/m.test(feishu) ||
+      !feishu.includes('id-token: write') ||
+      /^\s*(?!id-token:)[a-z-]+:\s*(?:read|write)\s*$/m.test(feishu) ||
+      !feishu.includes('deepauto-codex-feishu-v1') ||
+      !feishu.includes('ACTIONS_ID_TOKEN_REQUEST_TOKEN') ||
+      !feishu.includes('ACTIONS_ID_TOKEN_REQUEST_URL') ||
+      !feishu.includes('GITHUB_EVENT_PATH') ||
+      /\$\{\{\s*inputs\.bootstrap_capability\s*}}/.test(feishu) ||
+      !feishu.includes("post('bootstrap', { capability })") ||
+      !feishu.includes("post('codex/session')") ||
+      !feishu.includes("post('callback',") ||
+      !feishu.includes("'@openai/codex@0.163.0'") ||
+      !feishu.includes("'exec', '--ephemeral', '--sandbox', 'read-only'") ||
+      !feishu.includes("stdio: ['pipe', 'ignore', 'ignore']") ||
+      /(?:\buses:|upload-artifact|GITHUB_STEP_SUMMARY|--add-dir|--dangerously-bypass-)/.test(
+        feishu,
+      )
+    ) {
+      errors.push(
+        `${CODEX_FEISHU_WORKFLOW_PATH}: requires OIDC-only permissions and a pinned, ephemeral, read-only Codex CLI without external publication`,
+      );
+    }
+    for (const { message, pattern } of FORBIDDEN_PATTERNS) {
+      if (pattern.test(feishu))
+        errors.push(`${CODEX_FEISHU_WORKFLOW_PATH}: ${message}`);
     }
   }
 

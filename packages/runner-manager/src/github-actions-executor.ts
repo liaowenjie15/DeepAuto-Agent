@@ -1,4 +1,6 @@
 import {
+  codexFeishuCapabilityId,
+  codexFeishuRunAttempt,
   codexSmokeCapabilityId,
   codexSmokeRepository,
   codexSmokeRepositoryId,
@@ -48,6 +50,7 @@ export type ExecutorExecutionState =
   | 'cancelling'
   | 'completed'
   | 'failed'
+  | 'timed_out'
   | 'cancelled'
   | 'unknown';
 
@@ -101,6 +104,12 @@ function executionRef(repository: string, executionId: string): string {
   return `github-actions:${repository}:${executionId}`;
 }
 
+function questionRunAttempt(capabilityId: ExecutionCapability['id']) {
+  if (capabilityId === codexSmokeCapabilityId) return codexSmokeRunAttempt;
+  if (capabilityId === codexFeishuCapabilityId) return codexFeishuRunAttempt;
+  return undefined;
+}
+
 function executionStateForWorkflowRun(
   workflowRun: GitHubWorkflowRun | null,
   capabilityId: ExecutionCapability['id'],
@@ -112,12 +121,17 @@ function executionStateForWorkflowRun(
   if (workflowRun.conclusion === 'success') return 'completed';
   if (workflowRun.conclusion === 'cancelled') return 'cancelled';
   if (
+    workflowRun.conclusion === 'timed_out' &&
+    capabilityId === codexFeishuCapabilityId
+  )
+    return 'timed_out';
+  if (
     workflowRun.conclusion === 'failure' ||
     workflowRun.conclusion === 'timed_out'
   ) {
     return 'failed';
   }
-  return capabilityId === codexSmokeCapabilityId ? 'failed' : 'unknown';
+  return questionRunAttempt(capabilityId) ? 'failed' : 'unknown';
 }
 
 function toGitHubRunId(externalRunId: bigint): number {
@@ -142,7 +156,7 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
     if (
       this.#configuration.workflow !== capability.workflow ||
       this.#configuration.workflowRef !== capability.workflowRef ||
-      (capabilityId === codexSmokeCapabilityId &&
+      (questionRunAttempt(capabilityId) &&
         (this.#configuration.repository !== codexSmokeRepository ||
           this.#configuration.repositoryId !== codexSmokeRepositoryId))
     ) {
@@ -161,10 +175,14 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
   ): Promise<GitHubActionsExecutionResult> {
     const parsedRequest = githubActionsExecutionRequestSchema.parse(request);
     if (
-      this.capabilityId === codexSmokeCapabilityId &&
+      questionRunAttempt(this.capabilityId) &&
       !parsedRequest.bootstrapCapability
     ) {
-      throw new Error('Codex smoke bootstrap capability is required');
+      throw new Error(
+        this.capabilityId === codexSmokeCapabilityId
+          ? 'Codex smoke bootstrap capability is required'
+          : 'Feishu Codex bootstrap capability is required',
+      );
     }
     const dispatch: GitHubWorkflowDispatch = {
       repository: this.#configuration.repository,
@@ -195,13 +213,12 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
     request: GitHubActionsExecutionRequest,
   ): Promise<ExecutorExecutionStatus> {
     const parsedRequest = githubActionsExecutionRequestSchema.parse(request);
+    const runAttempt = questionRunAttempt(this.capabilityId);
     const workflowRun = parsedRequest.externalRunId
       ? await this.controller.getRun({
           repository: this.#configuration.repository,
           runId: toGitHubRunId(parsedRequest.externalRunId),
-          ...(this.capabilityId === codexSmokeCapabilityId
-            ? { runAttempt: codexSmokeRunAttempt }
-            : {}),
+          ...(runAttempt ? { runAttempt } : {}),
         })
       : null;
     this.assertRunIdentity(workflowRun, parsedRequest.executionId);
@@ -220,8 +237,7 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
     request: GitHubActionsExecutionRequest,
   ): Promise<ExecutorExecutionStatus> {
     // GitHub cancellation targets the whole Run, including any newer attempt.
-    if (this.capabilityId === codexSmokeCapabilityId)
-      return this.getStatus(request);
+    if (questionRunAttempt(this.capabilityId)) return this.getStatus(request);
 
     const parsedRequest = githubActionsExecutionRequestSchema.parse(request);
     const workflowRun = parsedRequest.externalRunId
@@ -276,5 +292,10 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
     ) {
       throw new Error('Codex smoke workflow run identity mismatch');
     }
+    if (
+      this.capabilityId === codexFeishuCapabilityId &&
+      run.displayTitle !== `DeepAuto Feishu Codex ${executionId}`
+    )
+      throw new Error('Feishu Codex workflow run identity mismatch');
   }
 }
