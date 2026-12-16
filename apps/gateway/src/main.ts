@@ -10,9 +10,10 @@ async function main(): Promise<void> {
   const runtime = await startGatewayRuntime(configuration);
   const server = Bun.serve({
     fetch(request, server) {
-      if (new URL(request.url).pathname === '/codex/proxy/v1/responses') {
-        server.timeout(request, 120);
-      }
+      const path = new URL(request.url).pathname;
+      if (path === '/codex/proxy/v1/responses') server.timeout(request, 120);
+      if (path === '/codex/proxy/v1/lark-office/tool')
+        server.timeout(request, 230);
       return runtime.fetch(request);
     },
     hostname: configuration.host,

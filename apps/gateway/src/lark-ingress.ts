@@ -1,3 +1,4 @@
+import type { LarkOfficePilot } from '@deepauto/contracts';
 import type { PrismaClient } from '@deepauto/db';
 import {
   authorizeInboundInvocation,
@@ -18,6 +19,10 @@ import {
   parseGitHubAutomationTarget,
 } from './github-automation-target';
 import { createGitHubOAuthBindingUrl } from './github-oauth';
+import {
+  type createLarkOfficeOperations,
+  officePolicyHash,
+} from './lark-office-operations';
 import { parseLarkTaskControlCommand } from './lark-task-control-command';
 
 export type LarkIngressConfiguration = {
@@ -36,6 +41,13 @@ export type LarkIngressConfiguration = {
     memberId: string;
     groupChatId: string;
     texts: readonly string[];
+  };
+  officeReservedTexts?: readonly string[];
+  office?: Pick<
+    ReturnType<typeof createLarkOfficeOperations>,
+    'confirm' | 'authorize'
+  > & {
+    pilot: LarkOfficePilot;
   };
   githubAutomation?: {
     repository: string;
@@ -320,6 +332,100 @@ export function createLarkIngress(
     if (attachmentRequest && !configuration.attachmentsEnabled) return;
 
     const command = parseLarkTaskControlCommand(authorized.instruction);
+    const office = configuration.office;
+    const officeCommand =
+      /^\/office-(authorize|confirm|reconfirm)(?:\s|$)/i.test(
+        authorized.instruction,
+      );
+    const officeRequest = office?.pilot.requests.find(
+      ({ text }) => text === authorized.instruction,
+    );
+    if (
+      officeCommand ||
+      officeRequest ||
+      configuration.officeReservedTexts?.includes(authorized.instruction)
+    ) {
+      if (
+        !office ||
+        !canAccept() ||
+        attachmentRequest ||
+        command ||
+        authorized.workspaceId !== configuration.workspaceId ||
+        authorized.actorId !== office.pilot.memberId ||
+        (message.chatType === 'group' &&
+          message.anchor.chatId !== office.pilot.groupChatId)
+      ) {
+        reportRejected('office_pilot_not_allowed');
+        return;
+      }
+      const scope = {
+        ...message.anchor,
+        workspaceId: authorized.workspaceId,
+        actorId: authorized.actorId,
+        conversationKey: authorized.conversationKey,
+        senderOpenId: message.senderOpenId,
+      };
+      try {
+        if (officeCommand) {
+          const confirmation =
+            /^\/office-(confirm|reconfirm) ([A-Za-z0-9_-]{43})$/.exec(
+              authorized.instruction,
+            );
+          const text = confirmation?.[2]
+            ? await office.confirm(
+                scope,
+                confirmation[2],
+                confirmation[1] === 'reconfirm',
+              )
+            : authorized.instruction === '/office-authorize'
+              ? message.chatType === 'p2p'
+                ? '请在 5 分钟内完成办公试点授权，再回原会话重发请求。\n' +
+                  (await office.authorize(scope))
+                : '请在机器人私聊发送 /office-authorize。'
+              : '请由发起人使用原会话中收到的完整办公转让确认指令。';
+          await configuration.client.reply(
+            message.anchor,
+            text,
+            `lark-office-control:${authorized.sourceEventId}`,
+          );
+        } else if (officeRequest) {
+          if (
+            officeRequest.operation === 'read' &&
+            officeRequest.identity === 'user' &&
+            message.chatType !== 'p2p'
+          ) {
+            await configuration.client.reply(
+              message.anchor,
+              '请在机器人私聊发起这项测试读取。',
+              `lark-office-private:${authorized.sourceEventId}`,
+            );
+            return;
+          }
+          if (isLarkRepositoryAnalysisInstruction(authorized.instruction))
+            return;
+          await dependencies.createOrGetLarkMessage(prisma, {
+            authorized,
+            anchor: message.anchor,
+            senderOpenId: message.senderOpenId,
+            chatType: message.chatType,
+            codexFeishu: {
+              idempotencyKey: message.invocation.idempotencyKey,
+              officePolicyHash: officePolicyHash(office.pilot, officeRequest),
+            },
+          });
+        }
+      } catch {
+        reportRejected('office_operation_unavailable');
+        await configuration.client
+          .reply(
+            message.anchor,
+            '本次办公请求暂时无法处理。如已收到创建或转让回执，请以原文档为准。',
+            `lark-office-control:${authorized.sourceEventId}`,
+          )
+          .catch(() => undefined);
+      }
+      return;
+    }
     const pilot = configuration.codexPilot;
     const plainText = message.plainText;
     if (

@@ -1,0 +1,45 @@
+name: DeepAuto Feishu Office
+run-name: DeepAuto Feishu Office ${{ inputs.execution_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      execution_id:
+        description: Already-authorized Feishu office execution
+        required: true
+        type: string
+      bootstrap_capability:
+        description: One-time Feishu office bootstrap capability
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: deepauto-codex-feishu-office-${{ inputs.execution_id }}
+  cancel-in-progress: false
+
+jobs:
+  office:
+    if: ${{ github.repository == 'liaowenjie15/DeepAuto-Agent' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.sha == github.workflow_sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - name: Load the runner and Feishu Skills from the workflow commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+          git init -q
+          git -c core.hooksPath=/dev/null fetch --no-tags --depth=1 https://github.com/liaowenjie15/DeepAuto-Agent.git "$GITHUB_WORKFLOW_SHA" >/dev/null 2>&1
+          [[ "$(git rev-parse FETCH_HEAD)" == "$GITHUB_WORKFLOW_SHA" ]]
+          git -c core.hooksPath=/dev/null checkout -q --detach "$GITHUB_WORKFLOW_SHA"
+      - name: Run Codex through the DeepAuto Gateway
+        shell: bash
+        env:
+          DEEPAUTO_CODEX_FEISHU_GATEWAY_URL: ${{ vars.DEEPAUTO_CODEX_FEISHU_GATEWAY_URL }}
+          EXECUTION_ID: ${{ inputs.execution_id }}
+        run: node .github/scripts/lark-office-runner.mjs

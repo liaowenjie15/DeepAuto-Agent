@@ -1,5 +1,6 @@
 import {
   codexFeishuCapabilityId,
+  codexFeishuOfficeCapabilityId,
   codexFeishuPilotTextSchema,
 } from '@deepauto/contracts';
 import {
@@ -20,6 +21,7 @@ import {
   markStaleLarkDeliveriesUnknown,
   markStaleLarkMessagesUnknown,
   type PrismaClient,
+  readLarkOfficeWriteReply,
   terminalLarkCodexJobs,
 } from '@deepauto/db';
 import { createFeishuClient, type FeishuClient } from '@deepauto/lark';
@@ -245,7 +247,8 @@ export function startLarkChatRuntime(
         `lark-final:${invocationId}`,
       );
       replyMessageId =
-        message.kind === 'CODEX_FEISHU_QA'
+        message.kind === 'CODEX_FEISHU_QA' ||
+        message.kind === 'CODEX_FEISHU_OFFICE'
           ? await waitForLarkDelivery(reply)
           : await reply;
     } finally {
@@ -293,6 +296,7 @@ export function startLarkChatRuntime(
     });
     if (!message) return;
     const isFeishuCodex = message.kind === 'CODEX_FEISHU_QA';
+    const isOffice = message.kind === 'CODEX_FEISHU_OFFICE';
     const useDynamicReaction =
       !!reactionPilotChatId &&
       message.chatType === 'GROUP' &&
@@ -317,7 +321,7 @@ export function startLarkChatRuntime(
     if (!anchor) return;
     let sent = false;
     try {
-      if (useDynamicReaction || isFeishuCodex) {
+      if (useDynamicReaction || isFeishuCodex || isOffice) {
         const invocation = await prisma.invocation.findFirst({
           where: { id: invocationId, workspaceId, actorId: member.id },
           select: { instruction: true },
@@ -485,7 +489,17 @@ export function startLarkChatRuntime(
         if (!claimedAt) return;
         let messageId: string | undefined;
         try {
-          const card = codexCards[stage];
+          const card =
+            message.kind === 'CODEX_FEISHU_OFFICE' &&
+            (stage === 'COMPLETED' || stage === 'FAILED')
+              ? {
+                  ...codexCards[stage],
+                  text:
+                    stage === 'COMPLETED'
+                      ? '办公操作结果将发回此会话。'
+                      : '本次办公请求未能完成。',
+                }
+              : codexCards[stage];
           const existing = message.codexCardMessageId;
           const send = existing
             ? client
@@ -517,12 +531,24 @@ export function startLarkChatRuntime(
         invocation: {
           ...codexWhere.invocation,
           job: { is: terminalLarkCodexJobs() },
+          // External cancellation or expiry can settle the job while a
+          // provider request that already acquired its write claim finishes.
+          // Allow its durable receipt to arrive before claiming the final reply.
+          NOT: {
+            larkToolOperations: {
+              some: {
+                state: 'CLAIMED',
+                createdAt: { gt: new Date(Date.now() - 4 * 60_000) },
+              },
+            },
+          },
         },
       },
       orderBy: { ingressSequence: 'asc' },
       take: 20,
       select: {
         id: true,
+        kind: true,
         invocationId: true,
         chatId: true,
         chatType: true,
@@ -555,6 +581,22 @@ export function startLarkChatRuntime(
       messages.map(async (message) => {
         if (!(await canDeliverCodexReceipt(message, 'finalReply'))) return;
         const execution = message.invocation.job?.attempts[0]?.execution;
+        if (message.kind === 'CODEX_FEISHU_OFFICE') {
+          const writeReceipt = await readLarkOfficeWriteReply(prisma, {
+            ...configuration,
+            invocationId: message.invocationId,
+          }).catch(() => '办公回执暂时不可读取，请核对目标飞书资源。');
+          const text =
+            writeReceipt ??
+            (execution?.capabilityId === codexFeishuOfficeCapabilityId
+              ? execution.answerText
+              : undefined) ??
+            (execution?.status === 'TIMED_OUT'
+              ? '本次办公请求超时。'
+              : '本次办公请求未能完成。');
+          await deliver(message.invocationId, configuration.workspaceId, text);
+          return;
+        }
         const text =
           execution?.status === 'COMPLETED' &&
           execution.capabilityId === codexFeishuCapabilityId
@@ -971,7 +1013,7 @@ export function startLarkChatRuntime(
             dependencies.markStaleLarkDeliveriesUnknown(prisma, {
               ...configuration,
               before,
-              kind: { in: ['CODEX_FEISHU_QA'] },
+              kind: { in: ['CODEX_FEISHU_QA', 'CODEX_FEISHU_OFFICE'] },
             }),
             markStaleLarkCodexCardsUnknown(prisma, configuration, before),
           ]);

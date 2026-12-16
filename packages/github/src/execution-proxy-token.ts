@@ -9,6 +9,10 @@ const boundRunSchema = z.object({
   runAttempt: z.number().int().positive(),
 });
 
+const officeRunSchema = boundRunSchema.extend({
+  attemptId: z.string().min(1).max(128),
+});
+
 const issueInputSchema = z.object({
   executionId: z.string().trim().min(1),
   expiresAt: z.date(),
@@ -16,12 +20,14 @@ const issueInputSchema = z.object({
   now: z.date().optional(),
   smokeRun: boundRunSchema.optional(),
   feishuRun: boundRunSchema.optional(),
+  officeRun: officeRunSchema.optional(),
 });
 
 const claimsSchema = z.object({
   execution_id: z.string().trim().min(1),
   smoke_run: boundRunSchema.optional(),
   feishu_run: boundRunSchema.optional(),
+  office_run: officeRunSchema.optional(),
 });
 
 export type ExecutionProxyTokenClaims = z.infer<typeof claimsSchema>;
@@ -37,9 +43,13 @@ export async function issueExecutionProxyToken(input: {
   now?: Date;
   smokeRun?: z.input<typeof boundRunSchema>;
   feishuRun?: z.input<typeof boundRunSchema>;
+  officeRun?: z.input<typeof officeRunSchema>;
 }): Promise<string> {
   const parsed = issueInputSchema.parse(input);
-  if (parsed.smokeRun && parsed.feishuRun)
+  if (
+    [parsed.smokeRun, parsed.feishuRun, parsed.officeRun].filter(Boolean)
+      .length > 1
+  )
     throw new Error('Execution proxy token has multiple workflow bindings');
   const now = parsed.now ?? new Date();
   if (parsed.expiresAt <= now) {
@@ -50,6 +60,7 @@ export async function issueExecutionProxyToken(input: {
     execution_id: parsed.executionId,
     ...(parsed.smokeRun ? { smoke_run: parsed.smokeRun } : {}),
     ...(parsed.feishuRun ? { feishu_run: parsed.feishuRun } : {}),
+    ...(parsed.officeRun ? { office_run: parsed.officeRun } : {}),
   })
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setIssuer(issuer)
@@ -75,7 +86,8 @@ export async function verifyExecutionProxyToken(
   const claims = claimsSchema.parse(payload);
   if (
     payload.sub !== claims.execution_id ||
-    (claims.smoke_run && claims.feishu_run)
+    [claims.smoke_run, claims.feishu_run, claims.office_run].filter(Boolean)
+      .length > 1
   ) {
     throw new Error('Execution proxy token subject does not match execution');
   }

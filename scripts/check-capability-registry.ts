@@ -4,6 +4,11 @@ import {
   registeredExecutionCapabilities,
   validateExecutionCapabilityRegistry,
 } from '../packages/contracts/src/capability-registry';
+import {
+  codexFeishuOfficeCapabilityId,
+  larkOfficeCliVersion,
+  larkOfficeSkillCount,
+} from '../packages/contracts/src/codex-feishu-office';
 
 const root = process.cwd();
 const errors: string[] = [];
@@ -45,6 +50,25 @@ for (const capability of capabilities) {
           'utf8',
         )
       : '';
+  const office = capability.id === codexFeishuOfficeCapabilityId;
+  const officeAdapterPath = '.github/scripts/lark-office-runner.mjs';
+  const officeAdapter =
+    office && existsSync(join(root, officeAdapterPath))
+      ? readFileSync(join(root, officeAdapterPath), 'utf8')
+      : '';
+  if (
+    office &&
+    (!workflow.includes(officeAdapterPath) ||
+      !officeAdapter.includes(
+        `const larkVersion = '${larkOfficeCliVersion}'`,
+      ) ||
+      !officeAdapter.includes(`const skillCount = ${larkOfficeSkillCount}`) ||
+      !officeAdapter.includes('assembleSkills('))
+  ) {
+    errors.push(
+      `${capability.id}: workflow is missing the registered CLI and Skills adapter`,
+    );
+  }
   if (
     capability.id === 'repository.analyze.v1'
       ? !analysisAdapter.includes(
@@ -56,8 +80,11 @@ for (const capability of capabilities) {
           'utf8',
         ).includes("'--network', 'none', '--read-only'")
       : capability.id === 'codex.smoke.v1' ||
-          capability.id === 'codex.feishu-qa.v1'
-        ? !workflow.includes("'exec', '--ephemeral', '--sandbox', 'read-only'")
+          capability.id === 'codex.feishu-qa.v1' ||
+          office
+        ? !/'exec',\s*'--ephemeral',\s*'--sandbox',\s*'read-only'/.test(
+            office ? officeAdapter : workflow,
+          )
         : !workflow.includes(
             `codex exec --ephemeral --sandbox ${capability.sandbox}`,
           )
@@ -80,7 +107,8 @@ for (const capability of capabilities) {
     errors.push(`${capability.id}: workflow lacks PR-only write permissions`);
   }
   if (
-    capability.writePolicy === 'none' &&
+    (capability.writePolicy === 'none' ||
+      capability.writePolicy === 'gateway-feishu-office') &&
     /(?:contents|pull-requests|issues|checks):\s*write/.test(workflow)
   ) {
     errors.push(`${capability.id}: read-only workflow grants external writes`);

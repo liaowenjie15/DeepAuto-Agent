@@ -208,3 +208,17 @@ drive.notice.comment_add_v1
 | 发邮件、邮件报告 | Google Workspace OAuth / Gmail API 或外部邮件服务 |
 | Agent 并发、线程 pending、幂等 | Redis / 数据库 |
 | 用户 OAuth token 加密保存 | 数据库与应用加密密钥 |
+
+## 7. Codex 办公试点
+
+| 操作 | 召唤者的 OAuth 和资源权限 | Bot 应用和资源权限 |
+|---|---|---|
+| 共享 Docx | `docs:permission.member:auth`，飞书确认可查看消息指定文档 | `docx:document:readonly`，测试文档授权给同一 Bot |
+| 私聊 Docx | `docx:document:readonly`，当前 OAuth 的 open ID 与租户匹配，文档由本条消息唯一指定 | 由召唤者身份完成整次读取 |
+| 创建 Docx | `docx:document:create`、`drive:drive.metadata:readonly`、`docs:permission.member:auth`，确认试点目录所有者或编辑权 | `docx:document:create`、目录元数据和权限校验权限，Bot 对该目录可写 |
+| 转让 Docx | 原发起人和原会话的一次确认，继续满足该目录的权限要求 | 文档由 Bot 持有，应用 scope 包含 `docs:permission.member:transfer` 或开放平台接口列出的等价权限，转让后读回所有者 |
+| 新增文本字段 | `bitable:app:readonly`、`docs:permission.member:auth`，试点表编辑权与管理员已验证的字段管理权同时成立 | 对测试 Base 有编辑权，开通读取 Base、读取表结构和 `base:field:create` 所需的 scope |
+
+两类写入都要求当前工作区成员仍为 `OPERATOR` 或 `ADMIN`。Base 启用高级权限、目录权限无法验证或应用 scope 缺失时拒绝本次调用。飞书平台按写入端点核对应用 scope，资源权限由 Gateway 在写入前重新核验。转让固定给原发起人，`remove_old_owner=false`、`old_owner_perm=full_access`、`stay_put=true`。
+
+管理员应先在飞书开放平台发布所需权限。用户通过机器人私聊 `/office-authorize` 更新 DeepAuto 授权。该入口同时请求保留同一连接此前已登记的授权范围。请在 5 分钟内完成 OAuth，再回原会话重发请求。Bot 使用匹配接收消息应用的独立 CLI profile，用户 OAuth 仅用于 Gateway 侧的读取及权限核对。每条用户身份 CLI 命令使用独立的空配置目录。

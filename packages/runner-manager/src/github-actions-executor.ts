@@ -1,11 +1,13 @@
 import {
   codexFeishuCapabilityId,
+  codexFeishuOfficeCapabilityId,
   codexFeishuRunAttempt,
   codexSmokeCapabilityId,
   codexSmokeRepository,
   codexSmokeRepositoryId,
   codexSmokeRunAttempt,
   type ExecutionCapability,
+  isFeishuCodexCapability,
   resolveExecutionCapability,
 } from '@deepauto/contracts';
 import type {
@@ -106,7 +108,7 @@ function executionRef(repository: string, executionId: string): string {
 
 function questionRunAttempt(capabilityId: ExecutionCapability['id']) {
   if (capabilityId === codexSmokeCapabilityId) return codexSmokeRunAttempt;
-  if (capabilityId === codexFeishuCapabilityId) return codexFeishuRunAttempt;
+  if (isFeishuCodexCapability(capabilityId)) return codexFeishuRunAttempt;
   return undefined;
 }
 
@@ -122,7 +124,7 @@ function executionStateForWorkflowRun(
   if (workflowRun.conclusion === 'cancelled') return 'cancelled';
   if (
     workflowRun.conclusion === 'timed_out' &&
-    capabilityId === codexFeishuCapabilityId
+    isFeishuCodexCapability(capabilityId)
   )
     return 'timed_out';
   if (
@@ -292,6 +294,11 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
     ) {
       throw new Error('Codex smoke workflow run identity mismatch');
     }
+    if (
+      this.capabilityId === codexFeishuOfficeCapabilityId &&
+      run.displayTitle !== `DeepAuto Feishu Office ${executionId}`
+    )
+      throw new Error('Feishu Office workflow run identity mismatch');
     if (
       this.capabilityId === codexFeishuCapabilityId &&
       run.displayTitle !== `DeepAuto Feishu Codex ${executionId}`

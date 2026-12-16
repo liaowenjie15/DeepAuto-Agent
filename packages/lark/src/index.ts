@@ -5,3 +5,5 @@ export * from './message-event';
 export * from './message-resource';
 export * from './normalize-message';
 export * from './oauth';
+
+export * from './office-cli';

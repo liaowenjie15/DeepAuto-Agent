@@ -3,6 +3,8 @@ import { hostname } from 'node:os';
 import {
   attachmentPolicySchema,
   codexFeishuCapabilityId,
+  codexFeishuOfficeCapabilityId,
+  codexFeishuOfficeWorkflow,
   codexFeishuWorkflow,
   codexSmokeCapabilityId,
   codexSmokeRepository,
@@ -418,6 +420,23 @@ export function startWorkerRuntime(
     }),
     codexFeishuCapabilityId,
   );
+  const feishuOfficeExecutor = new GitHubActionsExecutor(
+    {
+      repository: codexSmokeRepository,
+      repositoryId: codexSmokeRepositoryId,
+      workflow: codexFeishuOfficeWorkflow,
+      workflowRef: 'main',
+    },
+    createGitHubAppWorkflowController(githubAppCredentials, {
+      fetch: (input, init) =>
+        fetch(input, {
+          ...init,
+          redirect: 'error',
+          signal: AbortSignal.timeout(15_000),
+        }),
+    }),
+    codexFeishuOfficeCapabilityId,
+  );
   const workerId =
     dependencies.workerId ??
     configuration.DEEPAUTO_WORKER_ID ??
@@ -435,6 +454,7 @@ export function startWorkerRuntime(
       analysisExecutor,
       smokeExecutor,
       feishuCodexExecutor,
+      feishuOfficeExecutor,
       smokeWorkspaceId: configuration.DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID,
       analysisEnabled:
         configuration.LARK_REPOSITORY_ANALYSIS_ENABLED === 'true',
@@ -459,6 +479,8 @@ export function startWorkerRuntime(
         return analysisExecutor;
       case codexSmokeCapabilityId:
         return smokeExecutor;
+      case codexFeishuOfficeCapabilityId:
+        return feishuOfficeExecutor;
       case codexFeishuCapabilityId:
         return feishuCodexExecutor;
       case null:

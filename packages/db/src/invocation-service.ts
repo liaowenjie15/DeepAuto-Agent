@@ -1,11 +1,11 @@
 import {
-  codexFeishuCapabilityId,
   codexSmokeCapabilityId,
   codexSmokeInstruction,
   codexSmokeRepositoryId,
   codexSmokeSourceEventId,
   createExecutionCapabilitySnapshot,
   type ExecutionCapabilitySnapshot,
+  isFeishuCodexCapability,
   resolveExecutionCapability,
 } from '@deepauto/contracts';
 import type {
@@ -96,7 +96,7 @@ export async function createOrGetInvocationJob(
   const capabilitySnapshot =
     input.capabilitySnapshot ??
     createExecutionCapabilitySnapshot(resolveExecutionCapability());
-  if (capabilitySnapshot.id === codexFeishuCapabilityId) {
+  if (isFeishuCodexCapability(capabilitySnapshot.id)) {
     throw new Error('Feishu Codex requires an admitted Lark message');
   }
   if (

@@ -1,11 +1,12 @@
 import {
   allowsExecutionCapabilitySource,
-  codexFeishuCapabilityId,
+  codexFeishuOfficeCapabilityId,
   codexSmokeCapabilityId,
   codexSmokeReferenceFromSourceEvent,
   createExecutionCapabilitySnapshot,
   executionCapabilitySnapshotSchema,
   isCurrentRepositoryAnalysisBudget,
+  isFeishuCodexCapability,
   resolveExecutionCapability,
 } from '@deepauto/contracts';
 import {
@@ -116,6 +117,7 @@ export type ExecuteQueuedGitHubActionsJobDependencies = Omit<
     GitHubActionsExecutor,
     'start' | 'getStatus' | 'isConfiguredForRepository'
   >;
+  feishuOfficeExecutor?: ExecuteQueuedGitHubActionsJobDependencies['feishuCodexExecutor'];
 };
 
 export function toExecutionStatus(
@@ -301,11 +303,14 @@ export async function executeQueuedGitHubActionsJob(
   if (!job) return { status: 'skipped' };
   const isAnalysis = job.capabilityId === 'repository.analyze.v1';
   const isSmoke = job.capabilityId === codexSmokeCapabilityId;
-  const isFeishuCodex = job.capabilityId === codexFeishuCapabilityId;
+  const isFeishuCodex = isFeishuCodexCapability(job.capabilityId);
+  const isOffice = job.capabilityId === codexFeishuOfficeCapabilityId;
   const selectedExecutor = isSmoke
     ? dependencies.smokeExecutor
     : isFeishuCodex
-      ? dependencies.feishuCodexExecutor
+      ? isOffice
+        ? dependencies.feishuOfficeExecutor
+        : dependencies.feishuCodexExecutor
       : isAnalysis
         ? dependencies.analysisExecutor
         : job.capabilityId === 'repository.change-pr.v1'
@@ -397,7 +402,7 @@ export async function executeQueuedGitHubActionsJob(
       isFeishuCodex &&
       parsedCapabilitySnapshot.data.policyHash !==
         createExecutionCapabilitySnapshot(
-          resolveExecutionCapability(codexFeishuCapabilityId),
+          resolveExecutionCapability(job.capabilityId ?? undefined),
         ).policyHash
     ) {
       return rejectQueuedGitHubActionsJob(
@@ -427,7 +432,8 @@ export async function executeQueuedGitHubActionsJob(
         trust.workspaceId !== job.invocation.workspaceId ||
         trust.appId !== anchor.appId ||
         trust.tenantKey !== anchor.tenantKey ||
-        (anchor.kind === 'CODEX_FEISHU_QA') !== isFeishuCodex ||
+        (anchor.kind === 'CODEX_FEISHU_QA') !== (isFeishuCodex && !isOffice) ||
+        (anchor.kind === 'CODEX_FEISHU_OFFICE') !== isOffice ||
         (isFeishuCodex &&
           anchor.chatType === 'GROUP' &&
           !trust.allowedGroupChatIds?.includes(anchor.chatId))
