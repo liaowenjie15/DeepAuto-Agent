@@ -1,11 +1,14 @@
 import { existsSync } from 'node:fs';
 import {
   codexFeishuAudience,
+  codexFeishuOfficeAudience,
+  codexFeishuOfficeWorkflow,
   codexFeishuPilotTextSchema,
   codexFeishuWorkflow,
   codexSmokeAudience,
   codexSmokeRepository,
   codexSmokeRepositoryId,
+  larkOfficePilotSchema,
 } from '@deepauto/contracts';
 import {
   createLarkTokenCipher,
@@ -23,7 +26,11 @@ import {
   createGitHubOAuthProvider,
   type GitHubAppCredentials,
 } from '@deepauto/github';
-import { createFeishuClient, createLarkOAuthProvider } from '@deepauto/lark';
+import {
+  createFeishuClient,
+  createLarkOAuthProvider,
+  createLarkOfficeCli,
+} from '@deepauto/lark';
 import { config as loadEnvironmentFile } from 'dotenv';
 import { z } from 'zod';
 import { createGatewayApp, type GatewayConfiguration } from './app';
@@ -36,6 +43,10 @@ import {
   type LarkIngressLeaseStore,
   startLarkIngressLeader,
 } from './lark-ingress-leader';
+import {
+  createLarkOfficeOperations,
+  isSingleOfficeDocument,
+} from './lark-office-operations';
 
 const optionalText = z.preprocess(
   (value) =>
@@ -89,6 +100,11 @@ const gatewayConfigurationSchema = z.object({
   LARK_CODEX_PILOT_CHAT_ID: optionalText,
   LARK_CODEX_PILOT_TEXT: z.string().optional(),
   LARK_CODEX_PILOT_TEXTS: optionalText,
+  LARK_CODEX_OFFICE_ENABLED: z.enum(['true', 'false']).default('false'),
+  LARK_CODEX_OFFICE_REQUESTS: optionalText,
+  LARK_CODEX_OFFICE_CLI_PATH: optionalText,
+  LARK_CODEX_OFFICE_CLI_CONFIG_DIR: optionalText,
+  LARK_CODEX_OFFICE_CLI_PROFILE: optionalText,
   LARK_TASK_CONTROL_ENABLED: z.enum(['true', 'false']).default('false'),
   LARK_CONVERSATION_ENABLED: z.enum(['true', 'false']).default('false'),
   LARK_ATTACHMENTS_ENABLED: z.enum(['true', 'false']).default('false'),
@@ -154,6 +170,7 @@ export type GatewayRuntimeConfiguration = {
     attachmentsEnabled?: boolean;
     attachmentCipher?: import('@deepauto/db').LarkTokenCipher;
     codexPilot?: LarkIngressConfiguration['codexPilot'];
+    officeReservedTexts?: readonly string[];
     redisUrl: string;
   };
 };
@@ -313,6 +330,97 @@ function parseLarkCodexPilot(
   )
     throw new Error('Gateway Feishu Codex configuration is invalid');
   return { memberId, groupChatId, texts: texts.data };
+}
+
+function reservedOfficeTexts(value: string | undefined): string[] | undefined {
+  if (!value) return undefined;
+  try {
+    const parsed = z
+      .array(z.object({ text: codexFeishuPilotTextSchema }))
+      .max(20)
+      .safeParse(JSON.parse(value));
+    return parsed.success ? parsed.data.map(({ text }) => text) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseLarkOffice(
+  environment: ParsedGatewayEnvironment,
+  feishu: GatewayConfiguration['codexFeishu'],
+  lark:
+    | {
+        appId: string;
+        appSecret: string;
+        tenantKey: string;
+        redirectUri: string;
+        encryptionKey: string;
+        botOpenId: string;
+      }
+    | undefined,
+  allowedGroups: readonly string[],
+  qa: LarkIngressConfiguration['codexPilot'],
+): GatewayConfiguration['codexFeishuOffice'] {
+  if (environment.LARK_CODEX_OFFICE_ENABLED !== 'true') return undefined;
+  try {
+    const executable = environment.LARK_CODEX_OFFICE_CLI_PATH;
+    const configDir = environment.LARK_CODEX_OFFICE_CLI_CONFIG_DIR;
+    const profile = environment.LARK_CODEX_OFFICE_CLI_PROFILE;
+    if (
+      !feishu ||
+      !lark ||
+      !executable ||
+      !configDir ||
+      !profile ||
+      !/^[A-Za-z0-9_-]{1,100}$/.test(profile) ||
+      !environment.LARK_CODEX_OFFICE_REQUESTS
+    )
+      throw new Error();
+    const pilot = larkOfficePilotSchema.parse({
+      memberId: environment.LARK_CODEX_PILOT_MEMBER_ID,
+      groupChatId: environment.LARK_CODEX_PILOT_CHAT_ID,
+      requests: JSON.parse(environment.LARK_CODEX_OFFICE_REQUESTS),
+    });
+    const texts = pilot.requests.map(({ text }) => text);
+    if (
+      !allowedGroups.includes(pilot.groupChatId) ||
+      new Set(texts).size !== texts.length ||
+      texts.some((text) => qa?.texts.includes(text) || text.startsWith('/')) ||
+      pilot.requests.some(
+        (request) =>
+          request.operation === 'read' &&
+          !isSingleOfficeDocument(request.text, request.url),
+      )
+    )
+      throw new Error();
+    return {
+      ...feishu,
+      scope: {
+        ...feishu.scope,
+        office: { memberId: pilot.memberId, groupChatId: pilot.groupChatId },
+      },
+      oidcTrustPolicy: {
+        ...feishu.oidcTrustPolicy,
+        audience: codexFeishuOfficeAudience,
+        workflowRef: `${codexSmokeRepository}/.github/workflows/${codexFeishuOfficeWorkflow}@refs/heads/main`,
+      },
+      service: {
+        pilot,
+        botOpenId: lark.botOpenId,
+        cli: createLarkOfficeCli({
+          executable,
+          configDir,
+          profile,
+          appId: lark.appId,
+        }),
+        oauth: createLarkOAuthProvider(lark),
+        cipher: createLarkTokenCipher(lark.encryptionKey),
+        client: createFeishuClient(lark),
+      },
+    };
+  } catch {
+    throw new Error('Gateway Feishu office configuration is invalid');
+  }
 }
 
 function parseGitHubAutomationConfiguration(
@@ -476,6 +584,13 @@ export function parseGatewayConfiguration(
       codexFeishu,
       allowedGroupChatIds,
     );
+    const codexFeishuOffice = parseLarkOffice(
+      parsed.data,
+      codexFeishu,
+      lark,
+      allowedGroupChatIds,
+      codexPilot,
+    );
     if (
       parsed.data.LARK_REPOSITORY_ANALYSIS_ENABLED === 'true' &&
       (!githubActions || !githubAppCredentials || !lark || !codexProxy)
@@ -532,6 +647,9 @@ export function parseGatewayConfiguration(
                 parsed.data.LARK_TASK_CONTROL_ENABLED === 'true',
               allowedGroupChatIds,
               codexPilot,
+              officeReservedTexts: reservedOfficeTexts(
+                parsed.data.LARK_CODEX_OFFICE_REQUESTS,
+              ),
               redisUrl,
             }
           : undefined,
@@ -635,6 +753,7 @@ export function parseGatewayConfiguration(
         codexProxy,
         codexSmoke,
         codexFeishu,
+        codexFeishuOffice,
         pilotAdmission,
         larkOAuth: lark
           ? {
@@ -678,6 +797,8 @@ export async function startGatewayRuntime(
   const larkConfiguration = configuration.lark;
   await prisma.$connect();
   const app = createGatewayApp({ ...configuration.appConfiguration, prisma });
+  const office = configuration.appConfiguration.codexFeishuOffice?.service;
+  const officeOperations = office && createLarkOfficeOperations(prisma, office);
   const ownsLarkLeaseStore = Boolean(
     larkConfiguration && !dependencies.larkIngressLeaseStore,
   );
@@ -700,6 +821,14 @@ export async function startGatewayRuntime(
                 {
                   ...larkConfiguration,
                   client: createFeishuClient(larkConfiguration),
+                  office:
+                    office && officeOperations
+                      ? {
+                          pilot: office.pilot,
+                          confirm: officeOperations.confirm,
+                          authorize: officeOperations.authorize,
+                        }
+                      : undefined,
                   githubAutomation:
                     configuration.appConfiguration.githubAutomation &&
                     configuration.appConfiguration.githubOAuth

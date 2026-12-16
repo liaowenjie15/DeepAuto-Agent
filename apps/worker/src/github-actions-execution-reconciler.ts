@@ -1,10 +1,11 @@
 import {
-  codexFeishuCapabilityId,
+  codexFeishuOfficeCapabilityId,
   codexFeishuRunAttempt,
   codexSmokeCapabilityId,
   codexSmokeReconciliationGraceMilliseconds,
   codexSmokeRunAttempt,
   type ExecutionResult,
+  isFeishuCodexCapability,
 } from '@deepauto/contracts';
 import {
   acceptExpiredExecutionCallback,
@@ -35,6 +36,7 @@ export type GitHubActionsExecutionReconcilerDependencies = Pick<
   | 'analysisExecutor'
   | 'smokeExecutor'
   | 'feishuCodexExecutor'
+  | 'feishuOfficeExecutor'
 > & {
   githubActionsExecutor: Pick<GitHubActionsExecutor, 'getStatus'>;
   now?: () => Date;
@@ -62,7 +64,7 @@ export function resultForState(
       safeSummary:
         capabilityId === codexSmokeCapabilityId
           ? 'GitHub Actions finished without an accepted Codex smoke answer.'
-          : capabilityId === codexFeishuCapabilityId
+          : isFeishuCodexCapability(capabilityId ?? null)
             ? 'GitHub Actions finished without an accepted Feishu Codex answer.'
             : 'GitHub Actions finished without an accepted code task result.',
       retryable: false,
@@ -163,8 +165,7 @@ export function startGitHubActionsExecutionReconciler(
       let reconciled = 0;
       for (const execution of expired) {
         const isSmoke = execution.capabilityId === codexSmokeCapabilityId;
-        const isFeishuCodex =
-          execution.capabilityId === codexFeishuCapabilityId;
+        const isFeishuCodex = isFeishuCodexCapability(execution.capabilityId);
         if (
           (isSmoke && execution.externalRunAttempt !== codexSmokeRunAttempt) ||
           (isFeishuCodex &&
@@ -179,7 +180,9 @@ export function startGitHubActionsExecutionReconciler(
         const executor = isSmoke
           ? dependencies.smokeExecutor
           : isFeishuCodex
-            ? dependencies.feishuCodexExecutor
+            ? execution.capabilityId === codexFeishuOfficeCapabilityId
+              ? dependencies.feishuOfficeExecutor
+              : dependencies.feishuCodexExecutor
             : execution.capabilityId === 'repository.analyze.v1'
               ? dependencies.analysisExecutor
               : execution.capabilityId === 'repository.change-pr.v1' ||

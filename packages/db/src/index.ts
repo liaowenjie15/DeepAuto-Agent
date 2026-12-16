@@ -20,6 +20,7 @@ export * from './lark-base-draft';
 export * from './lark-message';
 export * from './lark-notification';
 export * from './lark-oauth';
+export * from './lark-office-execution';
 export * from './lark-pull-request';
 export * from './lark-task-control';
 export * from './lark-task-control-command';

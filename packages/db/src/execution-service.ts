@@ -4,6 +4,7 @@ import {
   type CodexSmokeCallback,
   codexFeishuCallbackSchema,
   codexFeishuCapabilityId,
+  codexFeishuOfficeCapabilityId,
   codexFeishuPilotTextSchema,
   codexFeishuRunAttempt,
   codexSmokeCallbackSchema,
@@ -19,6 +20,7 @@ import {
   type ExecutionResult,
   executionCapabilitySnapshotSchema,
   executionResultSchema,
+  isFeishuCodexCapability,
 } from '@deepauto/contracts';
 import {
   AttemptStatus,
@@ -69,6 +71,7 @@ type CallbackAcceptanceOptions = {
   expiredClaimCutoff?: Date;
   expiredBootstrap?: boolean;
   rejectCancellation?: boolean;
+  officeDeliveryInvocationId?: string;
 };
 
 export type ExecutionRunIdentity = {
@@ -78,10 +81,11 @@ export type ExecutionRunIdentity = {
   feishu?: FeishuExecutionScope;
 };
 
-type FeishuExecutionScope = {
+export type FeishuExecutionScope = {
   workspaceId: string;
   appId: string;
   tenantKey: string;
+  office?: { memberId: string; groupChatId: string };
 };
 
 type BootstrapScope =
@@ -96,10 +100,20 @@ export const codeExecutionCapabilityWhere: Prisma.ExecutionWhereInput = {
         job: {
           OR: [
             { capabilityId: null },
-            { capabilityId: { not: codexFeishuCapabilityId } },
+            {
+              capabilityId: {
+                notIn: [codexFeishuCapabilityId, codexFeishuOfficeCapabilityId],
+              },
+            },
           ],
           NOT: {
-            invocation: { larkMessage: { is: { kind: 'CODEX_FEISHU_QA' } } },
+            invocation: {
+              larkMessage: {
+                is: {
+                  kind: { in: ['CODEX_FEISHU_QA', 'CODEX_FEISHU_OFFICE'] },
+                },
+              },
+            },
           },
         },
       },
@@ -120,20 +134,33 @@ function executionWorkflowScope(scope?: BootstrapScope) {
   if (scope === 'repository.analyze.v1') return { capabilityId: scope };
   if (!scope) return codeExecutionCapabilityWhere;
   if ('feishu' in scope) {
+    const office = scope.feishu.office;
+    const capabilityId = office
+      ? codexFeishuOfficeCapabilityId
+      : codexFeishuCapabilityId;
     return {
-      capabilityId: codexFeishuCapabilityId,
+      capabilityId,
       cancellationRequest: { is: null },
       attempt: {
         job: {
-          capabilityId: codexFeishuCapabilityId,
+          capabilityId,
           planConfirmation: { is: null },
           invocation: {
             source: 'FEISHU',
             workspaceId: scope.feishu.workspaceId,
+            actorId: office?.memberId,
             repositoryId: codexSmokeRepositoryId,
             larkMessage: {
               is: {
-                kind: 'CODEX_FEISHU_QA',
+                kind: office ? 'CODEX_FEISHU_OFFICE' : 'CODEX_FEISHU_QA',
+                ...(office
+                  ? {
+                      OR: [
+                        { chatType: 'P2P' },
+                        { chatType: 'GROUP', chatId: office.groupChatId },
+                      ],
+                    }
+                  : {}),
                 appId: scope.feishu.appId,
                 tenantKey: scope.feishu.tenantKey,
               },
@@ -159,7 +186,7 @@ function executionWorkflowScope(scope?: BootstrapScope) {
   } satisfies Prisma.ExecutionWhereInput;
 }
 
-function runWorkflowScope(run?: ExecutionRunIdentity) {
+export function runWorkflowScope(run?: ExecutionRunIdentity) {
   return executionWorkflowScope(
     run?.feishu
       ? { feishu: run.feishu }
@@ -820,7 +847,7 @@ export async function acceptCodexFeishuCallback(
   input: CodexFeishuCallback & { executionId: string; now?: Date },
   run: ExecutionRunIdentity & { feishu: FeishuExecutionScope },
 ): Promise<ExecutionCallbackResult> {
-  if (run.externalRunAttempt !== codexFeishuRunAttempt)
+  if (run.feishu.office || run.externalRunAttempt !== codexFeishuRunAttempt)
     return { accepted: false };
   const callback = codexFeishuCallbackSchema.parse({
     attemptId: input.attemptId,
@@ -835,12 +862,40 @@ export async function acceptCodexFeishuCallback(
   );
 }
 
+export function acceptCodexFeishuOfficeCallback(
+  prisma: PrismaClient,
+  input: {
+    executionId: string;
+    attemptId: string;
+    now?: Date;
+    result: CodexFeishuCallback['result'];
+    receiptText?: string;
+    officeDeliveryInvocationId?: string;
+  },
+  run: ExecutionRunIdentity,
+) {
+  if (!run.feishu?.office || run.externalRunAttempt !== codexFeishuRunAttempt)
+    return Promise.resolve({ accepted: false as const });
+  return acceptCodexQuestionCallback(
+    prisma,
+    input,
+    run,
+    input,
+    'Feishu Office',
+  );
+}
+
 function acceptCodexQuestionCallback(
   prisma: PrismaClient,
-  input: { executionId: string; now?: Date },
+  input: {
+    executionId: string;
+    now?: Date;
+    receiptText?: string;
+    officeDeliveryInvocationId?: string;
+  },
   run: ExecutionRunIdentity,
   callback: CodexSmokeCallback | CodexFeishuCallback,
-  label: 'Codex smoke' | 'Feishu Codex',
+  label: 'Codex smoke' | 'Feishu Codex' | 'Feishu Office',
 ): Promise<ExecutionCallbackResult> {
   const now = input.now ?? new Date();
   const failureSummaries = {
@@ -855,9 +910,13 @@ function acceptCodexQuestionCallback(
   const completed = callback.result.status === 'COMPLETED';
   const safeSummary =
     callback.result.status === 'COMPLETED'
-      ? `${label} question was answered.`
+      ? label === 'Feishu Office'
+        ? 'Feishu Office execution completed.'
+        : `${label} question was answered.`
       : callback.result.status === 'TIMED_OUT'
-        ? 'Feishu Codex CLI execution timed out.'
+        ? label === 'Feishu Office'
+          ? 'Feishu Office CLI execution timed out.'
+          : 'Feishu Codex CLI execution timed out.'
         : failureSummaries[callback.result.failureStage];
   return acceptWorkflowCallback(
     prisma,
@@ -892,9 +951,11 @@ function acceptCodexQuestionCallback(
             ],
     },
     run,
-    callback.result.status === 'COMPLETED'
-      ? callback.result.answerText
-      : undefined,
+    input.receiptText ??
+      (callback.result.status === 'COMPLETED'
+        ? callback.result.answerText
+        : undefined),
+    input.officeDeliveryInvocationId,
   );
 }
 
@@ -903,6 +964,7 @@ async function acceptWorkflowCallback(
   input: ExecutionCallbackByExecutionIdInput,
   run?: ExecutionRunIdentity,
   answerText?: string,
+  officeDeliveryInvocationId?: string,
 ): Promise<ExecutionCallbackResult> {
   const now = input.now ?? new Date();
   const capabilityWhere = runWorkflowScope(run);
@@ -958,6 +1020,7 @@ async function acceptWorkflowCallback(
     capabilityWhere,
     answerText,
     rejectCancellation: Boolean(run?.feishu),
+    officeDeliveryInvocationId,
   };
   if ('result' in input && input.result) {
     return acceptExecutionCallbackWithOptions(
@@ -1063,6 +1126,16 @@ async function acceptExecutionCallbackWithOptions(
       )
         return { accepted: false };
     }
+    if (
+      options.rejectCancellation &&
+      execution.capabilityId === codexFeishuOfficeCapabilityId
+    ) {
+      const runningWrite = await transaction.larkToolOperation.findFirst({
+        where: { state: 'CLAIMED', invocation: { job: { id: attempt.jobId } } },
+        select: { id: true },
+      });
+      if (runningWrite) return { accepted: false };
+    }
     const retryScheduled =
       !execution.cancellationRequest &&
       (execution.capabilityId === null ||
@@ -1084,6 +1157,20 @@ async function acceptExecutionCallbackWithOptions(
       },
     });
     if (updatedJob.count !== 1) return { accepted: false };
+
+    if (options.officeDeliveryInvocationId) {
+      const delivery = await transaction.larkMessage.updateMany({
+        where: {
+          invocationId: options.officeDeliveryInvocationId,
+          kind: 'CODEX_FEISHU_OFFICE',
+          invocation: { job: { id: attempt.jobId } },
+          finalReply: 'PENDING',
+        },
+        data: { finalReply: 'CLAIMED', finalReplyAt: now },
+      });
+      if (delivery.count !== 1)
+        throw new Error('Office delivery claim is unavailable');
+    }
 
     if (options.expiredBootstrap) {
       const expired = await transaction.execution.updateMany({
@@ -1130,7 +1217,7 @@ async function acceptExecutionCallbackWithOptions(
         retryable:
           result.retryable &&
           execution.capabilityId !== codexSmokeCapabilityId &&
-          execution.capabilityId !== codexFeishuCapabilityId,
+          !isFeishuCodexCapability(execution.capabilityId),
         logProvider: result.logReference
           ? logProviders[result.logReference.provider]
           : null,
@@ -1318,7 +1405,11 @@ export async function settleOverdueCodexQuestionExecutions(
     now.getTime() - codexSmokeReconciliationGraceMilliseconds,
   );
   const executions = await getExpiredBoundExecutionCallbacks(prisma, cutoff, {
-    in: [codexSmokeCapabilityId, codexFeishuCapabilityId],
+    in: [
+      codexSmokeCapabilityId,
+      codexFeishuCapabilityId,
+      codexFeishuOfficeCapabilityId,
+    ],
   });
   const settled: string[] = [];
   for (const execution of executions) {

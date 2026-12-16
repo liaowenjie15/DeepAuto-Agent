@@ -54,6 +54,7 @@ enum LarkMessageKind {
   ATTACHMENT
   ARTIFACT_CONTROL
   CODEX_FEISHU_QA
+  CODEX_FEISHU_OFFICE
 }
 
 enum LarkCodexCardStage {
@@ -372,6 +373,11 @@ model LarkWriteConfirmation {
   consumedAt      DateTime?
   invalidatedAt   DateTime?
   createdAt       DateTime @default(now())
+  officeCodeHash  String? @unique
+  officePreviousCodeHash String? @unique
+  officeOperationId String? @unique
+  officeOutcome   LarkToolOperationState?
+  officeOperation LarkToolOperation? @relation(fields: [officeOperationId], references: [id], onDelete: Cascade)
   member          WorkspaceMember @relation(fields: [actorId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
 
   @@index([workspaceId, actorId, conversationKey, expiresAt])
@@ -479,6 +485,7 @@ model LarkToolOperation {
   createdAt    DateTime @default(now())
   finishedAt   DateTime?
   invocation   Invocation @relation(fields: [invocationId], references: [id], onDelete: Cascade)
+  officeConfirmation LarkWriteConfirmation?
 
   @@index([invocationId, createdAt])
 }

@@ -26,7 +26,8 @@
     "dotenv": "17.4.2",
     "bullmq": "5.78.0",
     "ioredis": "5.10.1",
-    "pg": "8.20.0"
+    "pg": "8.20.0",
+    "zod": "4.4.3"
   },
   "devDependencies": {
     "@types/pg": "8.20.0",

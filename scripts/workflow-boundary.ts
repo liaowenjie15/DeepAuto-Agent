@@ -6,6 +6,10 @@ const CODEX_SMOKE_WORKFLOW_PATH = '.github/workflows/codex.yml';
 const CODEX_FEISHU_WORKFLOW_PATH =
   '.github/workflows/deepauto-feishu-codex.yml';
 
+const CODEX_OFFICE_WORKFLOW_PATH =
+  '.github/workflows/deepauto-feishu-office.yml';
+const CODEX_OFFICE_RUNNER_PATH = '.github/scripts/lark-office-runner.mjs';
+
 const FORBIDDEN_PATTERNS = [
   {
     message: 'must not reference GitHub Secrets directly',
@@ -242,6 +246,76 @@ export function inspectWorkflowBoundary(root: string): string[] {
     for (const { message, pattern } of FORBIDDEN_PATTERNS) {
       if (pattern.test(feishu))
         errors.push(`${CODEX_FEISHU_WORKFLOW_PATH}: ${message}`);
+    }
+  }
+
+  const officePath = join(root, CODEX_OFFICE_WORKFLOW_PATH);
+  if (existsSync(officePath)) {
+    const office = readFileSync(officePath, 'utf8');
+    const runnerPath = join(root, CODEX_OFFICE_RUNNER_PATH);
+    const runner = existsSync(runnerPath)
+      ? readFileSync(runnerPath, 'utf8')
+      : '';
+    const trigger = /^on:\s*\n([\s\S]*?)(?=^\S)/m.exec(office)?.[1] ?? '';
+    const events = [...trigger.matchAll(/^ {2}(\w+):/gm)].map(
+      (match) => match[1],
+    );
+    const inputs = [...trigger.matchAll(/^ {6}(\w+):/gm)].map(
+      (match) => match[1],
+    );
+    if (
+      events.join(',') !== 'workflow_dispatch' ||
+      inputs.sort().join(',') !== 'bootstrap_capability,execution_id' ||
+      !hasRequiredExecutionInput(office) ||
+      !/^ {6}bootstrap_capability:\n(?:^ {8}.*\n)*?^ {8}required: true$/m.test(
+        office,
+      ) ||
+      !/^run-name: DeepAuto Feishu Office \$\{\{\s*inputs\.execution_id\s*}}$/m.test(
+        office,
+      ) ||
+      !office.includes('github.sha == github.workflow_sha') ||
+      !office.includes("github.ref == 'refs/heads/main'") ||
+      !office.includes("github.run_attempt == '1'") ||
+      !office.includes('checkout -q --detach "$GITHUB_WORKFLOW_SHA"')
+    ) {
+      errors.push(
+        `${CODEX_OFFICE_WORKFLOW_PATH}: expected execution-bound dispatch from the main workflow commit`,
+      );
+    }
+    if (
+      !/^permissions: \{\}$/m.test(office) ||
+      !office.includes('id-token: write') ||
+      /^\s*(?!id-token:)[a-z-]+:\s*(?:read|write)\s*$/m.test(office) ||
+      !office.includes(`run: node ${CODEX_OFFICE_RUNNER_PATH}`) ||
+      /\$\{\{\s*inputs\.bootstrap_capability\s*}}/.test(office) ||
+      !runner.includes('deepauto-codex-feishu-office-v1') ||
+      !runner.includes('ACTIONS_ID_TOKEN_REQUEST_TOKEN') ||
+      !runner.includes('ACTIONS_ID_TOKEN_REQUEST_URL') ||
+      !runner.includes('GITHUB_EVENT_PATH') ||
+      !runner.includes("'@openai/codex@0.163.0'") ||
+      !/'exec',\s*'--ephemeral',\s*'--sandbox',\s*'read-only'/.test(runner) ||
+      !runner.includes("stdio: ['pipe', 'pipe', 'ignore']") ||
+      !runner.includes("'--json'") ||
+      !runner.includes('readCodexFinal(child.stdout)') ||
+      !runner.includes(
+        'enabled_tools = ["read_skill", "cli_help", "lark_cli"]',
+      ) ||
+      !runner.includes('default_tools_approval_mode = "approve"') ||
+      !/\[mcp_servers\.office\.tools\.lark_cli\]',\s*'output_token_limit = 32768'/.test(
+        runner,
+      ) ||
+      !runner.includes("'/codex/proxy/v1/lark-office/tool'") ||
+      /(?:\buses:|upload-artifact|GITHUB_STEP_SUMMARY|--output-last-message|--add-dir|--dangerously-bypass-|LARKSUITE_CLI_USER_ACCESS_TOKEN)/.test(
+        office + runner,
+      )
+    ) {
+      errors.push(
+        `${CODEX_OFFICE_WORKFLOW_PATH}: expected OIDC-only, ephemeral Codex with Gateway-controlled office tools`,
+      );
+    }
+    for (const { message, pattern } of FORBIDDEN_PATTERNS) {
+      if (pattern.test(office) || pattern.test(runner))
+        errors.push(`${CODEX_OFFICE_WORKFLOW_PATH}: ${message}`);
     }
   }
 

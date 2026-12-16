@@ -313,3 +313,41 @@ WHERE i."workspaceId" = :'workspace_id'
 ```
 
 在本机 `psql` 会话用 `\set` 为这四个变量赋值。成功时检查 Job、Attempt 和 Execution 为 `COMPLETED`，`externalRunAttempt` 为 `1`，`hasAnswer` 为真，以及 `finalReply` 为 `SENT`。在同一线程内连续向机器人发送两条不同的白名单文本，核对不同执行 ID 和串行领取。验证开关关闭时，可对同一消息 ID 做重投，原任务和原会话回执应保持唯一。
+
+## 14. 任务三 · 飞书办公试点
+
+办公消息使用 `CODEX_FEISHU_OFFICE`、`codex.feishu-office.v1` 和 `deepauto-feishu-office.yml`。Gateway 按成员、群聊或私聊及完整测试文本准入，并将当时的请求和目标配置哈希与消息一起落库。现有消息 ID、Job Outbox 和会话锁用于去重、入队及同线程串行。Worker 负责表情、状态卡和写入回执。
+
+公开 Actions 只接收执行 ID 和一次性领取凭证。工作流固定为 `liaowenjie15/DeepAuto-Agent` 的 `main` 首次运行，使用本次工作流提交中的 Runner 与 27 个 `lark-*` Skill。Runner 保留相对目录，启动时检查入口和本地链接，使用 Codex CLI 0.163.0 和按 SHA-256 校验的 lark-cli 1.0.98。Runner 本地工具可读 Skill、查命令帮助并向 Gateway 提交参数数组。Gateway 将请求绑定仓库、工作流、OIDC Run 和 DeepAuto Attempt，只执行该测试请求获准的命令与参数。
+
+Gateway 通过 lark-cli 调用 Docx 的纯文本接口。获准的共享人工测试正文通过本次 Runner 的 MCP 工具返回，原 Codex 执行将工具结果带入 Responses 续轮，并由 Gateway 把最终回答发回原会话。私聊 OAuth 正文由 Gateway 在内存中交给配置模型生成当前回复。两条读取路径的正文均限制为 24 KiB，审计失败、身份变化或超限都会结束读取。读取正文和最终回复只用内存传递。公开 Actions 只输出固定阶段信息，Codex 使用临时会话。Gateway 需要在同一实例处理该轮工具与回调，HTTPS 转发为办公工具请求预留至少 230 秒。进程中断时，Worker 按现有超时规则收尾。
+
+Codex 通过办公 MCP 命名空间调用 `read_skill`、`cli_help` 和 `lark_cli`。Runner 仅对这三个工具启用无人值守调用，Gateway 继续核对飞书身份、资源和写入权限。共享文档续轮按完整正文核对 SHA-256，Codex 的耗时提示不计入正文。
+
+Gateway 在领取实际操作前校验命令，允许 Codex 纠正参数。本轮三次不匹配后关闭办公工具。领取后沿用持久化写入去重，提供方结果不明时须核对原资源。
+
+### 本机配置
+
+1. 新工作流随代码经 PR 进入 `main` 后，沿用任务二的 HTTPS origin、GitHub App、上游模型、工作区和仓库配置。Gateway、Worker 和 Actions 仓库 Variable 都使用 `DEEPAUTO_CODEX_FEISHU_GATEWAY_URL`。使用 ngrok 时关闭流量检查。在已加载本机数据库配置的终端运行 `bun run --cwd packages/db migrate:deploy`，应用 `20261215020000_codex_feishu_office`。运行 `bun run db:generate` 生成 Prisma 客户端，再启动新版 Gateway 和 Worker。
+2. 在 Gateway 机器安装 lark-cli 1.0.98，在单独目录初始化与接收消息的飞书应用匹配的 Bot profile。该 profile 不登录用户。在 `LARK_CODEX_OFFICE_CLI_PATH` 填原生二进制绝对路径，`LARK_CODEX_OFFICE_CLI_CONFIG_DIR` 填受限配置目录绝对路径，`LARK_CODEX_OFFICE_CLI_PROFILE` 填 profile 名。Gateway 使用数据库中已绑定的 OAuth 权限，Runner 只需现有的 OIDC 设置。用 Compose 运行 Gateway 时，通过本机 override 挂载与容器系统、架构相符的原生二进制和受限配置目录，三个 CLI 设置使用容器内部路径。
+3. 沿用 `LARK_CODEX_PILOT_MEMBER_ID` 与 `LARK_CODEX_PILOT_CHAT_ID`。在 Gateway 本机将 `LARK_CODEX_OFFICE_REQUESTS` 配为 1 至 20 条互异的 JSON 对象，`text` 是去掉群聊开头 @ 后的规范化原文。具体目标、标题、人工测试正文、正文格式和字段名都要事先确定。创建请求填写 `format: "markdown"` 和 `content`，正文可用纯文字、标题和列表，最多 1,000 个字符。旧的仅标题创建配置需补齐这两项。`read` 文案需要带上唯一的完整 Docx 链接，`identity: "user"` 只在私聊准入。`fieldEditorsVerified: true` 由管理员检查专用测试表的结构管理权限后填写。源仓库和 Actions 配置只使用示例占位符。
+4. 在试点成员私聊发送 `/office-authorize` 可更新办公 OAuth 授权，完成后回原会话重发请求。确认权限和配置后，在 Gateway 启用 `LARK_CODEX_OFFICE_ENABLED=true`。该开关独立于问答开关。
+
+示例配置中的链接、标识和数据均为占位符。
+
+```json
+[
+  { "operation": "read", "text": "请总结 https://sandbox.example.feishu.cn/docx/DemoShared01", "url": "https://sandbox.example.feishu.cn/docx/DemoShared01", "identity": "bot" },
+  { "operation": "read", "text": "请总结 https://sandbox.example.feishu.cn/docx/DemoPrivate01", "url": "https://sandbox.example.feishu.cn/docx/DemoPrivate01", "identity": "user" },
+  { "operation": "create", "text": "请在试点目录创建《办公验收》并申请转让给我", "folderToken": "DemoFolder01", "title": "办公验收", "format": "markdown", "content": "## 验收记录\n\n- 这是一条人工测试记录。" },
+  { "operation": "field", "text": "请在试点表新增文本字段「办公验收」", "appToken": "DemoAppToken01", "tableId": "tblDemo01", "name": "办公验收", "fieldEditorsVerified": true }
+]
+```
+
+### 验收与恢复
+
+- 用群 @ 读取共享测试文档，再用私聊读取仅召唤者能访问的测试文档。两条回复各回原会话。共享文档使用一条消息中未给出的人工事实，核对原 Codex 执行根据 CLI 工具结果回答。用错误成员、非试点群或私读请求在群里重试，均无法启动办公读取。查 Actions 时只预期固定阶段状态。
+- 创建测试文档后，从回执链接打开文档，核对配置中的标题与正文。再核对回执里的接收人及 Bot 的完整访问权限说明。发起人在同一线程或私聊发送回执里的 `/office-confirm` 命令。确认有效期为 30 分钟，群聊需在原线程 @ 机器人。其他成员、其他话题和重复确认无法再执行。确认过期或飞书明确拒绝时，原发起人在原会话使用 `/office-reconfirm` 和旧确认码，为同一文档取得新的确认。提供方结果待核对时，沿原链接检查实际所有权。
+- 在指定测试表新增一个文本字段，核对回执 ID、字段名和类型。再次发出同一请求可读回已存在的同名文本字段。已存在不同类型字段时应返回冲突。如果 CLI 写入缺少可验证回执，查表结构和 `LarkToolOperation` 的 `UNKNOWN` 状态。
+- 按上一节查询将飞书原消息 ID 关联 `LarkMessage`、`Job`、`JobAttempt` 和 `Execution`。办公 Run 标题为 `DeepAuto Feishu Office <execution-id>`。用 `LarkToolOperation.invocationId` 检查 CLAIMED、SUCCEEDED、UNKNOWN 或 REJECTED，用 `LarkWriteConfirmation.officeOperationId` 查转让是否消费及结果。只查询标识、时间和状态，保持正文和凭据字段在诊断输出之外。
+- 常规回滚先停止发送试点文案，等待已领取任务和待确认转让收尾后关闭 `LARK_CODEX_OFFICE_ENABLED`。关闭后 Gateway 拒绝新的办公领取和转让确认，现有回执和超时对账继续处理。保留 `LARK_CODEX_OFFICE_REQUESTS`，让旧试点文案继续保留在办公路由，避免命中旧的 Base 写入入口。数据库迁移为增量添加，回滚应用时保留历史审计和迁移。遇到待核对的外部写入时先查实际飞书资源。

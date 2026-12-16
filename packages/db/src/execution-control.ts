@@ -1,6 +1,6 @@
 import {
-  codexFeishuCapabilityId,
   codexSmokeCapabilityId,
+  isFeishuCodexCapability,
 } from '@deepauto/contracts';
 import {
   AttemptStatus,
@@ -337,7 +337,7 @@ export async function recordExternalExecutionTerminalStatus(
     if (
       !execution ||
       ((execution.capabilityId === codexSmokeCapabilityId ||
-        execution.capabilityId === codexFeishuCapabilityId) &&
+        isFeishuCodexCapability(execution.capabilityId)) &&
         input.status === ExecutionStatus.COMPLETED)
     )
       return false;

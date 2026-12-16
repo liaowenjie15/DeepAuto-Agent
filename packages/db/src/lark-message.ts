@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
   codexFeishuCapabilityId,
+  codexFeishuOfficeCapabilityId,
   codexFeishuPilotTextSchema,
   codexSmokeRepositoryId,
   createExecutionCapabilitySnapshot,
@@ -46,14 +47,18 @@ export function isLarkRepositoryAnalysisInstruction(
   );
 }
 
-const codexJobWhere = { capabilityId: codexFeishuCapabilityId } as const;
+const codexCapabilityIds = [
+  codexFeishuCapabilityId,
+  codexFeishuOfficeCapabilityId,
+];
+const codexJobWhere = { capabilityId: { in: codexCapabilityIds } };
 const terminalJobStatuses = ['COMPLETED', 'FAILED', 'CANCELLED'] as const;
 
 export function larkCodexMessageWhere(scope: LarkScope) {
   return {
     appId: scope.appId,
     tenantKey: scope.tenantKey,
-    kind: 'CODEX_FEISHU_QA',
+    kind: { in: ['CODEX_FEISHU_QA', 'CODEX_FEISHU_OFFICE'] },
     invocation: {
       source: 'FEISHU',
       workspaceId: scope.workspaceId,
@@ -91,7 +96,7 @@ export async function listPendingLarkCodexCards(
                     status: 'RUNNING',
                     execution: {
                       is: {
-                        capabilityId: codexFeishuCapabilityId,
+                        ...codexJobWhere,
                         status: 'RUNNING',
                         externalRunId: { not: null },
                         bootstrapUsedAt: { not: null },
@@ -117,6 +122,7 @@ export async function listPendingLarkCodexCards(
     take: 20,
     select: {
       id: true,
+      kind: true,
       invocationId: true,
       appId: true,
       tenantKey: true,
@@ -235,7 +241,7 @@ export async function createOrGetLarkMessage(
     repositoryAnalysisEnabled?: boolean;
     githubAutomation?: 'reserve' | 'authorized';
     githubAutomationGroup?: boolean;
-    codexFeishu?: { idempotencyKey: string };
+    codexFeishu?: { idempotencyKey: string; officePolicyHash?: string };
     attachments?: readonly InboundAttachmentReference[];
     attachmentCipher?: LarkTokenCipher;
   },
@@ -261,9 +267,15 @@ export async function createOrGetLarkMessage(
   );
   const control = parseLarkTaskControlCommand(input.authorized.instruction);
   const codex = input.codexFeishu;
+  const officePolicyHash = codex?.officePolicyHash;
+  const codexCapabilityId = officePolicyHash
+    ? codexFeishuOfficeCapabilityId
+    : codexFeishuCapabilityId;
   if (
     codex &&
-    (attachmentReferences.length ||
+    ((officePolicyHash !== undefined &&
+      !/^[a-f0-9]{64}$/.test(officePolicyHash)) ||
+      attachmentReferences.length ||
       attachmentCommand ||
       analysisCommand ||
       control ||
@@ -300,7 +312,9 @@ export async function createOrGetLarkMessage(
       createHash('sha256').update(input.authorized.instruction).digest('hex')
     : undefined;
   const kind: LarkMessageKind = codex
-    ? 'CODEX_FEISHU_QA'
+    ? officePolicyHash
+      ? 'CODEX_FEISHU_OFFICE'
+      : 'CODEX_FEISHU_QA'
     : attachmentReferences.length ||
         /^\/attachment(?:\s|$)/i.test(input.authorized.instruction.trim())
       ? 'ATTACHMENT'
@@ -341,7 +355,7 @@ export async function createOrGetLarkMessage(
                   input.authorized.conversationKey,
                   codex.idempotencyKey,
                   createExecutionCapabilitySnapshot(
-                    resolveExecutionCapability(codexFeishuCapabilityId),
+                    resolveExecutionCapability(codexCapabilityId),
                   ),
                 ),
               },
@@ -353,6 +367,7 @@ export async function createOrGetLarkMessage(
             senderOpenId: input.senderOpenId,
             chatType: input.chatType === 'p2p' ? 'P2P' : 'GROUP',
             contextSource:
+              officePolicyHash ??
               automationRoute ??
               (attachmentReferences.length || attachmentCommand
                 ? 'ATTACHMENT_BOUND'
@@ -503,8 +518,10 @@ export async function createOrGetLarkMessage(
     }
     const job = existing.invocation.job;
     if (
-      existing.kind === 'CODEX_FEISHU_QA' &&
-      job?.capabilityId !== codexFeishuCapabilityId
+      (existing.kind === 'CODEX_FEISHU_QA' &&
+        job?.capabilityId !== codexFeishuCapabilityId) ||
+      (existing.kind === 'CODEX_FEISHU_OFFICE' &&
+        job?.capabilityId !== codexFeishuOfficeCapabilityId)
     )
       throw new Error('Feishu Codex route has no matching job');
     if (
@@ -794,6 +811,7 @@ export async function markStaleLarkDeliveriesUnknown(
           in: Array<
             | 'CHAT'
             | 'CODEX_FEISHU_QA'
+            | 'CODEX_FEISHU_OFFICE'
             | 'PLAN_EXECUTION'
             | 'CONVERSATION'
             | 'REPOSITORY_ANALYSIS'

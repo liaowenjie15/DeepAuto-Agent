@@ -1,6 +1,9 @@
 import {
   codexFeishuAudience,
   codexFeishuCallbackSchema,
+  codexFeishuOfficeAudience,
+  codexFeishuOfficeCallbackSchema,
+  codexFeishuOfficeWorkflow,
   codexFeishuRunAttempt,
   codexFeishuWorkflow,
   codexSmokeAudience,
@@ -11,6 +14,7 @@ import {
   executionEventSchema,
   executionProgressRequestSchema,
   executionResultSchema,
+  larkOfficeCommandSchema,
   prReviewResultSchema,
 } from '@deepauto/contracts';
 import {
@@ -75,6 +79,10 @@ import {
   parseGitHubExecutionControlCommand,
 } from './execution-control-command';
 import { admitGitHubAutomationComment } from './github-automation-ingress';
+import {
+  createLarkOfficeService,
+  type LarkOfficeServiceConfiguration,
+} from './lark-office-routes';
 import {
   type AnalysisGatewayConfiguration,
   mountRepositoryAnalysisRoutes,
@@ -168,6 +176,9 @@ export type GatewayConfiguration = {
     scope: NonNullable<ExecutionRunIdentity['feishu']>;
     proxy: CodexProxyConfiguration;
   };
+  codexFeishuOffice?: NonNullable<GatewayConfiguration['codexFeishu']> & {
+    service: LarkOfficeServiceConfiguration;
+  };
   pilotAdmission?: PilotAdmissionProvider;
   executionService?: GatewayExecutionService;
   now?: () => Date;
@@ -260,6 +271,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
   }
   const smoke = configuration.codexSmoke;
   const feishu = configuration.codexFeishu;
+  const office = configuration.codexFeishuOffice;
   if (smoke) {
     const policy = smoke.oidcTrustPolicy;
     if (
@@ -279,8 +291,11 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
   }
   if (feishu) {
     const policy = feishu.oidcTrustPolicy;
+    const { workspaceId, appId, tenantKey } = feishu.scope;
     if (
-      !Object.values(feishu.scope).every((value) => value.trim()) ||
+      ![workspaceId, appId, tenantKey].every(
+        (value) => typeof value === 'string' && value.trim(),
+      ) ||
       policy.audience !== codexFeishuAudience ||
       policy.repository !== codexSmokeRepository ||
       policy.repositoryId !== codexSmokeRepositoryId ||
@@ -292,6 +307,24 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         policy.workflowRef
     )
       throw new Error('GitHub Feishu Codex workflow OIDC policy is invalid');
+  }
+  if (office) {
+    const policy = office.oidcTrustPolicy;
+    const pilot = office.service.pilot;
+    if (
+      office.scope.office?.memberId !== pilot.memberId ||
+      office.scope.office?.groupChatId !== pilot.groupChatId ||
+      policy.audience !== codexFeishuOfficeAudience ||
+      policy.repository !== codexSmokeRepository ||
+      policy.repositoryId !== codexSmokeRepositoryId ||
+      policy.workflowRef !==
+        `${codexSmokeRepository}/.github/workflows/${codexFeishuOfficeWorkflow}@refs/heads/main` ||
+      policy.ref !== 'refs/heads/main' ||
+      policy.eventName !== 'workflow_dispatch' ||
+      configuration.githubActions?.oidcTrustPolicy.workflowRef ===
+        policy.workflowRef
+    )
+      throw new Error('GitHub Feishu Office workflow OIDC policy is invalid');
   }
   const app = new Hono();
   const executionService: GatewayExecutionService =
@@ -307,9 +340,19 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     : undefined;
   const smokeProxy = smoke && configuredCodexProxy(smoke.proxy);
   const feishuProxy = feishu && configuredCodexProxy(feishu.proxy);
-  const signingProxy = codexProxy ?? smokeProxy ?? feishuProxy;
+  const officeProxy = office && configuredCodexProxy(office.proxy);
+  const officeService =
+    office &&
+    officeProxy &&
+    createLarkOfficeService(
+      configuration.prisma,
+      office.service,
+      office.scope,
+      { ...officeProxy, fetch: office.proxy.fetch },
+    );
+  const signingProxy = codexProxy ?? smokeProxy ?? feishuProxy ?? officeProxy;
   if (
-    [codexProxy, smokeProxy, feishuProxy].some(
+    [codexProxy, smokeProxy, feishuProxy, officeProxy].some(
       (proxy) =>
         proxy && proxy.sessionTokenSecret !== signingProxy?.sessionTokenSecret,
     )
@@ -334,13 +377,20 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       !smokeClaims &&
       feishu &&
       (await verifyActionsRequest(authorization, feishu));
-    const claims = codeClaims || smokeClaims || feishuClaims;
+    const officeClaims =
+      !codeClaims &&
+      !smokeClaims &&
+      !feishuClaims &&
+      office &&
+      (await verifyActionsRequest(authorization, office));
+    const claims = codeClaims || smokeClaims || feishuClaims || officeClaims;
     if (
       !claims ||
       !/^[1-9]\d*$/.test(String(claims.run_id)) ||
       !Number.isSafeInteger(Number(claims.run_id)) ||
       (smokeClaims && claims.run_attempt !== codexSmokeRunAttempt) ||
-      (feishuClaims && claims.run_attempt !== codexFeishuRunAttempt)
+      ((feishuClaims || officeClaims) &&
+        claims.run_attempt !== codexFeishuRunAttempt)
     )
       return null;
 
@@ -348,7 +398,11 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       externalRunId: BigInt(claims.run_id),
       externalRunAttempt: claims.run_attempt,
       smokeWorkspaceId: smokeClaims ? smoke?.workspaceId : undefined,
-      ...(feishuClaims ? { feishu: feishu?.scope } : {}),
+      ...(officeClaims
+        ? { feishu: office?.scope }
+        : feishuClaims
+          ? { feishu: feishu?.scope }
+          : {}),
     };
   }
 
@@ -703,7 +757,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
   app.post(
     '/github/actions/executions/:executionId/bootstrap',
     async (context) => {
-      if (!configuration.githubActions && !smoke && !feishu) {
+      if (!configuration.githubActions && !smoke && !feishu && !office) {
         return context.json(
           { error: 'GitHub Actions execution is not configured' },
           404,
@@ -749,8 +803,17 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       if (!bootstrap)
         return context.json({ error: 'execution is unavailable' }, 404);
 
+      const payload = run.feishu?.office
+        ? await officeService?.bootstrap(
+            bootstrap.executionId,
+            bootstrap.attemptId,
+            run,
+          )
+        : bootstrap;
+      if (!payload)
+        return context.json({ error: 'execution is unavailable' }, 404);
       context.header('Cache-Control', 'no-store');
-      return context.json(bootstrap);
+      return context.json(payload);
     },
   );
 
@@ -769,7 +832,9 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       }
 
       const proxy = run.feishu
-        ? feishuProxy
+        ? run.feishu.office
+          ? officeProxy
+          : feishuProxy
         : run.smokeWorkspaceId
           ? smokeProxy
           : codexProxy;
@@ -788,6 +853,12 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       if (!bootstrap)
         return context.json({ error: 'execution is unavailable' }, 404);
 
+      if (
+        run.feishu?.office &&
+        !(await officeService?.bootstrap(executionId, bootstrap.attemptId, run))
+      )
+        return context.json({ error: 'execution is unavailable' }, 404);
+
       const expiresAt = new Date(
         now.getTime() +
           (proxy.sessionTtlMilliseconds ?? defaultCodexSessionTtlMilliseconds),
@@ -802,7 +873,10 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         secret: proxy.sessionTokenSecret,
         now,
         smokeRun: run.smokeWorkspaceId ? boundRun : undefined,
-        feishuRun: run.feishu ? boundRun : undefined,
+        feishuRun: run.feishu && !run.feishu.office ? boundRun : undefined,
+        officeRun: run.feishu?.office
+          ? { ...boundRun, attemptId: bootstrap.attemptId }
+          : undefined,
       });
       context.header('Cache-Control', 'no-store');
       return context.json({
@@ -975,6 +1049,40 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     },
   );
 
+  app.post('/codex/proxy/v1/lark-office/tool', async (context) => {
+    if (!officeService || !officeProxy) return context.notFound();
+    const token = bearerToken(context.req.header('authorization'));
+    if (!token) return context.json({ error: 'invalid proxy token' }, 401);
+    const claims = await verifyExecutionProxyToken(
+      token,
+      officeProxy.sessionTokenSecret,
+      configuration.now?.(),
+    ).catch(() => null);
+    const binding = claims && officeService.bindingFor(claims);
+    if (!binding)
+      return context.json({ error: 'execution is unavailable' }, 403);
+    const body = larkOfficeCommandSchema.safeParse(
+      await readBoundedJson(context.req.raw, 12 * 1024),
+    );
+    if (!body.success)
+      return context.json({ error: 'invalid office command' }, 400);
+    if (
+      !(await verifyExecutionProxyToken(
+        token,
+        officeProxy.sessionTokenSecret,
+        configuration.now?.(),
+      ).catch(() => null))
+    )
+      return context.json({ error: 'invalid proxy token' }, 401);
+    const result = await officeService
+      .tool(binding, body.data.args)
+      .catch(() => null);
+    if (!result)
+      return context.json({ error: 'office command unavailable' }, 409);
+    context.header('Cache-Control', 'no-store');
+    return context.json(result);
+  });
+
   app.post('/codex/proxy/v1/responses', async (context) => {
     const signing = signingProxy;
     if (!signing) {
@@ -996,6 +1104,45 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         signing.sessionTokenSecret,
         now,
       );
+      if (claims.office_run) {
+        const binding = officeService?.bindingFor(claims);
+        if (!officeService || !binding)
+          return context.json({ error: 'execution is unavailable' }, 403);
+        const body = await readBoundedJson(
+          context.req.raw,
+          maximumCodexRequestBytes,
+        );
+        if (!isJsonObject(body))
+          return context.json({ error: 'invalid Codex request JSON' }, 400);
+        if (
+          !(await verifyExecutionProxyToken(
+            token,
+            signing.sessionTokenSecret,
+            configuration.now?.(),
+          ).catch(() => null))
+        )
+          return context.json({ error: 'invalid proxy token' }, 401);
+        const response = await officeService
+          .model(binding, body, context.req.raw.signal)
+          .catch(() => null);
+        if (!response)
+          return context.json(
+            { error: 'office model session unavailable' },
+            403,
+          );
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => undefined);
+          return context.json({ error: 'Codex upstream is unavailable' }, 502);
+        }
+        return new Response(response.body, {
+          status: response.status,
+          headers: {
+            'cache-control': 'no-store',
+            'content-type':
+              response.headers.get('content-type') ?? 'application/json',
+          },
+        });
+      }
       if (claims.feishu_run) {
         if (!feishu || !feishuProxy)
           return context.json({ error: 'execution is unavailable' }, 403);
@@ -1140,7 +1287,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
   app.post(
     '/github/actions/executions/:executionId/callback',
     async (context) => {
-      if (!configuration.githubActions && !smoke && !feishu) {
+      if (!configuration.githubActions && !smoke && !feishu && !office) {
         return context.json(
           { error: 'GitHub Actions execution is not configured' },
           404,
@@ -1156,6 +1303,29 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
 
       const executionId = context.req.param('executionId');
       const now = configuration.now?.();
+      if (run.feishu?.office && officeService) {
+        const body = codexFeishuOfficeCallbackSchema.safeParse(
+          await readBoundedJson(context.req.raw, 24 * 1024),
+        );
+        if (!body.success)
+          return context.json({ error: 'invalid callback payload' }, 400);
+        try {
+          const settled = await officeService.callback(
+            executionId,
+            body.data,
+            run,
+            now,
+          );
+          return settled
+            ? context.json(
+                { status: 'accepted', executionStatus: settled.status },
+                202,
+              )
+            : context.json({ status: 'rejected' }, 409);
+        } catch {
+          return context.json({ error: 'callback unavailable' }, 503);
+        }
+      }
       if (run.feishu) {
         const body = codexFeishuCallbackSchema.safeParse(
           await readBoundedJson(context.req.raw, 32 * 1024),

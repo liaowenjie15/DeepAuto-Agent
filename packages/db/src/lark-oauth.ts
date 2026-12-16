@@ -7,6 +7,7 @@ export const larkDocumentPermissionScope = 'docs:permission.member:auth';
 const allowedUserScopes = new Set([
   'offline_access',
   'docx:document:readonly',
+  'drive:drive.metadata:readonly',
   'wiki:wiki:readonly',
   'docx:document:create',
   'docx:document:write_only',
@@ -189,6 +190,32 @@ export async function saveLarkUserConnection(
     update: data,
   });
   return true;
+}
+
+export async function getRetainedLarkOAuthScopes(
+  prisma: PrismaClient,
+  input: {
+    workspaceId: string;
+    actorId: string;
+    appId: string;
+    tenantKey: string;
+    expectedOpenId: string;
+  },
+): Promise<string[]> {
+  const connection = await prisma.larkUserConnection.findFirst({
+    where: {
+      workspaceId: input.workspaceId,
+      actorId: input.actorId,
+      appId: input.appId,
+      tenantKey: input.tenantKey,
+      openId: input.expectedOpenId,
+      member: { is: { active: true, larkOpenId: input.expectedOpenId } },
+    },
+    select: { scopes: true },
+  });
+  return (
+    connection?.scopes.filter((scope) => allowedUserScopes.has(scope)) ?? []
+  );
 }
 
 export async function getLarkUserAccessToken(

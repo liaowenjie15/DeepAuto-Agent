@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { codexFeishuCapabilityId, codexFeishuWorkflow } from './codex-feishu';
+import {
+  codexFeishuOfficeCapabilityId,
+  codexFeishuOfficeWorkflow,
+} from './codex-feishu-office';
 import { codexSmokeCapabilityId } from './codex-smoke';
 import { repositoryAnalysisCapabilitySchema } from './repository-analysis';
 
@@ -95,11 +99,23 @@ const codexFeishuExecutionCapabilitySchema =
     callbackSchema: z.literal('codex-feishu-result.v1'),
   });
 
+const codexFeishuOfficeExecutionCapabilitySchema =
+  codexFeishuExecutionCapabilitySchema.extend({
+    id: z.literal(codexFeishuOfficeCapabilityId),
+    workflow: z.literal(codexFeishuOfficeWorkflow),
+    workflowPath: z.literal(`.github/workflows/${codexFeishuOfficeWorkflow}`),
+    promptAdapter: z.literal('gateway-codex-feishu-office-bootstrap-v1'),
+    toolProfile: z.literal('codex-feishu-office'),
+    writePolicy: z.literal('gateway-feishu-office'),
+    callbackSchema: z.literal('codex-feishu-office-result.v1'),
+  });
+
 export const executionCapabilitySchema = z.discriminatedUnion('id', [
   changeExecutionCapabilitySchema,
   repositoryAnalysisCapabilitySchema,
   codexSmokeExecutionCapabilitySchema,
   codexFeishuExecutionCapabilitySchema,
+  codexFeishuOfficeExecutionCapabilitySchema,
 ]);
 
 export type ExecutionCapability = z.infer<typeof executionCapabilitySchema>;
@@ -214,6 +230,28 @@ export const registeredExecutionCapabilities: readonly ExecutionCapability[] = [
     writePolicy: 'none',
     validationTargets: ['verify:capabilities'],
     callbackSchema: 'codex-feishu-result.v1',
+    owner: 'platform-security',
+    risk: 'high',
+    securityReview: 'required',
+  },
+  {
+    id: codexFeishuOfficeCapabilityId,
+    allowedSources: ['feishu'],
+    repositoryAllowlist: 'workspace-enabled',
+    executor: 'github-actions-codex',
+    workflow: codexFeishuOfficeWorkflow,
+    workflowPath: `.github/workflows/${codexFeishuOfficeWorkflow}`,
+    workflowRef: 'main',
+    promptAdapter: 'gateway-codex-feishu-office-bootstrap-v1',
+    toolProfile: 'codex-feishu-office',
+    sandbox: 'read-only',
+    allowsAdditionalWritableDirectories: false,
+    usesUserConfig: false,
+    persistsSession: false,
+    maximumDurationMinutes: 10,
+    writePolicy: 'gateway-feishu-office',
+    validationTargets: ['verify:capabilities'],
+    callbackSchema: 'codex-feishu-office-result.v1',
     owner: 'platform-security',
     risk: 'high',
     securityReview: 'required',
