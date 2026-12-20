@@ -1171,7 +1171,7 @@ describe('persistence and queue integration', () => {
     expect(published).toContainEqual({
       name: 'execution-control',
       data: { outboxEventId: cancellationOutbox.id },
-      jobId: `execution-control:${cancellationOutbox.id}`,
+      jobId: `execution-control-${cancellationOutbox.id}`,
     });
 
     const control = await getExecutionCancellationControl(

@@ -273,3 +273,112 @@ test('uses a persisted Run ID without scanning workflow runs again', async () =>
   ).resolves.toMatchObject({ state: 'completed', externalRunId: 41n });
   expect(runIds).toEqual([41]);
 });
+
+test('E05 pinned question runs preserve remote timeouts without cancelling or guessing a Run', async () => {
+  const repository = 'liaowenjie15/DeepAuto-Agent';
+  for (const [capability, workflow, title] of [
+    ['codex.smoke.v1', 'codex.yml', 'DeepAuto Codex smoke'],
+    [
+      'codex.feishu-qa.v1',
+      'deepauto-feishu-codex.yml',
+      'DeepAuto Feishu Codex',
+    ],
+  ] as const) {
+    const lookups: unknown[] = [];
+    let cancels = 0;
+    let dispatches = 0;
+    let conclusion = 'timed_out';
+    let displayTitle = `${title} synthetic`;
+    const executor = new GitHubActionsExecutor(
+      { repository, repositoryId: '1423344804', workflow, workflowRef: 'main' },
+      {
+        async getRun(input) {
+          lookups.push(input);
+          return {
+            ...workflowRun,
+            displayTitle,
+            status: 'completed',
+            conclusion,
+          };
+        },
+        async cancelRun() {
+          cancels++;
+        },
+        async dispatch(input) {
+          dispatches++;
+          expect(input.repository).toBe(repository);
+          expect(input.workflow).toBe(workflow);
+          expect(input.ref).toBe('main');
+          expect(Object.keys(input.inputs ?? {}).sort()).toEqual([
+            'bootstrap_capability',
+            'execution_id',
+          ]);
+        },
+      },
+      capability,
+    );
+    const request = { executionId: 'synthetic', externalRunId: 41n };
+    await executor.start({
+      executionId: 'synthetic',
+      bootstrapCapability: 'f'.repeat(43),
+    });
+    expect((await executor.getStatus({ executionId: 'synthetic' })).state).toBe(
+      'queued',
+    );
+    expect(lookups).toHaveLength(0);
+    expect((await executor.cancel(request)).state).toBe('timed_out');
+    for (const [remote, local] of [
+      ['success', 'completed'],
+      ['failure', 'failed'],
+      ['cancelled', 'cancelled'],
+      ['timed_out', 'timed_out'],
+    ] as const) {
+      conclusion = remote;
+      expect((await executor.getStatus(request)).state).toBe(local);
+    }
+    displayTitle += ' extra';
+    await expect(executor.getStatus(request)).rejects.toThrow(
+      'identity mismatch',
+    );
+    expect(lookups).toEqual(
+      Array(6).fill({ repository, runId: 41, runAttempt: 1 }),
+    );
+    expect(dispatches).toBe(1);
+    expect(cancels).toBe(0);
+  }
+});
+
+test('E05 regular code and analysis executor timeout mapping remains unchanged', async () => {
+  for (const [capability, workflow] of [
+    ['repository.change-pr.v1', 'deepauto-execute.yml'],
+    ['repository.analyze.v1', 'deepauto-analyze.yml'],
+  ] as const) {
+    const executor = new GitHubActionsExecutor(
+      {
+        repository: 'test/fixture',
+        repositoryId: '42',
+        workflow,
+        workflowRef: 'main',
+      },
+      controller({
+        async getRun() {
+          return {
+            ...workflowRun,
+            displayTitle: 'DeepAuto analysis synthetic',
+            status: 'completed',
+            conclusion: 'timed_out',
+          };
+        },
+      }),
+      capability,
+    );
+    expect(
+      (
+        await executor.getStatus({
+          executionId: 'synthetic',
+          externalRunId: 41n,
+        })
+      ).state,
+    ).toBe('failed');
+  }
+});

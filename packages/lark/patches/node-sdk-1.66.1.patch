@@ -1,0 +1,184 @@
+diff --git a/es/index.js b/es/index.js
+--- a/es/index.js
++++ b/es/index.js
+@@ -88889,8 +88889,14 @@
+         this.cache.delete(message_id);
+     }
++    close() {
++        clearInterval(this.cleanupInterval);
++        this.cleanupInterval = undefined;
++        this.cache.clear();
++    }
+     clearAtInterval() {
++        if (this.cleanupInterval !== undefined) return;
+         // magic number，10s expired
+         const clearIntervalMs = 10000;
+-        setInterval(() => {
++        this.cleanupInterval = setInterval(() => {
+             const now = Date.now();
+             this.cache.forEach((value, key) => {
+@@ -89046,4 +89052,5 @@
+         return __awaiter(this, void 0, void 0, function* () {
+             const { appId, appSecret } = this.wsConfig.getClient();
++            const signal = this.connectionAbort.signal;
+             try {
+                 const { code, data: { URL, ClientConfig }, msg } = yield this.httpInstance.request({
+@@ -89060,5 +89067,7 @@
+                     },
+                     timeout: 15000,
++                    signal,
+                 });
++                if (signal.aborted) return { ok: false, retryable: false };
+                 if (code !== ErrorCode.ok) {
+                     const reason = code === ErrorCode.system_busy ? 'system busy' : msg;
+@@ -89108,8 +89117,14 @@
+             let settled = false;
+             let timer;
++            const signal = this.connectionAbort.signal;
++            const abortHandshake = () => {
++                settleOnce(false);
++                wsInstance.terminate();
++            };
+             const settleOnce = (ok) => {
+                 if (settled)
+                     return;
+                 settled = true;
++                signal.removeEventListener('abort', abortHandshake);
+                 if (timer)
+                     clearTimeout(timer);
+@@ -89130,5 +89145,7 @@
+                 }, this.handshakeTimeoutMs);
+             }
++            signal.addEventListener('abort', abortHandshake, { once: true });
+             wsInstance.on('open', () => {
++                if (settled) return;
+                 this.logger.debug('[ws]', 'ws connect success');
+                 this.wsConfig.setWSInstance(wsInstance);
+@@ -89154,7 +89171,11 @@
+                 this.reconnectInfo.lastConnectTime = Date.now();
+                 const pullResult = yield this.pullConnectConfig();
++                if (currentGeneration !== this.reconnectGeneration)
++                    return { ok: false, retryable: false };
+                 if (!pullResult.ok)
+                     return pullResult;
+                 const connected = yield this.connect();
++                if (currentGeneration !== this.reconnectGeneration)
++                    return { ok: false, retryable: false };
+                 if (!connected)
+                     return { ok: false, retryable: true };
+@@ -89178,6 +89199,7 @@
+                 }
+                 finally {
+-                    this.isConnecting = false;
++                    if (currentGeneration === this.reconnectGeneration) this.isConnecting = false;
+                 }
++                if (currentGeneration !== this.reconnectGeneration) return;
+                 if (result.ok) {
+                     this.hasEverConnected = true;
+@@ -89428,4 +89450,6 @@
+         // Invalidate any in-flight reconnect loops
+         this.reconnectGeneration++;
++        this.dataCache.close();
++        if (this.connectionAbort) this.connectionAbort.abort();
+         if (this.pingInterval) {
+             clearTimeout(this.pingInterval);
+@@ -89477,4 +89501,7 @@
+         Receive events/callbacks through persistent connection(使用 长连接 接收事件/回调)`);
+             this.eventDispatcher = eventDispatcher;
++            this.dataCache.clearAtInterval();
++            if (this.connectionAbort) this.connectionAbort.abort();
++            this.connectionAbort = new AbortController();
+             this.reConnect(true);
+         });
+diff --git a/lib/index.js b/lib/index.js
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -88907,8 +88907,14 @@
+         this.cache.delete(message_id);
+     }
++    close() {
++        clearInterval(this.cleanupInterval);
++        this.cleanupInterval = undefined;
++        this.cache.clear();
++    }
+     clearAtInterval() {
++        if (this.cleanupInterval !== undefined) return;
+         // magic number，10s expired
+         const clearIntervalMs = 10000;
+-        setInterval(() => {
++        this.cleanupInterval = setInterval(() => {
+             const now = Date.now();
+             this.cache.forEach((value, key) => {
+@@ -89064,4 +89070,5 @@
+         return __awaiter(this, void 0, void 0, function* () {
+             const { appId, appSecret } = this.wsConfig.getClient();
++            const signal = this.connectionAbort.signal;
+             try {
+                 const { code, data: { URL, ClientConfig }, msg } = yield this.httpInstance.request({
+@@ -89078,5 +89085,7 @@
+                     },
+                     timeout: 15000,
++                    signal,
+                 });
++                if (signal.aborted) return { ok: false, retryable: false };
+                 if (code !== ErrorCode.ok) {
+                     const reason = code === ErrorCode.system_busy ? 'system busy' : msg;
+@@ -89126,8 +89135,14 @@
+             let settled = false;
+             let timer;
++            const signal = this.connectionAbort.signal;
++            const abortHandshake = () => {
++                settleOnce(false);
++                wsInstance.terminate();
++            };
+             const settleOnce = (ok) => {
+                 if (settled)
+                     return;
+                 settled = true;
++                signal.removeEventListener('abort', abortHandshake);
+                 if (timer)
+                     clearTimeout(timer);
+@@ -89148,5 +89163,7 @@
+                 }, this.handshakeTimeoutMs);
+             }
++            signal.addEventListener('abort', abortHandshake, { once: true });
+             wsInstance.on('open', () => {
++                if (settled) return;
+                 this.logger.debug('[ws]', 'ws connect success');
+                 this.wsConfig.setWSInstance(wsInstance);
+@@ -89172,7 +89189,11 @@
+                 this.reconnectInfo.lastConnectTime = Date.now();
+                 const pullResult = yield this.pullConnectConfig();
++                if (currentGeneration !== this.reconnectGeneration)
++                    return { ok: false, retryable: false };
+                 if (!pullResult.ok)
+                     return pullResult;
+                 const connected = yield this.connect();
++                if (currentGeneration !== this.reconnectGeneration)
++                    return { ok: false, retryable: false };
+                 if (!connected)
+                     return { ok: false, retryable: true };
+@@ -89196,6 +89217,7 @@
+                 }
+                 finally {
+-                    this.isConnecting = false;
++                    if (currentGeneration === this.reconnectGeneration) this.isConnecting = false;
+                 }
++                if (currentGeneration !== this.reconnectGeneration) return;
+                 if (result.ok) {
+                     this.hasEverConnected = true;
+@@ -89446,4 +89468,6 @@
+         // Invalidate any in-flight reconnect loops
+         this.reconnectGeneration++;
++        this.dataCache.close();
++        if (this.connectionAbort) this.connectionAbort.abort();
+         if (this.pingInterval) {
+             clearTimeout(this.pingInterval);
+@@ -89495,4 +89519,7 @@
+         Receive events/callbacks through persistent connection(使用 长连接 接收事件/回调)`);
+             this.eventDispatcher = eventDispatcher;
++            this.dataCache.clearAtInterval();
++            if (this.connectionAbort) this.connectionAbort.abort();
++            this.connectionAbort = new AbortController();
+             this.reConnect(true);
+         });

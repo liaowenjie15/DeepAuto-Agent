@@ -216,3 +216,164 @@ test('rejects unsafe or non-exact loopback GitHub OAuth callbacks', () => {
     ).toThrow('Gateway GitHub automation configuration is invalid');
   }
 });
+
+const localSmoke = {
+  ...baseEnvironment,
+  DEEPAUTO_GATEWAY_PORT: '7681',
+  DEEPAUTO_ACTIONS_INGRESS_PORT: '7682',
+  DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID: 'synthetic-workspace',
+  DEEPAUTO_CODEX_SMOKE_GATEWAY_URL: 'https://gateway.example.test/',
+  DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL: 'https://model.example.test/responses',
+  DEEPAUTO_CODEX_UPSTREAM_API_KEY: 'fixture',
+  DEEPAUTO_CODEX_MODEL: 'fixture',
+  DEEPAUTO_CODEX_SESSION_TOKEN_SECRET: 's'.repeat(48),
+};
+
+const localFeishu = {
+  ...localSmoke,
+  DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID: undefined,
+  DEEPAUTO_CODEX_SMOKE_GATEWAY_URL: undefined,
+  DEEPAUTO_CODEX_FEISHU_GATEWAY_URL: 'https://gateway.example.test',
+  REDIS_URL: 'redis://127.0.0.1',
+  LARK_APP_ID: 'app',
+  LARK_APP_SECRET: 'fixture',
+  LARK_TENANT_KEY: 'tenant',
+  LARK_WORKSPACE_ID: 'synthetic-workspace',
+  LARK_BOT_OPEN_ID: 'bot',
+  LARK_OAUTH_REDIRECT_URI: 'http://127.0.0.1:7681/callback',
+  LARK_TOKEN_ENCRYPTION_KEY: Buffer.alloc(32, 3).toString('base64'),
+  LARK_ALLOWED_GROUP_CHAT_IDS: 'authorized',
+};
+
+test('A01–A03 keep legacy hosts, and require distinct native loopback ports and a Codex scope', () => {
+  const legacy = parseGatewayConfiguration({
+    ...baseEnvironment,
+    DEEPAUTO_GATEWAY_HOST: '0.0.0.0',
+  });
+  expect(legacy.host).toBe('0.0.0.0');
+  expect(legacy.actionsIngressPort).toBeUndefined();
+  const configured = parseGatewayConfiguration(localSmoke);
+  expect(configured.port).toBe(7681);
+  expect(configured.actionsIngressPort).toBe(7682);
+  expect(configured.lark).toBeUndefined();
+  for (const port of ['', '0', '-2', '1.2', '1e3', '65536', '7681']) {
+    expect(() =>
+      parseGatewayConfiguration({
+        ...localSmoke,
+        DEEPAUTO_ACTIONS_INGRESS_PORT: port,
+      }),
+    ).toThrow('Gateway Actions ingress configuration is invalid');
+  }
+  for (const invalid of [
+    { ...baseEnvironment, DEEPAUTO_ACTIONS_INGRESS_PORT: '7682' },
+    { ...localSmoke, DEEPAUTO_GATEWAY_HOST: '0.0.0.0' },
+    { ...localSmoke, DEEPAUTO_CODEX_SESSION_TOKEN_SECRET: 'short' },
+    {
+      ...localSmoke,
+      DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL: 'http://model.invalid',
+    },
+  ])
+    expect(() => parseGatewayConfiguration(invalid)).toThrow(
+      'Gateway Actions ingress configuration is invalid',
+    );
+});
+
+test('A04–A05 require complete, separate origin-only Codex configuration', () => {
+  const app = parseGatewayConfiguration({
+    ...localSmoke,
+    DEEPAUTO_CODEX_PROXY_PUBLIC_BASE_URL: 'https://code.example.test/v1',
+  }).appConfiguration;
+  expect(app.codexSmoke?.proxy.publicBaseUrl).toBe(
+    'https://gateway.example.test/codex/proxy/v1',
+  );
+  expect(app.codexProxy?.publicBaseUrl).toBe('https://code.example.test/v1');
+  for (const field of [
+    'DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL',
+    'DEEPAUTO_CODEX_UPSTREAM_API_KEY',
+    'DEEPAUTO_CODEX_MODEL',
+    'DEEPAUTO_CODEX_SESSION_TOKEN_SECRET',
+  ]) {
+    expect(() =>
+      parseGatewayConfiguration({ ...localSmoke, [field]: undefined }),
+    ).toThrow();
+  }
+  for (const origin of [
+    'http://gateway.example.test',
+    'https://gateway.example.test/extra',
+    'https://gateway.example.test/extra/..',
+    'https://gateway.example.test?field=1',
+    'https://gateway.example.test/#',
+    'https://name@gateway.example.test',
+  ]) {
+    expect(() =>
+      parseGatewayConfiguration({
+        ...localSmoke,
+        DEEPAUTO_CODEX_SMOKE_GATEWAY_URL: origin,
+      }),
+    ).toThrow();
+    expect(() =>
+      parseGatewayConfiguration({
+        ...localFeishu,
+        DEEPAUTO_CODEX_FEISHU_GATEWAY_URL: origin,
+      }),
+    ).toThrow();
+  }
+});
+
+test('A06 Feishu ingress works with admission disabled and preserves exact pilot limits', () => {
+  const disabled = parseGatewayConfiguration(localFeishu);
+  expect(disabled.lark?.codexPilot).toBeUndefined();
+  expect(disabled.actionsIngressPort).toBe(7682);
+  const enabled = {
+    ...localFeishu,
+    LARK_CODEX_PILOT_ENABLED: 'true',
+    LARK_CODEX_PILOT_MEMBER_ID: 'member',
+    LARK_CODEX_PILOT_CHAT_ID: 'authorized',
+    LARK_CODEX_PILOT_TEXT: 'synthetic',
+  };
+  expect(parseGatewayConfiguration(enabled).lark?.codexPilot?.texts).toEqual([
+    'synthetic',
+  ]);
+  expect(
+    parseGatewayConfiguration({
+      ...enabled,
+      LARK_CODEX_PILOT_TEXTS: JSON.stringify(['one', 'two']),
+    }).lark?.codexPilot?.texts,
+  ).toEqual(['one', 'two']);
+  for (const change of [
+    { LARK_TENANT_KEY: undefined },
+    { LARK_CODEX_PILOT_MEMBER_ID: undefined },
+    { LARK_CODEX_PILOT_CHAT_ID: 'other' },
+    { LARK_CODEX_PILOT_TEXT: ' ' },
+    { LARK_CODEX_PILOT_TEXT: 'x'.repeat(1001) },
+    { LARK_CODEX_PILOT_TEXTS: '[]' },
+    { LARK_CODEX_PILOT_TEXTS: JSON.stringify(Array(11).fill('synthetic')) },
+    { LARK_OAUTH_REDIRECT_URI: 'http://127.0.0.1:7682/callback' },
+  ])
+    expect(() =>
+      parseGatewayConfiguration({ ...enabled, ...change }),
+    ).toThrow();
+});
+
+test('C07 local trace is opt-in and only configured for synthetic smoke', () => {
+  expect(
+    parseGatewayConfiguration(localSmoke).appConfiguration.codexSmoke?.trace,
+  ).toBeUndefined();
+  const traced = parseGatewayConfiguration({
+    ...localSmoke,
+    DEEPAUTO_ACTIONS_TRACE_ENABLED: 'true',
+  });
+  expect(typeof traced.appConfiguration.codexSmoke?.trace).toBe('function');
+  expect(
+    parseGatewayConfiguration({
+      ...localFeishu,
+      DEEPAUTO_ACTIONS_TRACE_ENABLED: 'true',
+    }).appConfiguration.codexFeishu,
+  ).not.toHaveProperty('trace');
+  expect(() =>
+    parseGatewayConfiguration({
+      ...localSmoke,
+      DEEPAUTO_ACTIONS_TRACE_ENABLED: 'yes',
+    }),
+  ).toThrow();
+});

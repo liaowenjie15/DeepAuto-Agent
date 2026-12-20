@@ -5,6 +5,7 @@ import {
   codexFeishuOfficeWorkflow,
   codexFeishuPilotTextSchema,
   codexFeishuWorkflow,
+  codexGatewayOrigin,
   codexSmokeAudience,
   codexSmokeRepository,
   codexSmokeRepositoryId,
@@ -33,7 +34,11 @@ import {
 } from '@deepauto/lark';
 import { config as loadEnvironmentFile } from 'dotenv';
 import { z } from 'zod';
-import { createGatewayApp, type GatewayConfiguration } from './app';
+import {
+  configuredCodexProxy,
+  createGatewayApp,
+  type GatewayConfiguration,
+} from './app';
 import {
   createLarkIngress,
   type LarkIngressConfiguration,
@@ -118,6 +123,8 @@ const gatewayConfigurationSchema = z.object({
   LARK_OAUTH_REDIRECT_URI: optionalText,
   LARK_TOKEN_ENCRYPTION_KEY: optionalText,
   DEEPAUTO_GATEWAY_HOST: optionalText.default('127.0.0.1'),
+  DEEPAUTO_ACTIONS_INGRESS_PORT: z.string().optional(),
+  DEEPAUTO_ACTIONS_TRACE_ENABLED: z.enum(['true', 'false']).default('false'),
   DEEPAUTO_GATEWAY_PORT: z.coerce
     .number()
     .int()
@@ -135,8 +142,8 @@ const gatewayConfigurationSchema = z.object({
   DEEPAUTO_ACTIONS_OIDC_EVENT_NAME: optionalText,
   DEEPAUTO_CODEX_PROXY_PUBLIC_BASE_URL: optionalText,
   DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID: optionalText,
-  DEEPAUTO_CODEX_SMOKE_GATEWAY_URL: optionalUrl,
-  DEEPAUTO_CODEX_FEISHU_GATEWAY_URL: optionalUrl,
+  DEEPAUTO_CODEX_SMOKE_GATEWAY_URL: optionalText,
+  DEEPAUTO_CODEX_FEISHU_GATEWAY_URL: optionalText,
   DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL: optionalText,
   DEEPAUTO_CODEX_UPSTREAM_API_KEY: optionalText,
   DEEPAUTO_CODEX_MODEL: optionalText,
@@ -145,9 +152,22 @@ const gatewayConfigurationSchema = z.object({
 
 type ParsedGatewayEnvironment = z.infer<typeof gatewayConfigurationSchema>;
 
+export const gatewayWebhookSchema = gatewayConfigurationSchema.pick({
+  GITHUB_WEBHOOK_SECRET: true,
+  GITHUB_WORKSPACE_ID: true,
+  GITHUB_BOT_MENTION: true,
+});
+
+const listenerSchema = gatewayConfigurationSchema.pick({
+  DEEPAUTO_GATEWAY_HOST: true,
+  DEEPAUTO_GATEWAY_PORT: true,
+  DEEPAUTO_ACTIONS_INGRESS_PORT: true,
+});
+
 export type GatewayRuntimeConfiguration = {
   host: string;
   port: number;
+  actionsIngressPort?: number;
   githubAutomation?: {
     repository: string;
     repositoryId: string;
@@ -235,27 +255,22 @@ function parseCodexSmokeConfiguration(
   const workspaceId = environment.DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID;
   const gatewayUrl = environment.DEEPAUTO_CODEX_SMOKE_GATEWAY_URL;
   if (!workspaceId && !gatewayUrl) return undefined;
-  const url = gatewayUrl && new URL(gatewayUrl);
-  if (
-    !workspaceId ||
-    !url ||
-    url.protocol !== 'https:' ||
-    url.pathname !== '/' ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash
-  ) {
+  const origin = gatewayUrl && codexGatewayOrigin(gatewayUrl);
+  if (!workspaceId || !origin) {
     throw new Error('Gateway Codex smoke configuration is invalid');
   }
   const proxy = parseCodexProxyConfiguration(
     environment,
-    `${url.origin}/codex/proxy/v1`,
+    `${origin}/codex/proxy/v1`,
   );
   if (!proxy) throw new Error('Gateway Codex smoke configuration is invalid');
 
   return {
     workspaceId,
+    trace:
+      environment.DEEPAUTO_ACTIONS_TRACE_ENABLED === 'true'
+        ? (event) => console.info(JSON.stringify(event))
+        : undefined,
     oidcTrustPolicy: {
       audience: codexSmokeAudience,
       repository: codexSmokeRepository,
@@ -274,12 +289,12 @@ function parseCodexFeishuConfiguration(
 ): GatewayConfiguration['codexFeishu'] {
   const gatewayUrl = environment.DEEPAUTO_CODEX_FEISHU_GATEWAY_URL;
   if (!gatewayUrl) return undefined;
-  const url = new URL(gatewayUrl);
-  if (!scope || url.protocol !== 'https:' || url.href !== `${url.origin}/`)
+  const origin = codexGatewayOrigin(gatewayUrl);
+  if (!scope || !origin)
     throw new Error('Gateway Feishu Codex configuration is invalid');
   const proxy = parseCodexProxyConfiguration(
     environment,
-    `${url.origin}/codex/proxy/v1`,
+    `${origin}/codex/proxy/v1`,
   );
   if (!proxy) throw new Error('Gateway Feishu Codex configuration is invalid');
   return {
@@ -298,6 +313,46 @@ function parseCodexFeishuConfiguration(
     },
     proxy: { ...proxy, sessionTtlMilliseconds: 10 * 60_000 },
   };
+}
+
+export class ActionsIngressConfigurationError extends Error {
+  constructor() {
+    super('Gateway Actions ingress configuration is invalid');
+  }
+}
+
+export function parseGatewayPorts(environment: NodeJS.ProcessEnv) {
+  const parsed = listenerSchema.safeParse(environment);
+  if (!parsed.success) throw new ActionsIngressConfigurationError();
+  const {
+    DEEPAUTO_GATEWAY_HOST: host,
+    DEEPAUTO_GATEWAY_PORT: port,
+    DEEPAUTO_ACTIONS_INGRESS_PORT: value,
+  } = parsed.data;
+  if (value === undefined) return { host, port, actionsIngressPort: undefined };
+  const actionsIngressPort = Number(value);
+  if (
+    !/^\d+$/.test(value) ||
+    actionsIngressPort < 1 ||
+    actionsIngressPort > 65_535 ||
+    actionsIngressPort === port ||
+    host !== '127.0.0.1'
+  )
+    throw new ActionsIngressConfigurationError();
+  return { host, port, actionsIngressPort };
+}
+
+function requireActionsProxy(
+  smoke: GatewayConfiguration['codexSmoke'],
+  feishu: GatewayConfiguration['codexFeishu'],
+) {
+  if (!smoke && !feishu) throw new ActionsIngressConfigurationError();
+  try {
+    if (smoke) configuredCodexProxy(smoke.proxy);
+    if (feishu) configuredCodexProxy(feishu.proxy);
+  } catch {
+    throw new ActionsIngressConfigurationError();
+  }
 }
 
 function parseLarkCodexPilot(
@@ -579,6 +634,9 @@ export function parseGatewayConfiguration(
       .map((value) => value.trim())
       .filter(Boolean);
     const codexFeishu = parseCodexFeishuConfiguration(parsed.data, lark);
+    const ports = parseGatewayPorts(environment);
+    if (ports.actionsIngressPort !== undefined)
+      requireActionsProxy(codexSmoke, codexFeishu);
     const codexPilot = parseLarkCodexPilot(
       parsed.data,
       codexFeishu,
@@ -627,8 +685,7 @@ export function parseGatewayConfiguration(
       codexProxy,
     );
     return {
-      host: parsed.data.DEEPAUTO_GATEWAY_HOST,
-      port: parsed.data.DEEPAUTO_GATEWAY_PORT,
+      ...ports,
       githubAutomation,
       lark:
         lark && redisUrl
@@ -770,6 +827,7 @@ export function parseGatewayConfiguration(
       },
     };
   } catch (error) {
+    if (error instanceof ActionsIngressConfigurationError) throw error;
     if (
       error instanceof Error &&
       [
@@ -795,19 +853,32 @@ export async function startGatewayRuntime(
 ): Promise<GatewayRuntime> {
   const prisma = dependencies.prisma ?? configuration.appConfiguration.prisma;
   const larkConfiguration = configuration.lark;
-  await prisma.$connect();
-  const app = createGatewayApp({ ...configuration.appConfiguration, prisma });
-  const office = configuration.appConfiguration.codexFeishuOffice?.service;
-  const officeOperations = office && createLarkOfficeOperations(prisma, office);
-  const ownsLarkLeaseStore = Boolean(
-    larkConfiguration && !dependencies.larkIngressLeaseStore,
-  );
-  const larkLeaseStore = larkConfiguration
-    ? (dependencies.larkIngressLeaseStore ??
-      createRedisConnection(larkConfiguration.redisUrl))
-    : undefined;
+  let ownedRedis: ReturnType<typeof createRedisConnection> | undefined;
   let larkLeader: LarkIngressLeader | undefined;
+  let closed = false;
+  async function close() {
+    if (closed) return;
+    closed = true;
+    try {
+      await larkLeader?.close();
+    } finally {
+      try {
+        await ownedRedis?.quit();
+      } finally {
+        await prisma.$disconnect();
+      }
+    }
+  }
+
   try {
+    await prisma.$connect();
+    const app = createGatewayApp({ ...configuration.appConfiguration, prisma });
+    const office = configuration.appConfiguration.codexFeishuOffice?.service;
+    const officeOperations =
+      office && createLarkOfficeOperations(prisma, office);
+    if (larkConfiguration && !dependencies.larkIngressLeaseStore)
+      ownedRedis = createRedisConnection(larkConfiguration.redisUrl);
+    const larkLeaseStore = dependencies.larkIngressLeaseStore ?? ownedRedis;
     larkLeader =
       larkConfiguration && larkLeaseStore
         ? await startLarkIngressLeader({
@@ -844,22 +915,13 @@ export async function startGatewayRuntime(
               ),
           })
         : undefined;
+    return { fetch: app.fetch, close };
   } catch {
-    await larkLeader?.close();
-    if (ownsLarkLeaseStore) await larkLeaseStore?.quit();
-    await prisma.$disconnect();
-    throw new Error('Lark message ingress failed to start');
+    await close();
+    throw new Error(
+      larkConfiguration
+        ? 'Lark message ingress failed to start'
+        : 'Gateway runtime failed to start',
+    );
   }
-  let closed = false;
-
-  return {
-    fetch: app.fetch,
-    async close() {
-      if (closed) return;
-      closed = true;
-      await larkLeader?.close();
-      if (ownsLarkLeaseStore) await larkLeaseStore?.quit();
-      await prisma.$disconnect();
-    },
-  };
 }

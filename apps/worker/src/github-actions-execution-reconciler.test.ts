@@ -43,3 +43,31 @@ test('synthesizes a callback only for a confirmed terminal run', () => {
     failureCategory: 'TIMEOUT',
   });
 });
+
+test('E05 never infers an answer or a CLI failure from provider status for either question policy', () => {
+  const now = new Date('2026-12-19T00:00:00.000Z');
+  for (const capability of ['codex.smoke.v1', 'codex.feishu-qa.v1']) {
+    for (const active of [
+      'queued',
+      'running',
+      'cancelling',
+      'unknown',
+    ] as const)
+      expect(resultForState(active, now, capability)).toBeNull();
+    for (const [state, status, failureCategory] of [
+      ['completed', 'FAILED', 'CALLBACK_REJECTED'],
+      ['failed', 'FAILED', 'VALIDATION_FAILED'],
+      ['cancelled', 'CANCELLED', 'CANCELLED'],
+      ['timed_out', 'TIMED_OUT', 'TIMEOUT'],
+    ] as const) {
+      const result = resultForState(state, now, capability);
+      expect(result).toMatchObject({
+        status,
+        failureCategory,
+        finishedAt: now.toISOString(),
+      });
+      expect(result?.safeSummary).not.toContain('EXECUTE_CLI');
+      expect(result).not.toHaveProperty('answerText');
+    }
+  }
+});

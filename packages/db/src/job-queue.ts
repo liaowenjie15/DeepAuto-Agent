@@ -93,10 +93,12 @@ export async function publishPendingExecutionControlEvents(
   });
 
   for (const event of events) {
+    // BullMQ reserves ":" in custom IDs. The Outbox CUID is stable across
+    // publisher restarts, including a crash between add and publishedAt.
     await queue.add(
       'execution-control',
       { outboxEventId: event.id },
-      { jobId: `execution-control:${event.id}` },
+      { jobId: `execution-control-${event.id}` },
     );
     await prisma.outboxEvent.updateMany({
       where: { id: event.id, publishedAt: null },

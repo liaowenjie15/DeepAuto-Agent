@@ -6,6 +6,7 @@ import {
   codexFeishuOfficeCapabilityId,
   codexFeishuOfficeWorkflow,
   codexFeishuWorkflow,
+  codexGatewayOrigin,
   codexSmokeCapabilityId,
   codexSmokeRepository,
   codexSmokeRepositoryId,
@@ -21,6 +22,7 @@ import {
   createGitHubAppWorkflowController,
   createGitHubRepositoryBaseReader,
   createGitHubRepositoryLatestPullRequestReader,
+  type GitHubFetch,
 } from '@deepauto/github';
 import { createFeishuClient } from '@deepauto/lark';
 import {
@@ -147,6 +149,18 @@ const workerConfigurationSchema = z.object({
 
 export type WorkerConfiguration = z.infer<typeof workerConfigurationSchema>;
 
+export const workerGitHubIdentitySchema = workerConfigurationSchema.pick({
+  GITHUB_APP_ID: true,
+  GITHUB_APP_INSTALLATION_ID: true,
+  GITHUB_APP_PRIVATE_KEY: true,
+  GITHUB_BOT_USER_ID: true,
+});
+
+export const workerQueueSchema = workerConfigurationSchema.pick({
+  DEEPAUTO_EXECUTION_QUEUE_NAME: true,
+  DEEPAUTO_EXECUTION_CONTROL_QUEUE_NAME: true,
+});
+
 export type WorkerRuntime = {
   close(): Promise<void>;
 };
@@ -169,6 +183,9 @@ export function parseWorkerConfiguration(
 ): WorkerConfiguration {
   const parsed = workerConfigurationSchema.safeParse(environment);
   if (!parsed.success) throw new Error('Worker configuration is invalid');
+  const feishuUrl = parsed.data.DEEPAUTO_CODEX_FEISHU_GATEWAY_URL;
+  if (feishuUrl && !codexGatewayOrigin(feishuUrl))
+    throw new Error('Worker Feishu Codex origin is invalid');
   const larkFields = [
     parsed.data.LARK_APP_ID,
     parsed.data.LARK_APP_SECRET,
@@ -241,6 +258,23 @@ export function parseWorkerConfiguration(
       throw new Error('Worker Lark Base CLI pilot configuration is incomplete');
   }
   return parsed.data;
+}
+
+export function createCodexActionsFetch(
+  request: GitHubFetch = fetch,
+  timeout: (milliseconds: number) => AbortSignal = (ms) =>
+    AbortSignal.timeout(ms),
+): GitHubFetch {
+  return (input, init) => {
+    const signals = [timeout(15_000)];
+    if (input instanceof Request) signals.push(input.signal);
+    if (init?.signal) signals.push(init.signal);
+    return request(input, {
+      ...init,
+      redirect: 'error',
+      signal: AbortSignal.any(signals),
+    });
+  };
 }
 
 export function startWorkerRuntime(
@@ -393,6 +427,7 @@ export function startWorkerRuntime(
     },
     controller,
   );
+  const codexOptions = { fetch: createCodexActionsFetch() };
   const smokeExecutor = new GitHubActionsExecutor(
     {
       repository: codexSmokeRepository,
@@ -400,7 +435,7 @@ export function startWorkerRuntime(
       workflow: 'codex.yml',
       workflowRef: 'main',
     },
-    controller,
+    createGitHubAppWorkflowController(githubAppCredentials, codexOptions),
     codexSmokeCapabilityId,
   );
   const feishuCodexExecutor = new GitHubActionsExecutor(
@@ -410,14 +445,7 @@ export function startWorkerRuntime(
       workflow: codexFeishuWorkflow,
       workflowRef: 'main',
     },
-    createGitHubAppWorkflowController(githubAppCredentials, {
-      fetch: (input, init) =>
-        fetch(input, {
-          ...init,
-          redirect: 'error',
-          signal: AbortSignal.timeout(15_000),
-        }),
-    }),
+    createGitHubAppWorkflowController(githubAppCredentials, codexOptions),
     codexFeishuCapabilityId,
   );
   const feishuOfficeExecutor = new GitHubActionsExecutor(
@@ -427,14 +455,7 @@ export function startWorkerRuntime(
       workflow: codexFeishuOfficeWorkflow,
       workflowRef: 'main',
     },
-    createGitHubAppWorkflowController(githubAppCredentials, {
-      fetch: (input, init) =>
-        fetch(input, {
-          ...init,
-          redirect: 'error',
-          signal: AbortSignal.timeout(15_000),
-        }),
-    }),
+    createGitHubAppWorkflowController(githubAppCredentials, codexOptions),
     codexFeishuOfficeCapabilityId,
   );
   const workerId =

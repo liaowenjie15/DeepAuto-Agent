@@ -124,7 +124,8 @@ function executionStateForWorkflowRun(
   if (workflowRun.conclusion === 'cancelled') return 'cancelled';
   if (
     workflowRun.conclusion === 'timed_out' &&
-    isFeishuCodexCapability(capabilityId)
+    (capabilityId === codexSmokeCapabilityId ||
+      isFeishuCodexCapability(capabilityId))
   )
     return 'timed_out';
   if (

@@ -239,6 +239,8 @@ DeepAuto 控制面签发 claim
 
 ## 12. 任务一 · 本机 Codex Runner 验收
 
+本机第一阶段按[本机 Gateway 与 GitHub Actions 回连](22-local-actions-gateway.md)准备角色文件、受限回环监听和固定 HTTPS 入口。测试与验证暂停期间不执行以下命令。真实派发及配置操作需单独授权。
+
 `bun run codex:smoke submit <验收编号>` 在配置的测试工作区以 `INTERNAL` 来源写入 `Invocation`、`Job` 和入队 Outbox。模型收到固定的 `17 + 25` 合成题和本次验收编号，预期单行回答为 `42 | <验收编号>`。同一工作区、同一编号返回已有任务。Worker 用现有 GitHub App 向 `liaowenjie15/DeepAuto-Agent` 的 `main` 派发 `codex.yml`，输入为执行 ID 和五分钟领取凭证。
 
 Gateway 通过独立 OIDC audience `deepauto-codex-smoke-v1` 校验 `codex.yml@refs/heads/main`。领取绑定 GitHub Run ID 和尝试次数。领到任务后，GitHub-hosted Runner 运行 Codex CLI 0.163.0，使用空工作目录、独立 `CODEX_HOME`、`--ephemeral` 和 `--sandbox read-only`。Codex 通过同一个 ngrok HTTPS 入口请求 Responses 代理。代理转发上游状态码、媒体类型和响应流，并根据执行记录生成合成题。Gateway 核对回答中的计算结果和编号，在消耗回调凭证的同一事务里将回答写入 `Execution.answerText` 并结算终态。
@@ -249,12 +251,14 @@ Gateway 通过独立 OIDC audience `deepauto-codex-smoke-v1` 校验 `codex.yml@r
 
 1. 经 PR 把 `codex.yml` 纳入目标仓库的 `main`。确认现有 GitHub App 安装覆盖该仓库，并有 Actions 读写权限。测试工作区须已有启用的仓库记录，GitHub Repository ID 为 `1423344804`。
 2. 在使用测试数据库的本机配置中设置 `DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID`，使验收命令、Worker 和 Gateway 指向同一工作区。对同一个数据库应用 Prisma 迁移并生成客户端，再以仓库现有方式启动 Gateway 和 Worker。如分别启动服务，可用 `DEEPAUTO_ENV_FILE` 为两个进程指定不同配置文件。
-3. 将 Gateway 入口绑定到主机 `127.0.0.1:7681`，运行 `ngrok http 7681 --inspect=false`，防止本地请求检查器保存 OIDC 和模型会话凭证。将生成的 HTTPS origin 写入 Gateway 环境变量和 GitHub Actions 仓库 Variable，二者均名为 `DEEPAUTO_CODEX_SMOKE_GATEWAY_URL`。只填写 origin。Gateway 根据它生成 `/codex/proxy/v1` 的公开地址。
+3. 历史部署将整个主端口 `7681` 接到隧道。新方案将原生主监听留在 `127.0.0.1:7681`，仅转发专用监听 `127.0.0.1:7682`。原生主端口源码缺省 `3000`，Compose 宿主映射默认 `7681`。按手册显式配置并关闭流量检查。Gateway 和 GitHub Actions 仓库 Variable 同名为 `DEEPAUTO_CODEX_SMOKE_GATEWAY_URL`，只填已授权 HTTPS origin。Gateway 根据它生成 `/codex/proxy/v1` 的公开地址。
 4. 在 Gateway 配置现有 `DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL`、`DEEPAUTO_CODEX_UPSTREAM_API_KEY`、`DEEPAUTO_CODEX_MODEL` 和 `DEEPAUTO_CODEX_SESSION_TOKEN_SECRET`。上游需支持 Responses SSE。Runner 用 Gateway 签发的短期模型凭证；模型 Key 从 Gateway 发送到上游。现有代码工作流继续使用其已有入口变量。
 
-用 `.env.local` 中的数据库配置执行 `bun --env-file=.env.local run --cwd packages/db migrate:deploy`。如果 Gateway 和 Worker 分开加载配置，可在构建后用 `DEEPAUTO_ENV_FILE=.env.gateway.local bun --no-env-file apps/gateway/dist/main.js` 和 `DEEPAUTO_ENV_FILE=.env.worker.local bun --no-env-file apps/worker/dist/main.js` 启动。这两个进程和本机验收命令应连接同一个测试数据库。
+历史共用配置方式使用 `.env.local`。原生主路径按手册在授权非生产库确认目标、备份和迁移权限后使用 `.env.smoke.local`，已迁移则跳过。构建后用 `DEEPAUTO_ENV_FILE=.env.gateway.local bun --no-env-file apps/gateway/dist/main.js` 和 `DEEPAUTO_ENV_FILE=.env.worker.local bun --no-env-file apps/worker/dist/main.js` 分别启动。两进程和合成 CLI 使用同一专用实例，真实验收不得连接自动化测试库。
 
 ### 提交和查询
+
+下列为原有快捷命令。使用分角色配置时按[手册第三节](22-local-actions-gateway.md#三合成验收与重启复验)显式指定烟测文件。一次授权只提交一次，后续仅查询。
 
 ```sh
 reference="runner-$(openssl rand -hex 4)"
@@ -276,6 +280,8 @@ bun run codex:smoke status <execution-id>
 每次新验收使用新编号。终态任务按原编号查询；GitHub 的手工 Re-run 不会取得这个执行的领取权限。
 
 ## 13. 任务二 · 飞书 Codex 问答试点
+
+原生部署沿用[本机回连手册](22-local-actions-gateway.md)的受限监听。先完成合成验收，再按单独授权核对 H01。试点关闭时可检查通信配置，但不能据此判断新消息已准入。
 
 Gateway 沿用飞书长连接、应用与租户校验、群 @ 和成员映射。启用试点后，仅接收指定成员在试点群 @ 机器人后发出的匹配文本，或该成员私聊发出的匹配文本。入站用飞书消息 ID 确定路由，在一个事务中写入 `CODEX_FEISHU_QA` 消息、`codex.feishu-qa.v1` Job 和入队 Outbox。重投读取原路由和原 Job。同一线程或私聊的 Job 按现有会话键串行。
 
@@ -315,6 +321,8 @@ WHERE i."workspaceId" = :'workspace_id'
 在本机 `psql` 会话用 `\set` 为这四个变量赋值。成功时检查 Job、Attempt 和 Execution 为 `COMPLETED`，`externalRunAttempt` 为 `1`，`hasAnswer` 为真，以及 `finalReply` 为 `SENT`。在同一线程内连续向机器人发送两条不同的白名单文本，核对不同执行 ID 和串行领取。验证开关关闭时，可对同一消息 ID 做重投，原任务和原会话回执应保持唯一。
 
 ## 14. 任务三 · 飞书办公试点
+
+办公与问答共用 `DEEPAUTO_CODEX_FEISHU_GATEWAY_URL`。按[本机回连手册](22-local-actions-gateway.md)一起评估域名切换、排空与回滚。仅已配置办公时，受限监听才转交工具路径给原运行时，保留 230 秒空闲超时和原授权。已有全容器部署继续沿用其网络配置。
 
 办公消息使用 `CODEX_FEISHU_OFFICE`、`codex.feishu-office.v1` 和 `deepauto-feishu-office.yml`。Gateway 按成员、群聊或私聊及完整测试文本准入，并将当时的请求和目标配置哈希与消息一起落库。现有消息 ID、Job Outbox 和会话锁用于去重、入队及同线程串行。Worker 负责表情、状态卡和写入回执。
 

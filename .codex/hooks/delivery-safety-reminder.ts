@@ -29,7 +29,7 @@ const additionalContext = [
   '',
   'Before treating this change as deliverable, confirm the fix addresses a demonstrated root cause and does not weaken webhook verification, authorization, OIDC, credential, queue, callback, or state-machine boundaries.',
   'Do not expose tokens, claims, private keys, connection strings, or upstream API keys. Code changes remain PR-only: no default-branch writes, automatic merges, or deployment.',
-  'Testing and validation are currently paused. State exactly what was not run; do not report an unrun check as passed.',
+  'Report the actual scope and results of validation. Phase 1 L0 covers isolated local checks only. Identify blocked and unrun checks separately. Never claim a pass without evidence.',
 ].join('\n');
 process.stdout.write(
   `${JSON.stringify({

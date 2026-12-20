@@ -1,7 +1,13 @@
 import { expect, test } from 'bun:test';
 import { createHmac } from 'node:crypto';
 import { codexSmokeInstruction } from '@deepauto/contracts';
-import { createGatewayApp } from './app';
+import type { ExecutionRunIdentity } from '@deepauto/db';
+import { issueExecutionProxyToken } from '@deepauto/github';
+import {
+  createGatewayApp,
+  type GatewayConfiguration,
+  type SmokeProxyResponse,
+} from './app';
 
 const rawBody = JSON.stringify({ action: 'created' });
 const signature = `sha256=${createHmac('sha256', 'secret')
@@ -505,4 +511,431 @@ test('ignores signed inline PR comments authored by the configured GitHub bot', 
 
   expect(response.status).toBe(202);
   expect(await response.json()).toEqual({ status: 'ignored' });
+});
+
+function questionFixture(profile: 'smoke' | 'feishu') {
+  const started = new Date('2026-12-19T00:00:00.000Z');
+  let current = started;
+  let active = true;
+  let attemptId = 'attempt';
+  let instruction = codexSmokeInstruction('synthetic-1');
+  const checks: { at?: Date; run?: ExecutionRunIdentity }[] = [];
+  const calls: RequestInit[] = [];
+  const events: SmokeProxyResponse[] = [];
+  let consumes = 0;
+  let callbacks = 0;
+  let upstream: Response | Error = Response.json({ id: 'fixture' });
+  const boundRun = { runId: '73', runAttempt: 1 };
+  const secret = 's'.repeat(48);
+  const policy = {
+    audience:
+      profile === 'smoke'
+        ? 'deepauto-codex-smoke-v1'
+        : 'deepauto-codex-feishu-v1',
+    repository: 'liaowenjie15/DeepAuto-Agent',
+    repositoryId: '1423344804',
+    workflowRef: `liaowenjie15/DeepAuto-Agent/.github/workflows/${profile === 'smoke' ? 'codex.yml' : 'deepauto-feishu-codex.yml'}@refs/heads/main`,
+    ref: 'refs/heads/main',
+    eventName: 'workflow_dispatch',
+  };
+  const claims = {
+    repository: policy.repository,
+    repository_id: policy.repositoryId,
+    workflow_ref: policy.workflowRef,
+    ref: policy.ref,
+    event_name: policy.eventName,
+    run_id: '73',
+    run_attempt: 1,
+  };
+  const workflow = {
+    oidcTrustPolicy: policy,
+    verifyOidcToken: async () => claims,
+    proxy: {
+      publicBaseUrl: 'https://gateway.example.test/codex/proxy/v1',
+      upstreamResponsesUrl: 'https://upstream.example.test/responses',
+      upstreamApiKey: 'fixture-sensitive-upstream',
+      model: 'fixture-model',
+      sessionTokenSecret: secret,
+      sessionTtlMilliseconds: 600_000,
+      fetch: async (_input: string | URL | Request, init?: RequestInit) => {
+        calls.push(init ?? {});
+        if (upstream instanceof Error) throw upstream;
+        return upstream;
+      },
+    },
+  };
+  const configuration: GatewayConfiguration = {
+    prisma: {} as never,
+    githubWebhookSecret: 'fixture',
+    githubWorkspaceId: 'synthetic',
+    githubBotMention: '@fixture',
+    now: () => current,
+    ...(profile === 'smoke'
+      ? { codexSmoke: { ...workflow, workspaceId: 'synthetic' } }
+      : {
+          codexFeishu: {
+            ...workflow,
+            scope: {
+              workspaceId: 'synthetic',
+              appId: 'app',
+              tenantKey: 'tenant',
+            },
+          },
+        }),
+    executionService: {
+      async consumeExecutionBootstrapCapability() {
+        consumes++;
+        return true;
+      },
+      async bindExecutionToExternalRun() {
+        return false;
+      },
+      async getActiveExecutionBootstrap(_prisma, id, at, _cipher, run) {
+        checks.push({ at, run });
+        const expected =
+          profile === 'smoke'
+            ? run?.smokeWorkspaceId === 'synthetic'
+            : run?.feishu?.workspaceId === 'synthetic' &&
+              run.feishu.appId === 'app' &&
+              run.feishu.tenantKey === 'tenant';
+        return active &&
+          id === 'synthetic' &&
+          expected &&
+          run?.externalRunId === 73n &&
+          run.externalRunAttempt === 1
+          ? { executionId: id, attemptId, instruction }
+          : null;
+      },
+      async acceptExecutionCallbackByExecutionId() {
+        return { accepted: false };
+      },
+      async acceptCodexSmokeCallback() {
+        callbacks++;
+        return { accepted: true };
+      },
+      async acceptCodexFeishuCallback() {
+        callbacks++;
+        return { accepted: true };
+      },
+    },
+  };
+  const token = (run = boundRun) =>
+    issueExecutionProxyToken({
+      executionId: 'synthetic',
+      secret,
+      now: started,
+      expiresAt: new Date(started.getTime() + 60_000),
+      ...(profile === 'smoke' ? { smokeRun: run } : { feishuRun: run }),
+    });
+  return {
+    configuration,
+    checks,
+    calls,
+    events,
+    started,
+    token,
+    claims,
+    change(patch: {
+      current?: Date;
+      active?: boolean;
+      attemptId?: string;
+      instruction?: string;
+      upstream?: Response | Error;
+    }) {
+      current = patch.current ?? current;
+      active = patch.active ?? active;
+      attemptId = patch.attemptId ?? attemptId;
+      instruction = patch.instruction ?? instruction;
+      upstream = patch.upstream ?? upstream;
+    },
+    counts: () => ({ consumes, callbacks }),
+  };
+}
+
+for (const profile of ['smoke', 'feishu'] as const) {
+  test(`D05 ${profile} rechecks expiration and active execution after bounded body reading`, async () => {
+    const invalidations = ['expiry', 'terminal'];
+    if (profile === 'smoke') invalidations.push('attempt');
+    for (const invalid of invalidations) {
+      const fixture = questionFixture(profile);
+      if (fixture.configuration.codexSmoke)
+        fixture.configuration.codexSmoke.trace = (event) =>
+          fixture.events.push(event);
+      const app = createGatewayApp(fixture.configuration);
+      const access = await fixture.token();
+      let bodyReads = 0;
+      const response = await app.fetch(
+        new Request('http://localhost/codex/proxy/v1/responses', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${access}` },
+          body: new ReadableStream(
+            {
+              pull(controller) {
+                bodyReads++;
+                if (profile === 'smoke') expect(fixture.checks).toHaveLength(1);
+                fixture.change(
+                  invalid === 'expiry'
+                    ? { current: new Date(fixture.started.getTime() + 60_000) }
+                    : invalid === 'attempt'
+                      ? { attemptId: 'other-attempt' }
+                      : { active: false },
+                );
+                controller.enqueue(new TextEncoder().encode('{"stream":true}'));
+                controller.close();
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        }),
+      );
+      expect(response.status).toBe(403);
+      expect(bodyReads).toBe(1);
+      expect(fixture.calls).toHaveLength(0);
+      expect(fixture.events).toHaveLength(0);
+    }
+  });
+
+  test(`D05–D06 ${profile} uses the latest trusted instruction and fixed upstream policy`, async () => {
+    const fixture = questionFixture(profile);
+    const app = createGatewayApp(fixture.configuration);
+    const access = await fixture.token();
+    const latest = codexSmokeInstruction('synthetic-2');
+    const request = new Request('http://localhost/codex/proxy/v1/responses', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${access}` },
+      body: new ReadableStream(
+        {
+          pull(controller) {
+            fixture.change({
+              instruction: latest,
+              current: new Date(fixture.started.getTime() + 500),
+            });
+            controller.enqueue(
+              new TextEncoder().encode(
+                JSON.stringify({
+                  model: 'untrusted',
+                  input: 'untrusted',
+                  tools: [{ name: 'untrusted' }],
+                  store: true,
+                  stream: true,
+                }),
+              ),
+            );
+            controller.close();
+          },
+        },
+        { highWaterMark: 0 },
+      ),
+    });
+    const response = await app.fetch(request);
+    expect(response.status).toBe(200);
+    expect(fixture.calls).toHaveLength(1);
+    expect(JSON.parse(String(fixture.calls[0]?.body))).toEqual({
+      model: 'fixture-model',
+      input: latest,
+      tools: [],
+      store: false,
+      stream: true,
+    });
+    expect(fixture.calls[0]?.signal === request.signal).toBe(true);
+    expect(fixture.checks.at(-1)?.at?.getTime()).toBe(
+      fixture.started.getTime() + 500,
+    );
+    if (profile === 'smoke')
+      expect(fixture.checks[0]?.run).toEqual(fixture.checks[1]?.run);
+  });
+
+  test(`D02–D04 ${profile} denies a wrong workspace, Run, attempt or workflow before upstream access`, async () => {
+    for (const run of [
+      { runId: '74', runAttempt: 1 },
+      { runId: '73', runAttempt: 2 },
+    ]) {
+      const fixture = questionFixture(profile);
+      const app = createGatewayApp(fixture.configuration);
+      const response = await app.request('/codex/proxy/v1/responses', {
+        method: 'POST',
+        body: '{}',
+        headers: { authorization: `Bearer ${await fixture.token(run)}` },
+      });
+      expect(response.status).toBe(403);
+      expect(fixture.calls).toHaveLength(0);
+    }
+    for (const change of [
+      { repository: 'other/repository' },
+      { repository_id: '42' },
+      { workflow_ref: 'other' },
+      { ref: 'refs/heads/other' },
+      { event_name: 'push' },
+      { run_attempt: 2 },
+    ]) {
+      const fixture = questionFixture(profile);
+      Object.assign(fixture.claims, change);
+      const app = createGatewayApp(fixture.configuration);
+      for (const suffix of ['bootstrap', 'codex/session', 'callback']) {
+        const response = await app.request(
+          `/github/actions/executions/synthetic/${suffix}`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ capability: 'f'.repeat(43) }),
+            headers: { authorization: 'Bearer synthetic' },
+          },
+        );
+        expect(response.status).toBe(401);
+      }
+      expect(fixture.checks).toHaveLength(0);
+      expect(fixture.calls).toHaveLength(0);
+      expect(fixture.counts()).toEqual({ consumes: 0, callbacks: 0 });
+    }
+    const scoped = questionFixture(profile);
+    if (scoped.configuration.codexSmoke)
+      scoped.configuration.codexSmoke.workspaceId = 'other';
+    if (scoped.configuration.codexFeishu)
+      scoped.configuration.codexFeishu.scope.workspaceId = 'other';
+    const response = await createGatewayApp(scoped.configuration).request(
+      '/codex/proxy/v1/responses',
+      {
+        method: 'POST',
+        body: '{}',
+        headers: { authorization: `Bearer ${await scoped.token()}` },
+      },
+    );
+    expect(response.status).toBe(403);
+    expect(scoped.calls).toHaveLength(0);
+  });
+
+  test(`B06 and C07 ${profile} preserves upstream failures with safe, optional local diagnostics`, async () => {
+    for (const tracing of [false, true]) {
+      const fixture = questionFixture(profile);
+      if (tracing) {
+        if (fixture.configuration.codexSmoke)
+          fixture.configuration.codexSmoke.trace = (event) =>
+            fixture.events.push(event);
+        else {
+          // A configured smoke logger cannot observe the Feishu branch.
+          const smoke = questionFixture('smoke').configuration.codexSmoke;
+          if (!smoke) throw new Error('Missing synthetic configuration');
+          fixture.configuration.codexSmoke = {
+            ...smoke,
+            trace: (event) => fixture.events.push(event),
+          };
+          fixture.configuration.codexSmoke.verifyOidcToken = async () => {
+            throw new Error('Other audience');
+          };
+        }
+      }
+      fixture.change({
+        upstream: new Response('fixture-body', {
+          status: 429,
+          headers: { 'content-type': 'application/problem+json' },
+        }),
+      });
+      const app = createGatewayApp(fixture.configuration);
+      const request = () =>
+        app.request('/codex/proxy/v1/responses', {
+          method: 'POST',
+          body: '{"stream":true}',
+          headers: { authorization: `Bearer ${access}` },
+        });
+      const access = await fixture.token();
+      const response = await request();
+      expect(response.status).toBe(429);
+      expect(response.headers.get('content-type')).toBe(
+        'application/problem+json',
+      );
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(await response.text()).toBe('fixture-body');
+      expect(fixture.events).toHaveLength(
+        tracing && profile === 'smoke' ? 1 : 0,
+      );
+      if (fixture.events[0]) {
+        expect(Object.keys(fixture.events[0]).sort()).toEqual([
+          'durationMs',
+          'event',
+          'executionId',
+          'isEventStream',
+          'status',
+          'streamRequested',
+        ]);
+        expect(fixture.events[0]).toMatchObject({
+          event: 'smoke_proxy_response',
+          executionId: 'synthetic',
+          status: 429,
+          streamRequested: true,
+          isEventStream: false,
+        });
+        expect(JSON.stringify(fixture.events)).not.toContain('fixture-body');
+        expect(JSON.stringify(fixture.events)).not.toContain(
+          'fixture-sensitive-upstream',
+        );
+      }
+      fixture.change({ upstream: new Error('fixture-sensitive-upstream') });
+      const failed = await request();
+      expect(failed.status).toBe(502);
+      expect(await failed.text()).not.toContain('fixture-sensitive-upstream');
+      expect(fixture.calls).toHaveLength(2);
+      expect(fixture.events).toHaveLength(
+        tracing && profile === 'smoke' ? 1 : 0,
+      );
+    }
+  });
+}
+
+test('C07 a diagnostic failure leaves the authorized response unchanged', async () => {
+  const fixture = questionFixture('smoke');
+  const smoke = fixture.configuration.codexSmoke;
+  if (!smoke) throw new Error('Missing synthetic configuration');
+  smoke.trace = () => {
+    throw new Error('Fixture logger failure');
+  };
+  const response = await createGatewayApp(fixture.configuration).request(
+    '/codex/proxy/v1/responses',
+    {
+      method: 'POST',
+      body: '{}',
+      headers: { authorization: `Bearer ${await fixture.token()}` },
+    },
+  );
+  expect(response.status).toBe(200);
+  expect(fixture.calls).toHaveLength(1);
+});
+
+test('D07 smoke reads a fresh callback time after a delayed request body', async () => {
+  const fixture = questionFixture('smoke');
+  const service = fixture.configuration.executionService;
+  if (!service) throw new Error('Missing execution service');
+  const deadline = new Date(fixture.started.getTime() + 17 * 60_000);
+  let checkedAt: Date | undefined;
+  service.acceptCodexSmokeCallback = async (_prisma, input) => {
+    checkedAt = input.now;
+    return { accepted: Boolean(checkedAt && checkedAt < deadline) };
+  };
+  const app = createGatewayApp(fixture.configuration);
+  const response = await app.fetch(
+    new Request(
+      'http://localhost/github/actions/executions/synthetic/callback',
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer synthetic' },
+        body: new ReadableStream(
+          {
+            pull(controller) {
+              fixture.change({ current: deadline });
+              const data = {
+                attemptId: 'attempt',
+                result: { status: 'COMPLETED', answerText: '42 | synthetic' },
+              };
+              controller.enqueue(
+                new TextEncoder().encode(JSON.stringify(data)),
+              );
+              controller.close();
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+      },
+    ),
+  );
+  expect(checkedAt).toEqual(deadline);
+  expect(response.status).toBe(409);
+  expect(fixture.calls).toHaveLength(0);
 });
