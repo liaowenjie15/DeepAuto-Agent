@@ -1,11 +1,13 @@
 import { expect, test } from 'bun:test';
-import { mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createLarkTokenCipher, PrivateArtifactStorage } from '@deepauto/db';
 
 test('encrypts immutable bodies, binds scope and rejects traversal, tampering and symlinks', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'deepauto-artifact-test-'));
+  const root = await mkdtemp(
+    join(await realpath(tmpdir()), 'deepauto-artifact-test-'),
+  );
   const cipher = createLarkTokenCipher(Buffer.alloc(32, 12).toString('base64'));
   const storage = new PrivateArtifactStorage(root, cipher);
   try {

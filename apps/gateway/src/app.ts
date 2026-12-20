@@ -150,6 +150,15 @@ export type GatewayExecutionService = {
 
 export type GitHubCommentReceiptPublisher = GitHubIssueCommentPublisher;
 
+export type SmokeProxyResponse = {
+  event: 'smoke_proxy_response';
+  executionId: string;
+  status: number;
+  streamRequested: boolean;
+  isEventStream: boolean;
+  durationMs: number;
+};
+
 export type GatewayConfiguration = {
   prisma: PrismaClient;
   attachments?: ArtifactGatewayConfiguration;
@@ -171,6 +180,7 @@ export type GatewayConfiguration = {
   codexSmoke?: GitHubActionsGatewayConfiguration & {
     workspaceId: string;
     proxy: CodexProxyConfiguration;
+    trace?: (event: SmokeProxyResponse) => void;
   };
   codexFeishu?: GitHubActionsGatewayConfiguration & {
     scope: NonNullable<ExecutionRunIdentity['feishu']>;
@@ -231,7 +241,7 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function configuredCodexProxy(configuration: CodexProxyConfiguration) {
+export function configuredCodexProxy(configuration: CodexProxyConfiguration) {
   return codexProxyConfigurationSchema.parse(configuration);
 }
 
@@ -1097,7 +1107,9 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     let proxy = codexProxy;
     let fetchUpstream = configuration.codexProxy?.fetch ?? fetch;
     let scopedInstruction: string | undefined;
-    let feishuExecution: { id: string; run: ExecutionRunIdentity } | undefined;
+    let questionExecution:
+      | { id: string; run: ExecutionRunIdentity; attemptId?: string }
+      | undefined;
     try {
       const claims = await verifyExecutionProxyToken(
         token,
@@ -1148,7 +1160,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
           return context.json({ error: 'execution is unavailable' }, 403);
         proxy = feishuProxy;
         fetchUpstream = feishu.proxy.fetch ?? fetch;
-        feishuExecution = {
+        questionExecution = {
           id: claims.execution_id,
           run: {
             externalRunId: BigInt(claims.feishu_run.runId),
@@ -1161,19 +1173,29 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
           return context.json({ error: 'execution is unavailable' }, 403);
         proxy = smokeProxy;
         fetchUpstream = smoke.proxy.fetch ?? fetch;
+        const run: ExecutionRunIdentity = {
+          externalRunId: BigInt(claims.smoke_run.runId),
+          externalRunAttempt: claims.smoke_run.runAttempt,
+          smokeWorkspaceId: smoke.workspaceId,
+        };
         const bootstrap = await executionService.getActiveExecutionBootstrap(
           configuration.prisma,
           claims.execution_id,
           now,
           undefined,
-          {
-            externalRunId: BigInt(claims.smoke_run.runId),
-            externalRunAttempt: claims.smoke_run.runAttempt,
-            smokeWorkspaceId: smoke.workspaceId,
-          },
+          run,
         );
-        scopedInstruction = bootstrap?.instruction;
-        authorized = Boolean(scopedInstruction);
+        if (
+          !bootstrap?.instruction ||
+          !bootstrap.attemptId ||
+          bootstrap.executionId !== claims.execution_id
+        )
+          return context.json({ error: 'execution is unavailable' }, 403);
+        questionExecution = {
+          id: bootstrap.executionId,
+          attemptId: bootstrap.attemptId,
+          run,
+        };
       } else if (proxy) {
         authorized = Boolean(
           await executionService.getActiveExecutionBootstrap(
@@ -1204,7 +1226,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         return context.json({ error: 'invalid proxy token' }, 401);
       }
     }
-    if ((!authorized && !feishuExecution) || !proxy)
+    if ((!authorized && !questionExecution) || !proxy)
       return context.json({ error: 'execution is unavailable' }, 403);
 
     const contentLength = Number(context.req.header('content-length'));
@@ -1218,17 +1240,16 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
 
     let body: unknown;
     try {
-      body =
-        scopedInstruction || feishuExecution
-          ? await readBoundedJson(context.req.raw, maximumCodexRequestBytes)
-          : await context.req.json();
+      body = questionExecution
+        ? await readBoundedJson(context.req.raw, maximumCodexRequestBytes)
+        : await context.req.json();
     } catch {
       return context.json({ error: 'invalid Codex request JSON' }, 400);
     }
     if (!isJsonObject(body)) {
       return context.json({ error: 'invalid Codex request JSON' }, 400);
     }
-    if (feishuExecution) {
+    if (questionExecution) {
       const current = configuration.now?.() ?? new Date();
       try {
         await verifyExecutionProxyToken(
@@ -1238,12 +1259,18 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         );
         const bootstrap = await executionService.getActiveExecutionBootstrap(
           configuration.prisma,
-          feishuExecution.id,
+          questionExecution.id,
           current,
           undefined,
-          feishuExecution.run,
+          questionExecution.run,
         );
-        scopedInstruction = bootstrap?.instruction;
+        if (
+          bootstrap?.executionId !== questionExecution.id ||
+          (questionExecution.attemptId !== undefined &&
+            bootstrap.attemptId !== questionExecution.attemptId)
+        )
+          return context.json({ error: 'execution is unavailable' }, 403);
+        scopedInstruction = bootstrap.instruction;
       } catch {
         return context.json({ error: 'execution is unavailable' }, 403);
       }
@@ -1252,6 +1279,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     }
 
     try {
+      const started = performance.now();
       const response = await fetchUpstream(proxy.upstreamResponsesUrl, {
         method: 'POST',
         redirect: 'manual',
@@ -1275,6 +1303,26 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       const headers = new Headers({ 'cache-control': 'no-store' });
       const contentType = response.headers.get('content-type');
       if (contentType) headers.set('content-type', contentType);
+      if (
+        smoke?.trace &&
+        questionExecution?.run.smokeWorkspaceId &&
+        /^[A-Za-z0-9_-]{1,128}$/.test(questionExecution.id)
+      ) {
+        try {
+          smoke.trace({
+            event: 'smoke_proxy_response',
+            executionId: questionExecution.id,
+            status: response.status,
+            streamRequested: body.stream === true,
+            isEventStream:
+              contentType?.split(';')[0]?.trim().toLowerCase() ===
+              'text/event-stream',
+            durationMs: Math.round(performance.now() - started),
+          });
+        } catch {
+          // Optional local diagnostics must not change the response stream.
+        }
+      }
       return new Response(response.body, {
         status: response.status,
         headers,
@@ -1364,7 +1412,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
             {
               executionId,
               ...body.data,
-              now,
+              now: configuration.now?.(),
             },
             { ...run, smokeWorkspaceId: run.smokeWorkspaceId },
           );

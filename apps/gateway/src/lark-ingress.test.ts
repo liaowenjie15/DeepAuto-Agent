@@ -902,3 +902,59 @@ test('uses the idempotent acceptance receipt when a repeated message reuses its 
     'github-automation:event-repeat:accepted',
   );
 });
+
+test('F01 only a mentioned pilot member with exact authorized text enters group Codex admission', async () => {
+  const records: boolean[] = [];
+  const text = 'Synthetic question';
+  let actorId = 'pilot';
+  const build = (enabled: boolean) =>
+    createLarkIngress(
+      {} as never,
+      {
+        appId: 'cli_test_app',
+        tenantKey: 'tenant_test',
+        workspaceId: 'workspace-1',
+        botOpenId: 'ou_bot',
+        allowedGroupChatIds: ['chat-allowed'],
+        client: {} as never,
+        codexPilot: enabled
+          ? { memberId: 'pilot', groupChatId: 'chat-allowed', texts: [text] }
+          : undefined,
+      },
+      {
+        ...dependencies,
+        parseLarkSdkMessage: parseFeishuEvent,
+        authorizeInboundInvocation: async (_prisma, invocation) => ({
+          ...invocation,
+          actorId,
+          memberRole: 'MEMBER',
+        }),
+        async createOrGetLarkMessage(_prisma, input) {
+          records.push(Boolean(input.codexFeishu));
+          return {
+            invocationId: 'fixture',
+            larkMessageId: input.anchor.messageId,
+            kind: input.codexFeishu ? 'CODEX_FEISHU_QA' : 'CHAT',
+            created: true,
+          };
+        },
+      },
+    );
+  await build(false).handle(feishuGroupMention('normal', text));
+  const enabled = build(true);
+  const plain = feishuGroupMention('plain', text);
+  await enabled.handle({
+    ...plain,
+    message: {
+      ...plain.message,
+      mentions: [],
+      content: JSON.stringify({ text }),
+    },
+  });
+  expect(records).toEqual([false]);
+  await enabled.handle(feishuGroupMention('admitted', text));
+  await enabled.handle(feishuGroupMention('other-text', 'Other question'));
+  actorId = 'other';
+  await enabled.handle(feishuGroupMention('other-member', text));
+  expect(records).toEqual([false, true, false, false]);
+});

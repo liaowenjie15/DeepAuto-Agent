@@ -60,7 +60,9 @@ if (input.hook_event_name === 'SessionStart') {
     [
       'DeepAuto project context is active.',
       'This repository uses `.codex` only for local context and delivery-safety reminders. Hooks do not run tests, read environment files, access credentials, or perform remote operations.',
-      'Testing and validation are currently paused. Report validation not run; never represent it as passed.',
+      'The project testing pause is lifted only for the explicitly authorized first Phase 1 L0 acceptance run (baseline checks and groups A-F). Respect any active session pause.',
+      'For L0, use an isolated copy, synthetic data, dedicated loopback PostgreSQL and Redis, and mocked external services. L0 does not authorize live GitHub Actions, model, Feishu or production access.',
+      'Report unrun checks as NOT RUN. Never claim a pass without evidence.',
       'Read only the architecture documents relevant to the files you change.',
     ].join('\n'),
   );

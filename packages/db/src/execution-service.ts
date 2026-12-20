@@ -351,7 +351,8 @@ export async function consumeExecutionBootstrapCapability(
       },
     });
     if (consumed.count === 1) return true;
-    if (feishu) return false;
+    // Question bootstraps are single-use even when the same Run repeats the request.
+    if (smoke || feishu) return false;
 
     const execution = await transaction.execution.findFirst({
       where: {

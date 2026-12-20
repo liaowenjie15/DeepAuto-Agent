@@ -3,12 +3,13 @@ name: deepauto
 services:
   postgres:
     image: pgvector/pgvector:pg16
+    restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-deepauto}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-deepauto_local}
       POSTGRES_DB: ${POSTGRES_DB:-deepauto}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - deepauto_postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -19,8 +20,9 @@ services:
 
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - deepauto_redis_data:/data
     healthcheck:

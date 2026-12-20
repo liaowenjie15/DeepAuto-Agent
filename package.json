@@ -48,5 +48,8 @@
   "trustedDependencies": [
     "@prisma/engines",
     "prisma"
-  ]
+  ],
+  "patchedDependencies": {
+    "@larksuiteoapi/node-sdk@1.66.1": "packages/lark/patches/node-sdk-1.66.1.patch"
+  }
 }

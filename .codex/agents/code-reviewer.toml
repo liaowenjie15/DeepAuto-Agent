@@ -7,5 +7,7 @@ Review only `git diff` and `git diff --cached`. Separate blocking findings from 
 
 Treat as blocking: broken webhook signature verification; missing workspace/member/repository authorization; leaked credentials or claims; weakened OIDC binding; invalid Job/Attempt/Execution transitions; replayable callbacks; duplicate external writes; broken cancellation/timeout behavior; default-branch writes, automatic merge, or automatic deployment.
 
-Do not invent issues from Grain-specific architecture. Do not waive a blocking finding: only a repository maintainer or designated security owner may provide a written PR-record waiver. An Agent may repair and repeat review at most twice; unresolved blockers require human handoff. Do not claim tests passed unless the current evidence shows they ran; testing and validation are currently paused.
+Do not invent issues from Grain-specific architecture. Do not waive a blocking finding: only a repository maintainer or designated security owner may provide a written PR-record waiver. An Agent may repair and repeat review at most twice; unresolved blockers require human handoff.
+
+Keep this review diff-only. The separate Phase 1 L0 acceptance authorization does not expand the reviewer role. Report unrun checks as NOT RUN and require evidence for any passing result.
 """

@@ -1,5 +1,10 @@
 import { expect, test } from 'bun:test';
-import { parseWorkerConfiguration } from './worker-bootstrap';
+import { generateKeyPairSync } from 'node:crypto';
+import { createGitHubAppWorkflowController } from '@deepauto/github';
+import {
+  createCodexActionsFetch,
+  parseWorkerConfiguration,
+} from './worker-bootstrap';
 
 test('parses the single-repository worker configuration', () => {
   expect(
@@ -52,4 +57,92 @@ test('allows task controls without model configuration and rejects partial chat 
       DEEPAUTO_CODEX_MODEL: 'test-model',
     }),
   ).toThrow('Worker Lark chat configuration is incomplete');
+});
+
+test('E02 bound every installation, dispatch and status request separately, never retry', async () => {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const credentials = {
+    appId: '1',
+    installationId: '2',
+    privateKey: privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(),
+  };
+  const repository = 'liaowenjie15/DeepAuto-Agent';
+  for (const missing of ['installation', 'dispatch', 'lookup']) {
+    const deadlines: number[] = [];
+    const calls: string[] = [];
+    const redirects: (string | undefined)[] = [];
+    let cancelled = 0;
+    const controller = createGitHubAppWorkflowController(credentials, {
+      fetch: createCodexActionsFetch(
+        async (url, init) => {
+          const path = new URL(String(url)).pathname;
+          const operation = path.endsWith('/access_tokens')
+            ? 'installation'
+            : path.endsWith('/dispatches')
+              ? 'dispatch'
+              : 'lookup';
+          calls.push(operation);
+          redirects.push(init?.redirect);
+          if (operation === missing) {
+            const signal = init?.signal;
+            if (!signal) throw new Error('Missing signal');
+            return new Promise<never>((_resolve, reject) => {
+              const cancel = () => {
+                cancelled++;
+                reject(new Error('Synthetic timeout'));
+              };
+              if (signal.aborted) cancel();
+              else signal.addEventListener('abort', cancel, { once: true });
+            });
+          }
+          return Response.json({
+            token: 'fixture',
+            expires_at: '2030-01-01T00:00:00.000Z',
+          });
+        },
+        (ms) => {
+          deadlines.push(ms);
+          return AbortSignal.timeout(10);
+        },
+      ),
+    });
+    const request =
+      missing === 'lookup'
+        ? controller.getRun({ repository, runId: 41, runAttempt: 1 })
+        : controller.dispatch({
+            repository,
+            workflow: 'codex.yml',
+            ref: 'main',
+          });
+    await expect(request).rejects.toThrow('Synthetic timeout');
+    expect(calls).toEqual(
+      missing === 'installation' ? [missing] : ['installation', missing],
+    );
+    expect(deadlines).toEqual(calls.map(() => 15_000));
+    expect(redirects).toEqual(calls.map(() => 'error'));
+    expect(cancelled).toBe(1);
+  }
+});
+
+test('E02 the earlier caller cancellation wins for URL and Request inputs', async () => {
+  for (const viaRequest of [false, true]) {
+    const caller = new AbortController();
+    const later = new AbortController();
+    const bounded = createCodexActionsFetch(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () =>
+            reject(init.signal?.reason),
+          );
+        }),
+      () => later.signal,
+    );
+    const url = 'https://example.test/fixture';
+    const pending = viaRequest
+      ? bounded(new Request(url, { signal: caller.signal }))
+      : bounded(url, { signal: caller.signal });
+    caller.abort(new Error('Earlier cancellation'));
+    await expect(pending).rejects.toThrow('Earlier cancellation');
+    expect(later.signal.aborted).toBe(false);
+  }
 });

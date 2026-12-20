@@ -212,3 +212,44 @@ test.each(
 )('chooses a local reaction for text %s', (text, emoji) => {
   expect(selectLarkReaction(text)).toBe(emoji);
 });
+
+test('F05 no receipt pump or model is started without the configured Codex receipt role', async () => {
+  let cardReads = 0;
+  let modelCalls = 0;
+  const prisma = {
+    larkMessage: {
+      async findMany(query: {
+        where?: { codexCardDelivery?: string; kind?: { in?: string[] } };
+      }) {
+        if (
+          query.where?.codexCardDelivery ||
+          query.where?.kind?.in?.includes('CODEX_FEISHU_QA')
+        )
+          cardReads++;
+        return [];
+      },
+    },
+  };
+  const runtime = startLarkChatRuntime(
+    prisma as never,
+    {
+      appId: configuration.appId,
+      appSecret: configuration.appSecret,
+      workspaceId: configuration.workspaceId,
+      tenantKey: configuration.tenantKey,
+      repository: configuration.repository,
+      cipher: configuration.cipher,
+    },
+    { close() {} } as never,
+    {
+      ...dependencies,
+      runLarkChatAgent: async () => {
+        modelCalls++;
+        throw new Error('Unexpected model');
+      },
+    },
+  );
+  await runtime.close();
+  expect(cardReads).toBe(0);
+  expect(modelCalls).toBe(0);
+});

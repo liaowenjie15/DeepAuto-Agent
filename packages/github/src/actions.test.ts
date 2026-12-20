@@ -213,3 +213,39 @@ test('classifies only transient GitHub API failures as retryable', async () => {
   expect(isRetryableGitHubRequestError(await failure(429))).toBe(true);
   expect(isRetryableGitHubRequestError(await failure(403))).toBe(false);
 });
+
+test('E05 rejects a response for another Run or attempt on a pinned lookup', async () => {
+  for (const [id, runAttempt] of [
+    [41, 2],
+    [42, 1],
+    [41, undefined],
+  ] as const) {
+    let calls = 0;
+    const lookup = getGitHubWorkflowRun(
+      'fixture',
+      {
+        repository: 'liaowenjie15/DeepAuto-Agent',
+        runId: 41,
+        runAttempt: 1,
+      },
+      {
+        fetch: async (url) => {
+          calls++;
+          expect(String(url).endsWith('/actions/runs/41/attempts/1')).toBe(
+            true,
+          );
+          return Response.json({
+            id,
+            run_attempt: runAttempt,
+            display_title: 'DeepAuto Codex smoke synthetic',
+            status: 'completed',
+            conclusion: 'timed_out',
+            html_url: 'https://example.test/fixture',
+          });
+        },
+      },
+    );
+    await expect(lookup).rejects.toThrow('identity mismatch');
+    expect(calls).toBe(1);
+  }
+});

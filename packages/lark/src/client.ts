@@ -88,26 +88,25 @@ export function createFeishuClient(configuration: {
   appSecret: string;
   tenantKey: string;
 }): FeishuClient {
+  const { appId, appSecret, tenantKey } = configuration;
   const client = new lark.Client({
-    appId: configuration.appId,
-    appSecret: configuration.appSecret,
+    appId,
+    appSecret,
     appType: lark.AppType.SelfBuild,
     domain: lark.Domain.Feishu,
     logger: silentLogger,
   });
-  const ws = new lark.WSClient({
-    appId: configuration.appId,
-    appSecret: configuration.appSecret,
-    domain: lark.Domain.Feishu,
-    logger: silentLogger,
-    autoReconnect: true,
-  });
+  // Delivery-only clients (Worker and office) never need an ingress socket.
+  let ws: lark.WSClient | undefined;
+
+  function close() {
+    const active = ws;
+    ws = undefined;
+    active?.close();
+  }
 
   function assertTenant(anchor: LarkMessageAnchor): void {
-    if (
-      anchor.appId !== configuration.appId ||
-      anchor.tenantKey !== configuration.tenantKey
-    ) {
+    if (anchor.appId !== appId || anchor.tenantKey !== tenantKey) {
       throw new Error('Lark delivery tenant mismatch');
     }
   }
@@ -219,10 +218,21 @@ export function createFeishuClient(configuration: {
           await onMessage(event);
         },
       });
-      await ws.start({ eventDispatcher: dispatcher });
+      ws ??= new lark.WSClient({
+        appId,
+        appSecret,
+        domain: lark.Domain.Feishu,
+        logger: silentLogger,
+        autoReconnect: true,
+      });
+      const active = ws;
+      try {
+        await active.start({ eventDispatcher: dispatcher });
+      } catch (error) {
+        if (ws === active) close();
+        throw error;
+      }
     },
-    close() {
-      ws.close();
-    },
+    close,
   };
 }

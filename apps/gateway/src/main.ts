@@ -1,38 +1,47 @@
+import { GatewayListenerError, startGatewayListeners } from './actions-ingress';
 import {
+  ActionsIngressConfigurationError,
   loadGatewayEnvironment,
   parseGatewayConfiguration,
-  startGatewayRuntime,
+  type startGatewayRuntime,
 } from './gateway-bootstrap';
 
-async function main(): Promise<void> {
+async function main(startRuntime?: typeof startGatewayRuntime): Promise<void> {
   loadGatewayEnvironment();
-  const configuration = parseGatewayConfiguration();
-  const runtime = await startGatewayRuntime(configuration);
-  const server = Bun.serve({
-    fetch(request, server) {
-      const path = new URL(request.url).pathname;
-      if (path === '/codex/proxy/v1/responses') server.timeout(request, 120);
-      if (path === '/codex/proxy/v1/lark-office/tool')
-        server.timeout(request, 230);
-      return runtime.fetch(request);
-    },
-    hostname: configuration.host,
-    port: configuration.port,
-  });
+  const listeners = await startGatewayListeners(
+    parseGatewayConfiguration(),
+    startRuntime,
+  );
   let stopping = false;
-
-  const stop = async () => {
+  const stop = () => {
     if (stopping) return;
     stopping = true;
-    await server.stop(true);
-    await runtime.close();
+    void listeners
+      .stop()
+      .catch(() => {
+        console.error('DeepAuto Gateway failed to stop');
+        process.exitCode = 1;
+      })
+      .finally(() => {
+        process.off('SIGINT', stop);
+        process.off('SIGTERM', stop);
+      });
   };
-
-  process.once('SIGINT', () => void stop());
-  process.once('SIGTERM', () => void stop());
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
 }
 
-void main().catch(() => {
-  console.error('DeepAuto Gateway failed to start');
+function reportStartupFailure(error: unknown) {
+  if (error instanceof ActionsIngressConfigurationError)
+    console.error('Gateway Actions ingress configuration is invalid');
+  else if (error instanceof GatewayListenerError)
+    console.error('Gateway listener failed to start');
+  else console.error('DeepAuto Gateway failed to start');
   process.exitCode = 1;
-});
+}
+
+export function runGateway(startRuntime?: typeof startGatewayRuntime) {
+  return main(startRuntime).catch(reportStartupFailure);
+}
+
+if (import.meta.main) void runGateway();

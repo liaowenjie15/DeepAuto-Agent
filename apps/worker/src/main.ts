@@ -4,26 +4,34 @@ import {
   startWorkerRuntime,
 } from './worker-bootstrap';
 
-async function main(): Promise<void> {
+export function runWorker(startRuntime = startWorkerRuntime): void {
   loadWorkerEnvironment();
-  const runtime = startWorkerRuntime(parseWorkerConfiguration());
+  const runtime = startRuntime(parseWorkerConfiguration());
   let stopping = false;
 
   const stop = async () => {
     if (stopping) return;
     stopping = true;
-    await runtime.close();
+    try {
+      await runtime.close();
+    } catch {
+      console.error('DeepAuto Worker failed to stop');
+      process.exitCode = 1;
+    } finally {
+      process.off('SIGINT', stop);
+      process.off('SIGTERM', stop);
+    }
   };
 
-  process.once('SIGINT', () => {
-    void stop();
-  });
-  process.once('SIGTERM', () => {
-    void stop();
-  });
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
 }
 
-void main().catch(() => {
-  console.error('DeepAuto Worker failed to start');
-  process.exitCode = 1;
-});
+if (import.meta.main) {
+  try {
+    runWorker();
+  } catch {
+    console.error('DeepAuto Worker failed to start');
+    process.exitCode = 1;
+  }
+}
