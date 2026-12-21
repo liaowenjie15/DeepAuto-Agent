@@ -5,12 +5,17 @@ import {
   type GitHubWorkflowRun,
 } from '@deepauto/github';
 import {
+  executionMatrix,
+  syntheticRepository,
+} from '../../../tests/fixtures/execution-matrix';
+import {
   type ExecutorStartError,
   GitHubActionsExecutor,
 } from './github-actions-executor';
 
 const workflowRun: GitHubWorkflowRun = {
   id: 41,
+  displayTitle: 'DeepAuto execution execution-1',
   status: 'in_progress',
   conclusion: null,
   url: 'https://github.com/example/repository/actions/runs/41',
@@ -283,6 +288,11 @@ test('E05 pinned question runs preserve remote timeouts without cancelling or gu
       'deepauto-feishu-codex.yml',
       'DeepAuto Feishu Codex',
     ],
+    [
+      'codex.feishu-office.v1',
+      'deepauto-feishu-office.yml',
+      'DeepAuto Feishu Office',
+    ],
   ] as const) {
     const lookups: unknown[] = [];
     let cancels = 0;
@@ -297,6 +307,7 @@ test('E05 pinned question runs preserve remote timeouts without cancelling or gu
           return {
             ...workflowRun,
             displayTitle,
+            runAttempt: 1,
             status: 'completed',
             conclusion,
           };
@@ -364,7 +375,10 @@ test('E05 regular code and analysis executor timeout mapping remains unchanged',
         async getRun() {
           return {
             ...workflowRun,
-            displayTitle: 'DeepAuto analysis synthetic',
+            displayTitle:
+              capability === 'repository.analyze.v1'
+                ? 'DeepAuto analysis synthetic'
+                : 'DeepAuto execution synthetic',
             status: 'completed',
             conclusion: 'timed_out',
           };
@@ -380,5 +394,122 @@ test('E05 regular code and analysis executor timeout mapping remains unchanged',
         })
       ).state,
     ).toBe('failed');
+  }
+});
+
+test('P2-D04/D05: status and cancellation both verify the bound Run and full title', async () => {
+  for (const row of executionMatrix) {
+    const target = syntheticRepository(row);
+    const pinned = row.minutes === 10;
+    const title = `${row.title} sample`;
+    const valid = { ...workflowRun, displayTitle: title, runAttempt: 1 };
+    let run: GitHubWorkflowRun = valid;
+    let cancellations = 0;
+    let reads = 0;
+    const executor = new GitHubActionsExecutor(
+      {
+        ...target,
+        workflow: row.workflow,
+        workflowRef: 'main',
+      },
+      {
+        dispatch: async () => {},
+        getRun: async (input) => {
+          reads++;
+          expect(input).toEqual({
+            repository: target.repository,
+            runId: 41,
+            ...(pinned ? { runAttempt: 1 } : {}),
+          });
+          return run;
+        },
+        cancelRun: async (input) => {
+          expect(input).toEqual({ repository: target.repository, runId: 41 });
+          cancellations++;
+        },
+      },
+      row.id,
+    );
+    const request = { executionId: 'sample', externalRunId: 41n };
+    await executor.cancel({ executionId: 'sample' });
+    await executor.getStatus({ executionId: 'sample' });
+    expect(reads).toBe(0);
+    for (const changed of [
+      { id: 42 },
+      { displayTitle: undefined },
+      { displayTitle: ` ${title}` },
+      { displayTitle: `${title} ` },
+      { displayTitle: `${row.title}  sample` },
+      { displayTitle: `${title}-other` },
+      { displayTitle: 'DeepAuto review sample' },
+      ...(pinned ? [{ runAttempt: 2 }, { runAttempt: undefined }] : []),
+    ]) {
+      run = { ...valid, ...changed };
+      await expect(executor.getStatus(request)).rejects.toThrow(
+        'identity mismatch',
+      );
+      await expect(executor.cancel(request)).rejects.toThrow(
+        'identity mismatch',
+      );
+    }
+    expect(cancellations).toBe(0);
+    run = { ...valid, runAttempt: 2 };
+    const earlier = { ...request, externalRunAttempt: 1 };
+    await expect(executor.getStatus(earlier)).rejects.toThrow(
+      'identity mismatch',
+    );
+    await expect(executor.cancel(earlier)).rejects.toThrow('identity mismatch');
+    expect(cancellations).toBe(0);
+    run = valid;
+    expect((await executor.getStatus(request)).state).toBe('running');
+    expect((await executor.cancel(request)).state).toBe(
+      pinned ? 'running' : 'cancelling',
+    );
+    expect(cancellations).toBe(pinned ? 0 : 1);
+  }
+});
+
+test('P2-D06 all five adapters preserve provider status and conclusion mappings', async () => {
+  for (const row of executionMatrix) {
+    const pinned = row.callbackMinutes === 17;
+    for (const [status, conclusion, expected] of [
+      ['queued', null, 'queued'],
+      ['in_progress', null, 'running'],
+      ['waiting', null, 'unknown'],
+      ['completed', 'success', 'completed'],
+      ['completed', 'failure', 'failed'],
+      ['completed', 'cancelled', 'cancelled'],
+      ['completed', 'timed_out', pinned ? 'timed_out' : 'failed'],
+      ['completed', 'neutral', pinned ? 'failed' : 'unknown'],
+      ['completed', null, pinned ? 'failed' : 'unknown'],
+    ] as const) {
+      let cancellations = 0;
+      const adapter = new GitHubActionsExecutor(
+        {
+          ...syntheticRepository(row),
+          workflow: row.workflow,
+          workflowRef: 'main',
+        },
+        controller({
+          getRun: async () => ({
+            ...workflowRun,
+            displayTitle: `${row.title} sample`,
+            runAttempt: 1,
+            status,
+            conclusion,
+          }),
+          cancelRun: async () => {
+            cancellations++;
+          },
+        }),
+        row.id,
+      );
+      const request = { executionId: 'sample', externalRunId: 41n };
+      expect((await adapter.getStatus(request)).state).toBe(expected);
+      if (expected !== 'queued' && expected !== 'running') {
+        expect((await adapter.cancel(request)).state).toBe(expected);
+      }
+      expect(cancellations).toBe(0);
+    }
   }
 });

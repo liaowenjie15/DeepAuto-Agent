@@ -466,12 +466,15 @@ export function createLarkOfficeOperations(
     const seen = new Set<string>();
     let cursor: string | undefined;
     for (let page = 0; page < 5; page++) {
-      const params = new URLSearchParams({ page_size: '100' });
-      if (cursor) params.set('page_token', cursor);
+      const params = {
+        page_size: 100,
+        ...(cursor ? { page_token: cursor } : {}),
+      };
       const result = await bot(
         'api',
         'GET',
-        endpoint + '?' + params.toString(),
+        endpoint,
+        `--params=${JSON.stringify(params)}`,
       );
       const parsed = z
         .object({
@@ -567,33 +570,54 @@ export function createLarkOfficeOperations(
       .safeParse(data(receipt));
     const field = created.success ? created.data.field : undefined;
     const id = field?.id ?? field?.field_id;
+    const createdId =
+      id && (!field?.id || !field.field_id || field.id === field.field_id)
+        ? id
+        : undefined;
+    let verifiedId: string | undefined;
+    if (createdId) {
+      // Read the field from the same Base API as the create command.
+      const readback = await bot(
+        'base',
+        '+field-get',
+        `--base-token=${request.appToken}`,
+        `--table-id=${request.tableId}`,
+        `--field-id=${createdId}`,
+      );
+      const verified = z
+        .object({
+          field: z.object({
+            id: z.literal(createdId),
+            name: z.literal(request.name),
+            type: z.literal('text'),
+          }),
+        })
+        .safeParse(data(readback));
+      if (verified.success) verifiedId = verified.data.field.id;
+    }
     const observed =
-      receipt.status === 'denied' ? null : await findFields(request);
-    const succeeded = Boolean(
-      id &&
-        (!field?.id || !field.field_id || field.id === field.field_id) &&
-        observed?.length === 1 &&
-        observed[0]?.id === id &&
-        observed[0].type === 1,
-    );
+      verifiedId || receipt.status === 'denied'
+        ? null
+        : await findFields(request);
     const observedField =
       observed?.length === 1 && observed[0]?.type === 1
         ? observed[0]
         : undefined;
+    if (createdId && observedField?.id === createdId) verifiedId = createdId;
     await finishLarkToolWrite(prisma, {
       ...execution,
       ...claim,
       cipher,
-      succeeded,
+      succeeded: Boolean(verifiedId),
       rejected: receipt.status === 'denied' ? true : undefined,
-      result: succeeded
-        ? { ...payload, fieldId: id }
+      result: verifiedId
+        ? { ...payload, fieldId: verifiedId }
         : observedField
           ? { ...payload, observedFieldId: observedField.id }
           : undefined,
     });
-    if (succeeded)
-      return ok(`已新增并核对文本字段「${request.name}」（${id}）。`);
+    if (verifiedId)
+      return ok(`已新增并核对文本字段「${request.name}」（${verifiedId}）。`);
     if (receipt.status === 'denied') return denied();
     if (observedField)
       return denied('当前表里已读到同名文本字段，创建回执待核对。');

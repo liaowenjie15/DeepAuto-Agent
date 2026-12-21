@@ -1,0 +1,244 @@
+import { isDeepStrictEqual } from 'node:util';
+import {
+  defaultExecutionCapabilityId,
+  type ExecutionCapabilitySnapshot,
+  resolveQueuedExecution,
+} from '@deepauto/contracts';
+import type { Prisma } from './generated/prisma/client';
+
+// Shared by preflight and the re-read under the Job row lock. No instructions,
+// callback material, access tokens or provider responses are needed here.
+const queuedExecutionSelect = {
+  id: true,
+  invocationId: true,
+  conversationKey: true,
+  status: true,
+  cancelledAt: true,
+  currentAttemptNumber: true,
+  capabilityId: true,
+  capabilityPolicyHash: true,
+  capabilityPolicy: true,
+  invocation: {
+    select: {
+      id: true,
+      workspaceId: true,
+      actorId: true,
+      conversationKey: true,
+      source: true,
+      sourceEventId: true,
+      repositoryId: true,
+      anchor: true,
+      githubAutomationRequest: { select: { id: true } },
+      larkMessage: {
+        select: {
+          id: true,
+          appId: true,
+          tenantKey: true,
+          senderOpenId: true,
+          kind: true,
+          chatId: true,
+          chatType: true,
+          contextSource: true,
+        },
+      },
+    },
+  },
+  repositoryAnalysis: {
+    select: {
+      id: true,
+      jobId: true,
+      workspaceId: true,
+      actorId: true,
+      conversationKey: true,
+      appId: true,
+      tenantKey: true,
+      senderOpenId: true,
+      repositoryId: true,
+      repository: true,
+      fixedCommit: true,
+      policyVersion: true,
+      budget: true,
+      budgetHash: true,
+      requestEncrypted: true,
+    },
+  },
+  planConfirmation: {
+    select: {
+      confirmationInvocationId: true,
+      actorId: true,
+      contentHash: true,
+      scopeHash: true,
+      plan: {
+        select: {
+          id: true,
+          state: true,
+          allowedAction: true,
+          repositoryId: true,
+          repository: true,
+          baseRef: true,
+          baseSha: true,
+          contentHash: true,
+          scopeHash: true,
+          context: {
+            select: {
+              workspaceId: true,
+              actorId: true,
+              appId: true,
+              tenantKey: true,
+              senderOpenId: true,
+              conversationKey: true,
+            },
+          },
+        },
+      },
+    },
+  },
+} satisfies Prisma.JobSelect;
+
+export type QueuedExecutionJob = Prisma.JobGetPayload<{
+  select: typeof queuedExecutionSelect;
+}>;
+
+export async function getQueuedExecutionJob(
+  db: Pick<Prisma.TransactionClient, 'job'>,
+  jobId: string,
+): Promise<QueuedExecutionJob | null> {
+  return db.job.findUnique({
+    where: { id: jobId },
+    select: queuedExecutionSelect,
+  });
+}
+
+type ExecutionAuthority = {
+  repository: string;
+  memberId?: string;
+  githubUserId?: string;
+  githubLogin?: string;
+  bindingId?: string;
+  bindingVersion?: number;
+};
+
+// The same live facts must still authorize this Job when it is claimed.
+// A GitHub-originated Job never borrows a Feishu OAuth identity.
+export async function getQueuedExecutionAuthority(
+  db: Pick<Prisma.TransactionClient, 'workspaceMember' | 'workspaceRepository'>,
+  job: QueuedExecutionJob,
+): Promise<ExecutionAuthority | null> {
+  const { workspaceId, repositoryId, source, actorId, larkMessage } =
+    job.invocation;
+  if (!workspaceId || !repositoryId || !actorId) return null;
+  const repository = await db.workspaceRepository.findFirst({
+    where: { workspaceId, providerRepositoryId: repositoryId, enabled: true },
+    select: { id: true },
+  });
+  if (!repository) return null;
+  if (source === 'INTERNAL') return { repository: repository.id };
+  const code = job.capabilityId === defaultExecutionCapabilityId;
+  const feishu = source === 'FEISHU';
+  if (feishu && !larkMessage?.senderOpenId) return null;
+  const where = {
+    id: actorId,
+    workspaceId,
+    active: true,
+    ...(feishu ? { larkOpenId: larkMessage?.senderOpenId } : {}),
+  };
+  const authority: ExecutionAuthority = {
+    repository: repository.id,
+    memberId: actorId,
+  };
+  if (!code) {
+    const member = await db.workspaceMember.findFirst({
+      where,
+      select: { id: true },
+    });
+    return member ? authority : null;
+  }
+  if (!feishu) {
+    const member = await db.workspaceMember.findFirst({
+      where,
+      select: { githubUserId: true, githubLogin: true },
+    });
+    return member?.githubUserId && member.githubLogin
+      ? {
+          ...authority,
+          githubUserId: member.githubUserId,
+          githubLogin: member.githubLogin,
+        }
+      : null;
+  }
+  const member = await db.workspaceMember.findFirst({
+    where: { ...where, role: { in: ['OPERATOR', 'ADMIN'] } },
+    select: {
+      githubUserId: true,
+      githubIdentityBinding: {
+        select: {
+          id: true,
+          version: true,
+          invalidatedAt: true,
+          githubUserId: true,
+          githubLogin: true,
+        },
+      },
+    },
+  });
+  if (!member?.githubUserId) return null;
+  authority.githubUserId = member.githubUserId;
+  const binding = member.githubIdentityBinding;
+  if (
+    !binding ||
+    binding.invalidatedAt ||
+    binding.githubUserId !== member.githubUserId
+  )
+    return null;
+  return {
+    ...authority,
+    githubLogin: binding.githubLogin,
+    bindingId: binding.id,
+    bindingVersion: binding.version,
+  };
+}
+
+export type QueuedExecutionPreflight = {
+  expectedJob: QueuedExecutionJob;
+  authority: ExecutionAuthority;
+  capabilitySnapshot: ExecutionCapabilitySnapshot;
+};
+
+export class QueuedExecutionConflict extends Error {
+  constructor() {
+    super('QUEUED_EXECUTION_BINDING_CHANGED');
+  }
+}
+
+export async function verifyClaimedExecution(
+  tx: Prisma.TransactionClient,
+  jobId: string,
+  attemptNumber: number,
+  input: QueuedExecutionPreflight,
+): Promise<ExecutionCapabilitySnapshot> {
+  const expected = input.expectedJob;
+  const job = await getQueuedExecutionJob(tx, jobId);
+  if (
+    !job ||
+    !expected ||
+    expected.id !== jobId ||
+    expected.status !== 'QUEUED' ||
+    expected.cancelledAt !== null ||
+    expected.currentAttemptNumber + 1 !== attemptNumber ||
+    job.invocation.id !== job.invocationId ||
+    job.invocation.conversationKey !== job.conversationKey ||
+    !isDeepStrictEqual(job, {
+      ...expected,
+      status: 'RUNNING',
+      currentAttemptNumber: attemptNumber,
+    })
+  )
+    throw new QueuedExecutionConflict();
+  const plan = resolveQueuedExecution(job, job.invocation.source);
+  if (!plan.ok || !isDeepStrictEqual(plan.snapshot, input.capabilitySnapshot))
+    throw new QueuedExecutionConflict();
+  const authority = await getQueuedExecutionAuthority(tx, job);
+  if (!authority || !isDeepStrictEqual(authority, input.authority))
+    throw new QueuedExecutionConflict();
+  return plan.snapshot;
+}

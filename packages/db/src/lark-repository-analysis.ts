@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   assessRepositoryQuestion,
   classifyConversationSource,
-  createExecutionCapabilitySnapshot,
+  createAdmittedSnapshot,
   isCurrentRepositoryAnalysisBudget,
   repositoryAnalysisAdmissionLimits as limits,
   type RepositoryAnalysisBudget,
@@ -12,10 +12,10 @@ import {
   repositoryAnalysisCheckpointSchema,
   repositoryAnalysisRequestSchema,
   repositoryAnalysisResultSchema,
-  resolveExecutionCapability,
 } from '@deepauto/contracts';
 import type { ConversationScope } from './conversation-context';
 import type { Prisma, PrismaClient } from './generated/prisma/client';
+import { enqueueInvocationJob, invocationJobData } from './invocation-service';
 import type { LarkTokenCipher } from './lark-token-cipher';
 import { containsUnsafeAnalysisContent } from './repository-analysis-safety';
 
@@ -365,8 +365,9 @@ export async function createLarkRepositoryAnalysis(
         budget: parsedBudget,
       });
     }
-    const capability = createExecutionCapabilitySnapshot(
-      resolveExecutionCapability('repository.analyze.v1'),
+    const capability = createAdmittedSnapshot(
+      'repository.analyze.v1',
+      'feishu',
     );
     const claimed = await tx.invocation.updateMany({
       where: {
@@ -381,11 +382,11 @@ export async function createLarkRepositoryAnalysis(
     const job = await tx.job.create({
       data: {
         invocationId,
-        conversationKey: scope.conversationKey,
-        idempotencyKey: `feishu:analysis:${scope.appId}:${scope.tenantKey}:${message.messageId}`,
-        capabilityId: capability.id,
-        capabilityPolicyHash: capability.policyHash,
-        capabilityPolicy: capability.policy as Prisma.InputJsonValue,
+        ...invocationJobData(
+          scope.conversationKey,
+          `feishu:analysis:${scope.appId}:${scope.tenantKey}:${message.messageId}`,
+          capability,
+        ),
       },
     });
     const id = randomUUID();
@@ -416,14 +417,7 @@ export async function createLarkRepositoryAnalysis(
       where: { id: message.id },
       data: { kind: 'REPOSITORY_ANALYSIS' },
     });
-    await tx.outboxEvent.create({
-      data: {
-        jobId: job.id,
-        kind: 'JOB_ENQUEUE',
-        queueSequence: 0,
-        dedupeKey: `job:${job.id}:enqueue`,
-      },
-    });
+    await enqueueInvocationJob(tx, job.id);
     await tx.auditEvent.create({
       data: {
         workspaceId: scope.workspaceId,

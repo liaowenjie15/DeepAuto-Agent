@@ -1,21 +1,16 @@
-import {
-  allowsExecutionCapabilitySource,
-  codexFeishuOfficeCapabilityId,
-  codexSmokeCapabilityId,
-  codexSmokeReferenceFromSourceEvent,
-  createExecutionCapabilitySnapshot,
-  executionCapabilitySnapshotSchema,
-  isCurrentRepositoryAnalysisBudget,
-  isFeishuCodexCapability,
-  resolveExecutionCapability,
-} from '@deepauto/contracts';
+import { randomUUID } from 'node:crypto';
+import { resolveQueuedExecution } from '@deepauto/contracts';
 import {
   acceptExecutionCallback,
   beginJobAttempt,
   createExecutionBootstrapCapability,
   type ExecutionStatus,
+  getQueuedExecutionAuthority,
+  getQueuedExecutionJob,
   isJobAtConversationHead,
   type PrismaClient,
+  QueuedExecutionConflict,
+  type QueuedExecutionJob,
   rejectQueuedJobForPolicy,
   releaseConversationClaim,
   renewConversationClaim,
@@ -24,17 +19,26 @@ import {
   transferConversationClaim,
   tryClaimConversation,
 } from '@deepauto/db';
-import { GitHubRequestError } from '@deepauto/github';
+import {
+  type GitHubRepositoryPermissionReader,
+  GitHubRequestError,
+  hasGitHubCodePermission,
+} from '@deepauto/github';
 import {
   type CliHarnessRequest,
   type CliHarnessResult,
   ExecutorStartError,
-  type GitHubActionsExecutor,
   isRetryableExecutorStartError,
   normalizeCliHarnessResult,
   runCliHarness,
 } from '@deepauto/runner-manager';
 import type IORedis from 'ioredis';
+import type { ExecutionRouter } from './execution-router';
+import {
+  matchesQueuedIdentity,
+  type QueuedExecutionScope,
+  queuedScopeFailure,
+} from './queued-execution-policy';
 
 const defaultCallbackTtlMilliseconds = 15 * 60 * 1000;
 const maximumCallbackTtlMilliseconds = 60 * 60 * 1000;
@@ -92,33 +96,11 @@ export type ExecuteQueuedGitHubActionsJobInput = Pick<
 export type ExecuteQueuedGitHubActionsJobDependencies = Omit<
   ExecuteQueuedJobDependencies,
   'runHarness'
-> & {
-  githubActionsExecutor: Pick<
-    GitHubActionsExecutor,
-    'start' | 'getStatus' | 'isConfiguredForRepository'
-  >;
-  analysisEnabled?: boolean;
-  analysisExecutor?: Pick<
-    GitHubActionsExecutor,
-    'start' | 'getStatus' | 'isConfiguredForRepository'
-  >;
-  larkTrust?: {
-    appId: string;
-    tenantKey: string;
-    workspaceId: string;
-    allowedGroupChatIds?: readonly string[];
+> &
+  QueuedExecutionScope & {
+    router: ExecutionRouter;
+    codePermissionReader?: GitHubRepositoryPermissionReader;
   };
-  smokeWorkspaceId?: string;
-  smokeExecutor?: Pick<
-    GitHubActionsExecutor,
-    'start' | 'getStatus' | 'isConfiguredForRepository'
-  >;
-  feishuCodexExecutor?: Pick<
-    GitHubActionsExecutor,
-    'start' | 'getStatus' | 'isConfiguredForRepository'
-  >;
-  feishuOfficeExecutor?: ExecuteQueuedGitHubActionsJobDependencies['feishuCodexExecutor'];
-};
 
 export function toExecutionStatus(
   status: CliHarnessResult['status'],
@@ -160,12 +142,16 @@ async function failExecutionBeforeDispatch(
 }
 
 async function rejectQueuedGitHubActionsJob(
-  jobId: string,
+  job: Pick<QueuedExecutionJob, 'id' | 'currentAttemptNumber'>,
   reason: string,
   dependencies: Pick<ExecuteQueuedGitHubActionsJobDependencies, 'prisma'>,
 ): Promise<QueuedJobExecutionResult> {
-  await rejectQueuedJobForPolicy(dependencies.prisma, { jobId, reason });
-  return { status: 'rejected' };
+  const rejected = await rejectQueuedJobForPolicy(dependencies.prisma, {
+    jobId: job.id,
+    expectedAttemptNumber: job.currentAttemptNumber,
+    reason,
+  });
+  return { status: rejected ? 'rejected' : 'skipped' };
 }
 
 export async function executeQueuedJob(
@@ -271,79 +257,28 @@ export async function executeQueuedGitHubActionsJob(
   const callbackTtlMilliseconds =
     input.callbackTtlMilliseconds ?? defaultCallbackTtlMilliseconds;
   assertCallbackTtl(callbackTtlMilliseconds);
-  const job = await dependencies.prisma.job.findUnique({
-    where: { id: input.jobId },
-    select: {
-      conversationKey: true,
-      capabilityId: true,
-      capabilityPolicyHash: true,
-      capabilityPolicy: true,
-      repositoryAnalysis: true,
-      invocation: {
-        select: {
-          source: true,
-          actorId: true,
-          repositoryId: true,
-          workspaceId: true,
-          sourceEventId: true,
-          larkMessage: {
-            select: {
-              appId: true,
-              tenantKey: true,
-              senderOpenId: true,
-              kind: true,
-              chatId: true,
-              chatType: true,
-            },
-          },
-        },
-      },
-    },
-  });
-  if (!job) return { status: 'skipped' };
-  const isAnalysis = job.capabilityId === 'repository.analyze.v1';
-  const isSmoke = job.capabilityId === codexSmokeCapabilityId;
-  const isFeishuCodex = isFeishuCodexCapability(job.capabilityId);
-  const isOffice = job.capabilityId === codexFeishuOfficeCapabilityId;
-  const selectedExecutor = isSmoke
-    ? dependencies.smokeExecutor
-    : isFeishuCodex
-      ? isOffice
-        ? dependencies.feishuOfficeExecutor
-        : dependencies.feishuCodexExecutor
-      : isAnalysis
-        ? dependencies.analysisExecutor
-        : job.capabilityId === 'repository.change-pr.v1'
-          ? dependencies.githubActionsExecutor
-          : undefined;
-  if (
-    !selectedExecutor ||
-    (isAnalysis && !dependencies.analysisEnabled) ||
-    (isSmoke &&
-      (job.invocation.workspaceId !== dependencies.smokeWorkspaceId ||
-        !codexSmokeReferenceFromSourceEvent(
-          job.invocation.workspaceId,
-          job.invocation.sourceEventId,
-        )))
-  ) {
-    return rejectQueuedGitHubActionsJob(
-      input.jobId,
-      isAnalysis
-        ? 'Repository analysis is disabled.'
-        : 'The execution capability is unavailable for this job.',
-      dependencies,
-    );
-  }
+  if (typeof input.jobId !== 'string' || !input.jobId)
+    return { status: 'skipped' };
+  const job = await getQueuedExecutionJob(dependencies.prisma, input.jobId);
+  if (!job || job.status !== 'QUEUED' || job.cancelledAt !== null)
+    return { status: 'skipped' };
+  const reject = (reason: string) =>
+    rejectQueuedGitHubActionsJob(job, reason, dependencies);
+  const scopeFailure = queuedScopeFailure(job, dependencies);
+  if (scopeFailure) return reject(scopeFailure);
 
+  // Concurrent deliveries can share a workerId. Scope the temporary owner to
+  // this acquisition so an expired claim cannot release a later delivery.
+  const owner = `${input.workerId}:${randomUUID()}`;
   const ownsConversation = await tryClaimConversation(
     dependencies.redis,
     job.conversationKey,
-    input.workerId,
+    owner,
     callbackTtlMilliseconds,
   );
   if (!ownsConversation) return { status: 'deferred' };
 
-  let conversationOwner = input.workerId;
+  let conversationOwner = owner;
   let releaseConversation = true;
   try {
     if (
@@ -356,165 +291,70 @@ export async function executeQueuedGitHubActionsJob(
       return { status: 'deferred' };
     }
 
+    const plan = resolveQueuedExecution(job, job.invocation.source);
+    if (!plan.ok) return await reject(plan.reason);
+    const { profile, executor } = dependencies.router.forQueuedJob(plan);
     const repositoryId = job.invocation.repositoryId;
+    if (!repositoryId || !executor.isConfiguredForRepository(repositoryId))
+      return await reject('REPOSITORY_MISMATCH');
+    if (!matchesQueuedIdentity(job, profile, dependencies))
+      return await reject('INVALID_EXECUTION_IDENTITY');
+    const authority = await getQueuedExecutionAuthority(
+      dependencies.prisma,
+      job,
+    );
+    if (!authority) return await reject('EXECUTION_AUTHORITY_DENIED');
     if (
-      !repositoryId ||
-      !selectedExecutor.isConfiguredForRepository(repositoryId)
-    ) {
-      return rejectQueuedGitHubActionsJob(
-        input.jobId,
-        'The invocation repository is not configured for GitHub Actions execution.',
-        dependencies,
-      );
-    }
+      profile.identity === 'code' &&
+      !(await hasGitHubCodePermission(dependencies.codePermissionReader, {
+        repository: dependencies.configuredRepository,
+        repositoryId,
+        githubUserId: authority.githubUserId,
+        githubLogin: authority.githubLogin,
+      }))
+    )
+      return await reject('REPOSITORY_PERMISSION_DENIED');
 
-    const workspaceRepository =
-      await dependencies.prisma.workspaceRepository.findFirst({
-        where: {
-          workspaceId: job.invocation.workspaceId,
-          providerRepositoryId: repositoryId,
-          enabled: true,
-        },
-        select: { id: true },
-      });
-    if (!workspaceRepository) {
-      return rejectQueuedGitHubActionsJob(
-        input.jobId,
-        'The invocation repository is not authorized for execution.',
-        dependencies,
-      );
-    }
-
-    const parsedCapabilitySnapshot =
-      executionCapabilitySnapshotSchema.safeParse({
-        id: job.capabilityId,
-        policyHash: job.capabilityPolicyHash,
-        policy: job.capabilityPolicy,
-      });
-    if (!parsedCapabilitySnapshot.success) {
-      return rejectQueuedGitHubActionsJob(
-        input.jobId,
-        'The execution capability policy snapshot is invalid.',
-        dependencies,
-      );
-    }
-    if (
-      isFeishuCodex &&
-      parsedCapabilitySnapshot.data.policyHash !==
-        createExecutionCapabilitySnapshot(
-          resolveExecutionCapability(job.capabilityId ?? undefined),
-        ).policyHash
-    ) {
-      return rejectQueuedGitHubActionsJob(
-        input.jobId,
-        'The Feishu Codex capability policy is unavailable.',
-        dependencies,
-      );
-    }
-    if (
-      !allowsExecutionCapabilitySource(
-        parsedCapabilitySnapshot.data.policy,
-        job.invocation.source.toLowerCase(),
-      )
-    ) {
-      return rejectQueuedGitHubActionsJob(
-        input.jobId,
-        'The execution capability does not allow this source.',
-        dependencies,
-      );
-    }
-    if (job.invocation.source === 'FEISHU') {
-      const trust = dependencies.larkTrust;
-      const anchor = job.invocation.larkMessage;
-      if (
-        !trust ||
-        !anchor ||
-        trust.workspaceId !== job.invocation.workspaceId ||
-        trust.appId !== anchor.appId ||
-        trust.tenantKey !== anchor.tenantKey ||
-        (anchor.kind === 'CODEX_FEISHU_QA') !== (isFeishuCodex && !isOffice) ||
-        (anchor.kind === 'CODEX_FEISHU_OFFICE') !== isOffice ||
-        (isFeishuCodex &&
-          anchor.chatType === 'GROUP' &&
-          !trust.allowedGroupChatIds?.includes(anchor.chatId))
-      ) {
-        return rejectQueuedGitHubActionsJob(
-          input.jobId,
-          'The Feishu invocation identity is unavailable.',
-          dependencies,
-        );
-      }
-      const member = await dependencies.prisma.workspaceMember.findFirst({
-        where: {
-          id: job.invocation.actorId,
-          workspaceId: trust.workspaceId,
-          larkOpenId: anchor.senderOpenId,
-          ...(isAnalysis || isFeishuCodex
-            ? {}
-            : {
-                githubUserId: { not: null },
-                role: { in: ['OPERATOR' as const, 'ADMIN' as const] },
-              }),
-          active: true,
-        },
-        select: { id: true },
-      });
-      if (!member) {
-        return rejectQueuedGitHubActionsJob(
-          input.jobId,
-          'The Feishu member is not authorized for this execution.',
-          dependencies,
-        );
-      }
-    }
-
-    if (
-      isAnalysis &&
-      (!job.repositoryAnalysis ||
-        !isCurrentRepositoryAnalysisBudget(job.repositoryAnalysis.budget) ||
-        parsedCapabilitySnapshot.data.policyHash !==
-          createExecutionCapabilitySnapshot(
-            resolveExecutionCapability('repository.analyze.v1'),
-          ).policyHash)
-    ) {
-      return rejectQueuedGitHubActionsJob(
-        input.jobId,
-        'Analysis policy is no longer admitted.',
-        dependencies,
-      );
-    }
     const now = dependencies.now ?? (() => new Date());
     const bootstrapCapability = createExecutionBootstrapCapability();
     const leaseMilliseconds =
-      isSmoke || isFeishuCodex
+      profile.deadline === 'codex-question'
         ? bootstrapCapabilityTtlMilliseconds +
-          parsedCapabilitySnapshot.data.policy.maximumDurationMinutes * 60_000 +
+          plan.snapshot.policy.maximumDurationMinutes * 60_000 +
           callbackDeliverySlackMilliseconds
         : remoteExecutionLeaseMilliseconds;
     const current = now();
     const callbackExpiresAt = new Date(current.getTime() + leaseMilliseconds);
-    const execution = await startQueuedJobExecution(
-      dependencies.prisma,
-      input.jobId,
-      {
-        callbackExpiresAt,
-        bootstrapCapabilityHash: bootstrapCapability.hash,
-        bootstrapExpiresAt: new Date(
-          current.getTime() + bootstrapCapabilityTtlMilliseconds,
-        ),
-        capabilitySnapshot: parsedCapabilitySnapshot.data,
-      },
-      current,
-    );
+    let execution: Awaited<ReturnType<typeof startQueuedJobExecution>>;
+    try {
+      execution = await startQueuedJobExecution(
+        dependencies.prisma,
+        input.jobId,
+        {
+          callbackExpiresAt,
+          bootstrapCapabilityHash: bootstrapCapability.hash,
+          bootstrapExpiresAt: new Date(
+            current.getTime() + bootstrapCapabilityTtlMilliseconds,
+          ),
+          expectedJob: job,
+          authority,
+          capabilitySnapshot: plan.snapshot,
+        },
+        current,
+      );
+    } catch (error) {
+      if (!(error instanceof QueuedExecutionConflict)) throw error;
+      return await reject('QUEUED_EXECUTION_BINDING_CHANGED');
+    }
     if (!execution) return { status: 'skipped' };
     const attemptId = execution.attemptId;
     const lockTransferred = await transferConversationClaim(
       dependencies.redis,
       job.conversationKey,
-      input.workerId,
+      owner,
       execution.id,
       leaseMilliseconds,
-    );
+    ).catch(() => false);
     if (!lockTransferred) {
       const callback = await failExecutionBeforeDispatch(
         dependencies.prisma,
@@ -536,7 +376,7 @@ export async function executeQueuedGitHubActionsJob(
 
     conversationOwner = execution.id;
     try {
-      const started = await selectedExecutor.start({
+      const started = await executor.start({
         executionId: execution.id,
         bootstrapCapability: bootstrapCapability.value,
       });
@@ -552,7 +392,10 @@ export async function executeQueuedGitHubActionsJob(
         error instanceof ExecutorStartError &&
         error.cause instanceof GitHubRequestError &&
         [400, 401, 403, 404, 422].includes(error.cause.status);
-      if (isAnalysis || isSmoke || (isFeishuCodex && !githubRejection)) {
+      if (
+        profile.dispatchFailure === 'await-bootstrap' ||
+        (profile.dispatchFailure === 'feishu-rejection' && !githubRejection)
+      ) {
         // Dispatch may have succeeded despite a lost response. Retain the
         // execution/lease for bootstrap or expiry; never issue another run.
         releaseConversation = false;
@@ -562,7 +405,9 @@ export async function executeQueuedGitHubActionsJob(
           executionId: execution.id,
         };
       }
-      const retryable = isRetryableExecutorStartError(error);
+      const retryable =
+        profile.dispatchFailure === 'code-policy' &&
+        isRetryableExecutorStartError(error);
       const callback = await acceptExecutionCallback(dependencies.prisma, {
         attemptId,
         callbackClaimId: execution.callbackClaim?.id ?? '',

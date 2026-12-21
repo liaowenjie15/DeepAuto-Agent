@@ -16,6 +16,10 @@ const prisma = createPrismaClient(environment.databaseUrl);
 const testPrefix = `gateway-integration-${crypto.randomUUID()}`;
 const workspaceId = `${testPrefix}-workspace`;
 const webhookSecret = 'test-webhook-secret';
+const codePermissionReader = {
+  read: async (identity: { githubUserId: string; repositoryId: string }) =>
+    identity.githubUserId === '8' && identity.repositoryId === '42' ? 'write' as const : null,
+};
 const trustedPullRequestInspector = {
   inspect: async () => ({ isFork: false }),
 };
@@ -68,7 +72,7 @@ afterAll(async () => {
 test('accepts an authorized signed GitHub command and deduplicates its delivery', async () => {
   await prisma.workspace.create({ data: { id: workspaceId } });
   const member = await prisma.workspaceMember.create({
-    data: { workspaceId, githubUserId: '8' },
+    data: { workspaceId, githubUserId: '8', githubLogin: 'synthetic' },
   });
   await prisma.workspaceRepository.create({
     data: { workspaceId, providerRepositoryId: '42' },
@@ -79,6 +83,7 @@ test('accepts an authorized signed GitHub command and deduplicates its delivery'
     githubWorkspaceId: workspaceId,
     githubBotMention: '@deepauto',
     githubPullRequestInspector: trustedPullRequestInspector,
+    githubCodePermissionReader: codePermissionReader,
     pilotAdmission: {
       enabled: true,
       allowedWorkspaceIds: [workspaceId],
@@ -198,7 +203,7 @@ test('rejects fork pull-request comments before creating a Job', async () => {
 test('pauses approved GitHub commands before creating a Job, then resumes without restarting', async () => {
   await prisma.workspace.create({ data: { id: workspaceId } });
   const member = await prisma.workspaceMember.create({
-    data: { workspaceId, githubUserId: '8' },
+    data: { workspaceId, githubUserId: '8', githubLogin: 'synthetic' },
   });
   await prisma.workspaceRepository.create({
     data: { workspaceId, providerRepositoryId: '42' },
@@ -210,6 +215,7 @@ test('pauses approved GitHub commands before creating a Job, then resumes withou
     githubWorkspaceId: workspaceId,
     githubBotMention: '@deepauto',
     githubPullRequestInspector: trustedPullRequestInspector,
+    githubCodePermissionReader: codePermissionReader,
     pilotAdmission: () => pilotAdmission,
   });
 

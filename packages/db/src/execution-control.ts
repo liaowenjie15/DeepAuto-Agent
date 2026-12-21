@@ -3,6 +3,12 @@ import {
   isFeishuCodexCapability,
 } from '@deepauto/contracts';
 import {
+  type ExecutionBinding,
+  executionBindingSelect,
+  observedExecutionWhere,
+} from './execution-binding';
+import { executionBindingWhere } from './execution-service';
+import {
   AttemptStatus,
   ExecutionCancellationRequestStatus,
   ExecutionStatus,
@@ -18,6 +24,7 @@ export type ExternalExecutionTerminalStatus =
   | typeof ExecutionStatus.TIMED_OUT;
 
 export type ExecutionCancellationControl = {
+  binding: ExecutionBinding;
   cancellationRequestId: string;
   executionId: string;
   attemptCount: number;
@@ -36,6 +43,7 @@ export type ExecutionConversationReleaseControl = {
 export type RecordExecutionCancellationAttemptInput = {
   cancellationRequestId: string;
   executionId: string;
+  expected?: ExecutionCancellationControl;
   status?:
     | typeof ExecutionCancellationRequestStatus.REQUESTED
     | typeof ExecutionCancellationRequestStatus.DISPATCHED;
@@ -88,11 +96,16 @@ export async function getExecutionCancellationControl(
         },
         execution: {
           status: ExecutionStatus.RUNNING,
+          AND: [executionBindingWhere],
           attempt: {
             jobId: outboxEvent.jobId,
             number: outboxEvent.queueSequence,
             status: AttemptStatus.RUNNING,
-            job: { status: JobStatus.RUNNING, cancelledAt: null },
+            job: {
+              status: JobStatus.RUNNING,
+              cancelledAt: null,
+              currentAttemptNumber: outboxEvent.queueSequence,
+            },
           },
         },
       },
@@ -101,7 +114,7 @@ export async function getExecutionCancellationControl(
         executionId: true,
         attemptCount: true,
         status: true,
-        execution: { select: { externalRunId: true, externalUrl: true } },
+        execution: { select: { ...executionBindingSelect, externalUrl: true } },
       },
     });
   if (!cancellationRequest) return null;
@@ -113,12 +126,14 @@ export async function getExecutionCancellationControl(
     return null;
   }
 
+  const { externalUrl, ...binding } = cancellationRequest.execution;
   return {
+    binding,
     cancellationRequestId: cancellationRequest.id,
     executionId: cancellationRequest.executionId,
     attemptCount: cancellationRequest.attemptCount,
     externalRunId: cancellationRequest.execution.externalRunId,
-    externalUrl: cancellationRequest.execution.externalUrl,
+    externalUrl,
     status: cancellationRequest.status,
   };
 }
@@ -164,6 +179,33 @@ export async function getExecutionConversationReleaseControl(
   };
 }
 
+// Only the consumer that still owns this exact observation may send the
+// provider request. A replay after the handoff only reconciles its status.
+export async function claimExecutionCancellationDispatch(
+  prisma: PrismaClient,
+  control: ExecutionCancellationControl,
+  now: Date,
+): Promise<boolean> {
+  if (
+    control.status !== 'REQUESTED' ||
+    !control.externalRunId ||
+    control.binding.externalRunId !== control.externalRunId ||
+    control.binding.id !== control.executionId
+  )
+    return false;
+  const claimed = await prisma.executionCancellationRequest.updateMany({
+    where: {
+      id: control.cancellationRequestId,
+      executionId: control.executionId,
+      status: 'REQUESTED',
+      attemptCount: control.attemptCount,
+      execution: observedExecutionWhere(control.binding),
+    },
+    data: { status: 'DISPATCHED', lastAttemptAt: now },
+  });
+  return claimed.count === 1;
+}
+
 export async function recordExecutionCancellationAttempt(
   prisma: PrismaClient,
   input: RecordExecutionCancellationAttemptInput,
@@ -175,6 +217,9 @@ export async function recordExecutionCancellationAttempt(
         where: {
           id: input.executionId,
           status: ExecutionStatus.RUNNING,
+          AND: input.expected
+            ? [observedExecutionWhere(input.expected.binding)]
+            : undefined,
           OR: [{ externalRunId: null }, { externalRunId: input.externalRunId }],
         },
         data: {
@@ -190,7 +235,10 @@ export async function recordExecutionCancellationAttempt(
         where: {
           id: input.cancellationRequestId,
           executionId: input.executionId,
-          status: {
+          attemptCount: input.expected?.attemptCount,
+          execution:
+            input.expected && observedExecutionWhere(input.expected.binding),
+          status: input.expected?.status ?? {
             in: [
               ExecutionCancellationRequestStatus.REQUESTED,
               ExecutionCancellationRequestStatus.DISPATCHED,
@@ -324,6 +372,7 @@ export async function recordExternalExecutionTerminalStatus(
   input: {
     executionId: string;
     status: ExternalExecutionTerminalStatus;
+    binding?: ExecutionBinding;
     reason: string;
     now?: Date;
   },
@@ -331,7 +380,13 @@ export async function recordExternalExecutionTerminalStatus(
   const now = input.now ?? new Date();
   return prisma.$transaction(async (transaction) => {
     const execution = await transaction.execution.findFirst({
-      where: { id: input.executionId, status: ExecutionStatus.RUNNING },
+      where: {
+        id: input.executionId,
+        status: ExecutionStatus.RUNNING,
+        AND: input.binding
+          ? [observedExecutionWhere(input.binding)]
+          : undefined,
+      },
       select: { id: true, attemptId: true, capabilityId: true },
     });
     if (

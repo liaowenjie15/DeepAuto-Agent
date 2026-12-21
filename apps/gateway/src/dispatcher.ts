@@ -1,6 +1,7 @@
 import {
   allowsExecutionCapabilitySource,
-  createExecutionCapabilitySnapshot,
+  createAdmittedSnapshot,
+  defaultExecutionCapabilityId,
   type InboundInvocation,
   resolveExecutionCapability,
   validateExecutionCapabilityRegistry,
@@ -69,11 +70,15 @@ export async function dispatchInboundInvocation(
 ): Promise<DispatchResult> {
   if (!invocation) return { status: 'ignored' };
 
-  const capability = resolveExecutionCapability();
+  const capability = resolveExecutionCapability(defaultExecutionCapabilityId);
   validateExecutionCapabilityRegistry([capability]);
   if (
     !allowsExecutionCapabilitySource(capability, invocation.source) ||
-    !invocation.repositoryId
+    !invocation.repositoryId ||
+    (invocation.source === 'github' &&
+      (invocation.anchor === 'pull-request' ||
+        invocation.anchor === 'comment') &&
+      !admission)
   ) {
     return { status: 'unauthorized' };
   }
@@ -140,7 +145,10 @@ export async function dispatchInboundInvocation(
     receivedAt: new Date(authorized.receivedAt),
     idempotencyKey: invocation.idempotencyKey,
     repositoryId: invocation.repositoryId,
-    capabilitySnapshot: createExecutionCapabilitySnapshot(capability),
+    capabilitySnapshot: createAdmittedSnapshot(
+      defaultExecutionCapabilityId,
+      invocation.source,
+    ),
   });
   return {
     status: 'accepted',

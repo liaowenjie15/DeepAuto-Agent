@@ -4,10 +4,9 @@ import {
   codexFeishuOfficeCapabilityId,
   codexFeishuPilotTextSchema,
   codexSmokeRepositoryId,
-  createExecutionCapabilitySnapshot,
+  createAdmittedSnapshot,
   type InboundAttachmentReference,
   inboundAttachmentReferenceSchema,
-  resolveExecutionCapability,
 } from '@deepauto/contracts';
 import type { AuthorizedInvocation } from './authorization';
 import type {
@@ -274,7 +273,8 @@ export async function createOrGetLarkMessage(
   if (
     codex &&
     ((officePolicyHash !== undefined &&
-      !/^[a-f0-9]{64}$/.test(officePolicyHash)) ||
+      (typeof officePolicyHash !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(officePolicyHash))) ||
       attachmentReferences.length ||
       attachmentCommand ||
       analysisCommand ||
@@ -354,9 +354,7 @@ export async function createOrGetLarkMessage(
                 create: invocationJobData(
                   input.authorized.conversationKey,
                   codex.idempotencyKey,
-                  createExecutionCapabilitySnapshot(
-                    resolveExecutionCapability(codexCapabilityId),
-                  ),
+                  createAdmittedSnapshot(codexCapabilityId, 'feishu'),
                 ),
               },
             }

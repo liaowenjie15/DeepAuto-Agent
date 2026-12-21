@@ -1,8 +1,17 @@
 import { expect, test } from 'bun:test';
 import { generateKeyPairSync } from 'node:crypto';
+import {
+  createAdmittedSnapshot,
+  resolveQueuedExecution,
+} from '@deepauto/contracts';
 import { createGitHubAppWorkflowController } from '@deepauto/github';
 import {
+  executionMatrix,
+  syntheticRepository,
+} from '../../../tests/fixtures/execution-matrix';
+import {
   createCodexActionsFetch,
+  createWorkerExecutionRouter,
   parseWorkerConfiguration,
 } from './worker-bootstrap';
 
@@ -144,5 +153,63 @@ test('E02 the earlier caller cancellation wins for URL and Request inputs', asyn
     caller.abort(new Error('Earlier cancellation'));
     await expect(pending).rejects.toThrow('Earlier cancellation');
     expect(later.signal.aborted).toBe(false);
+  }
+});
+
+test('P2-D01/D02: production assembly binds each workflow and target with two dispatch inputs', async () => {
+  const counts = new Map<string, number>();
+  const router = createWorkerExecutionRouter(
+    { repository: 'example/synthetic', repositoryId: '12345' },
+    (profile) => {
+      const row = executionMatrix.find(
+        (candidate) => candidate.id === profile.id,
+      );
+      if (!row || counts.has(row.id)) throw new Error('Unexpected executor');
+      counts.set(row.id, 0);
+      return {
+        dispatch: async (request) => {
+          counts.set(row.id, (counts.get(row.id) ?? 0) + 1);
+          expect(request.repository).toBe(syntheticRepository(row).repository);
+          expect(request.ref).toBe('main');
+          expect(request.workflow).toBe(row.workflow);
+          expect(Object.keys(request.inputs ?? {}).sort()).toEqual([
+            'bootstrap_capability',
+            'execution_id',
+          ]);
+        },
+        getRun: async () => {
+          throw new Error('Unexpected lookup');
+        },
+        cancelRun: async () => {
+          throw new Error('Unexpected cancellation');
+        },
+      };
+    },
+  );
+  expect(counts.size).toBe(5);
+  for (const row of executionMatrix) {
+    const snapshot = createAdmittedSnapshot(row.id, row.sources[0]);
+    const plan = resolveQueuedExecution(
+      {
+        capabilityId: row.id,
+        capabilityPolicyHash: row.policyHash,
+        capabilityPolicy: snapshot.policy,
+      },
+      row.kind ? 'FEISHU' : row.id === 'codex.smoke.v1' ? 'INTERNAL' : 'GITHUB',
+    );
+    if (!plan.ok) throw new Error(plan.reason);
+    const { executor } = router.forQueuedJob(plan);
+    expect(
+      executor.isConfiguredForRepository(syntheticRepository(row).repositoryId),
+    ).toBe(true);
+    expect(executor.isConfiguredForRepository('wrong')).toBe(false);
+    await executor.start({
+      executionId: 'synthetic',
+      bootstrapCapability: 'x'.repeat(43),
+    });
+    for (const [id, count] of counts) {
+      expect(count).toBe(Number(id === row.id));
+      counts.set(id, 0);
+    }
   }
 });

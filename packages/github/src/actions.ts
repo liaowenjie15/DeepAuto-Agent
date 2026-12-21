@@ -50,7 +50,7 @@ const workflowRunSchema = z.object({
   id: z.number().int().positive(),
   status: z.string().trim().min(1),
   conclusion: z.string().trim().min(1).nullable(),
-  display_title: z.string().trim().min(1),
+  display_title: z.string().min(1),
   html_url: z.url(),
   run_attempt: z.number().int().positive().optional(),
 });
@@ -70,6 +70,7 @@ export type GitHubWorkflowRun = {
   conclusion: string | null;
   url: string;
   displayTitle?: string;
+  runAttempt?: number;
 };
 
 export type GitHubFetch = (
@@ -244,8 +245,8 @@ export async function getGitHubWorkflowRun(
 
   const workflowRun = workflowRunSchema.parse(await response.json());
   if (
-    parsedLookup.runAttempt &&
-    (workflowRun.id !== parsedLookup.runId ||
+    workflowRun.id !== parsedLookup.runId ||
+    (parsedLookup.runAttempt !== undefined &&
       workflowRun.run_attempt !== parsedLookup.runAttempt)
   ) {
     throw new Error('GitHub workflow run attempt identity mismatch');
@@ -256,6 +257,9 @@ export async function getGitHubWorkflowRun(
     conclusion: workflowRun.conclusion,
     url: workflowRun.html_url,
     displayTitle: workflowRun.display_title,
+    ...(workflowRun.run_attempt === undefined
+      ? {}
+      : { runAttempt: workflowRun.run_attempt }),
   };
 }
 

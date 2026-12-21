@@ -32,12 +32,18 @@ import {
   ExecutorStartError,
 } from '../../packages/runner-manager/src';
 
+import { testExecutionRouter } from '../fixtures/execution-router';
+
 const environment = getTestEnvironment();
 const prisma = createPrismaClient(environment.databaseUrl);
 const redis = createRedisConnection(environment.redisUrl);
 const testPrefix = `worker-integration-${crypto.randomUUID()}`;
 const workspaceId = `${testPrefix}-workspace`;
 const repositoryId = 'repository-1';
+const codeScope = {
+  configuredRepository: 'example/synthetic',
+  codePermissionReader: { read: async () => 'write' as const },
+};
 
 function input(
   overrides: Partial<Parameters<typeof createOrGetInvocationJob>[1]> = {},
@@ -45,7 +51,7 @@ function input(
   return {
     source: 'github' as const,
     workspaceId,
-    actorId: 'user-1',
+    actorId: `${testPrefix}-member`,
     conversationKey: `${testPrefix}-conversation`,
     anchor: 'comment' as const,
     instruction: 'Run the controlled CLI task',
@@ -96,6 +102,11 @@ beforeEach(async () => {
     where: { id: workspaceId },
     create: { id: workspaceId },
     update: {},
+  });
+  await prisma.workspaceMember.upsert({
+    where: { id: input().actorId },
+    create: { id: input().actorId, workspaceId, githubUserId: '42', githubLogin: 'synthetic' },
+    update: { active: true },
   });
   await prisma.workspaceRepository.upsert({
     where: {
@@ -188,14 +199,16 @@ describe('worker execution integration', () => {
         prisma,
         redis,
         now: () => current,
-        githubActionsExecutor: { getStatus: unavailable },
-        smokeExecutor: {
-          getStatus: unavailable,
-          start: async () => {
-            throw new Error('Unexpected redispatch');
+        router: testExecutionRouter({
+          'repository.change-pr.v1': { getStatus: unavailable },
+          'codex.smoke.v1': {
+            getStatus: unavailable,
+            start: async () => {
+              throw new Error('Unexpected redispatch');
+            },
+            isConfiguredForRepository: () => true,
           },
-          isConfiguredForRepository: () => true,
-        },
+        }),
       },
       60_000,
     );
@@ -420,18 +433,21 @@ describe('worker execution integration', () => {
         prisma,
         redis,
         now: () => new Date('2026-10-20T00:00:00.000Z'),
-        githubActionsExecutor: {
-          isConfiguredForRepository: () => true,
-          start: async ({ executionId }) => {
-            dispatchedExecutionId = executionId;
-            return { executionRef: `github-actions:sandbox:${executionId}` };
+        ...codeScope,
+        router: testExecutionRouter({
+          'repository.change-pr.v1': {
+            isConfiguredForRepository: () => true,
+            start: async ({ executionId }) => {
+              dispatchedExecutionId = executionId;
+              return { executionRef: `github-actions:sandbox:${executionId}` };
+            },
+            getStatus: async ({ executionId }) => ({
+              executionRef: `github-actions:sandbox:${executionId}`,
+              state: 'queued',
+              externalRunId: 123n,
+            }),
           },
-          getStatus: async ({ executionId }) => ({
-            executionRef: `github-actions:sandbox:${executionId}`,
-            state: 'queued',
-            externalRunId: 123n,
-          }),
-        },
+        }),
       },
     );
 
@@ -482,12 +498,15 @@ describe('worker execution integration', () => {
       {
         prisma,
         redis,
-        githubActionsExecutor: {
-          isConfiguredForRepository: () => true,
-          start: async () => {
-            throw new Error('simulated workflow dispatch failure');
+        ...codeScope,
+        router: testExecutionRouter({
+          'repository.change-pr.v1': {
+            isConfiguredForRepository: () => true,
+            start: async () => {
+              throw new Error('simulated workflow dispatch failure');
+            },
           },
-        },
+        }),
       },
     );
 
@@ -526,10 +545,13 @@ describe('worker execution integration', () => {
       {
         prisma,
         redis,
-        githubActionsExecutor: {
-          ...retryableExecutor,
-          isConfiguredForRepository: () => true,
-        },
+        ...codeScope,
+        router: testExecutionRouter({
+          'repository.change-pr.v1': {
+            ...retryableExecutor,
+            isConfiguredForRepository: () => true,
+          },
+        }),
       },
     );
     expect(first.status).toBe('retry_scheduled');
@@ -551,10 +573,13 @@ describe('worker execution integration', () => {
       {
         prisma,
         redis,
-        githubActionsExecutor: {
-          ...retryableExecutor,
-          isConfiguredForRepository: () => true,
-        },
+        ...codeScope,
+        router: testExecutionRouter({
+          'repository.change-pr.v1': {
+            ...retryableExecutor,
+            isConfiguredForRepository: () => true,
+          },
+        }),
       },
     );
     expect(second.status).toBe('retry_scheduled');
@@ -567,10 +592,13 @@ describe('worker execution integration', () => {
       {
         prisma,
         redis,
-        githubActionsExecutor: {
-          ...retryableExecutor,
-          isConfiguredForRepository: () => true,
-        },
+        ...codeScope,
+        router: testExecutionRouter({
+          'repository.change-pr.v1': {
+            ...retryableExecutor,
+            isConfiguredForRepository: () => true,
+          },
+        }),
       },
     );
     expect(third.status).toBe('failed');

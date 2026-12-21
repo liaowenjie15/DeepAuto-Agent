@@ -53,6 +53,7 @@ export {
   type GitHubRepositoryPermission,
   type GitHubRepositoryPermissionReader,
   getGitHubRepositoryPermission,
+  hasGitHubCodePermission,
 } from './oauth';
 export {
   createGitHubAppPullRequestReviewPublisher,

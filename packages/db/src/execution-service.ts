@@ -23,6 +23,11 @@ import {
   isFeishuCodexCapability,
 } from '@deepauto/contracts';
 import {
+  type ExecutionBinding,
+  executionBindingSelect,
+  observedExecutionWhere,
+} from './execution-binding';
+import {
   AttemptStatus,
   ExecutionArtifactName,
   ExecutionCancellationRequestStatus,
@@ -36,6 +41,10 @@ import {
 } from './generated/prisma/client';
 import { beginJobAttemptInTransaction } from './job-lifecycle';
 import type { LarkTokenCipher } from './lark-token-cipher';
+import {
+  type QueuedExecutionPreflight,
+  verifyClaimedExecution,
+} from './queued-execution';
 
 export type StartExecutionInput = {
   attemptId: string;
@@ -77,6 +86,7 @@ type CallbackAcceptanceOptions = {
 export type ExecutionRunIdentity = {
   externalRunId: bigint;
   externalRunAttempt: number;
+  codeRepositoryId?: string;
   smokeWorkspaceId?: string;
   feishu?: FeishuExecutionScope;
 };
@@ -90,6 +100,8 @@ export type FeishuExecutionScope = {
 
 type BootstrapScope =
   | 'repository.analyze.v1'
+  | { analysisRepositoryId: string }
+  | { codeRepositoryId: string }
   | { smokeWorkspaceId: string }
   | { feishu: FeishuExecutionScope };
 
@@ -100,17 +112,25 @@ export const codeExecutionCapabilityWhere: Prisma.ExecutionWhereInput = {
         job: {
           OR: [
             { capabilityId: null },
-            {
-              capabilityId: {
-                notIn: [codexFeishuCapabilityId, codexFeishuOfficeCapabilityId],
-              },
-            },
+            { capabilityId: 'repository.change-pr.v1' },
           ],
+          repositoryAnalysis: { is: null },
+          invocation: {
+            source: { in: ['FEISHU', 'GITHUB'] },
+            githubAutomationRequest: { is: null },
+          },
           NOT: {
             invocation: {
               larkMessage: {
                 is: {
-                  kind: { in: ['CODEX_FEISHU_QA', 'CODEX_FEISHU_OFFICE'] },
+                  kind: {
+                    in: [
+                      'CODEX_FEISHU_QA',
+                      'CODEX_FEISHU_OFFICE',
+                      'REPOSITORY_ANALYSIS',
+                      'GITHUB_AUTOMATION',
+                    ],
+                  },
                 },
               },
             },
@@ -130,9 +150,83 @@ export const codeExecutionCapabilityWhere: Prisma.ExecutionWhereInput = {
   ],
 };
 
-function executionWorkflowScope(scope?: BootstrapScope) {
-  if (scope === 'repository.analyze.v1') return { capabilityId: scope };
+// Only historical code may reach the null-ID compatibility path. The router
+// additionally requires a current Attempt, code anchor, policy and Run binding.
+export const executionBindingWhere: Prisma.ExecutionWhereInput = {
+  OR: [{ capabilityId: { not: null } }, codeExecutionCapabilityWhere],
+};
+
+function executionWorkflowScope(
+  scope?: BootstrapScope,
+): Prisma.ExecutionWhereInput {
+  // An independent startExecution may also back a short-lived artifact
+  // transfer. Only the verified analysis route supplies the repository scope.
+  if (scope === 'repository.analyze.v1')
+    return {
+      capabilityId: scope,
+      attempt: {
+        job: { capabilityId: scope, invocation: { source: 'FEISHU' } },
+      },
+    };
   if (!scope) return codeExecutionCapabilityWhere;
+  if ('analysisRepositoryId' in scope)
+    return {
+      capabilityId: 'repository.analyze.v1',
+      attempt: {
+        job: {
+          capabilityId: 'repository.analyze.v1',
+          planConfirmation: { is: null },
+          repositoryAnalysis: {
+            is: { repositoryId: scope.analysisRepositoryId },
+          },
+          invocation: {
+            source: 'FEISHU',
+            anchor: 'MESSAGE',
+            repositoryId: scope.analysisRepositoryId,
+            larkMessage: { is: { kind: 'REPOSITORY_ANALYSIS' } },
+          },
+        },
+      },
+    };
+  if ('codeRepositoryId' in scope)
+    return {
+      AND: [
+        codeExecutionCapabilityWhere,
+        {
+          attempt: {
+            job: {
+              invocation: { repositoryId: scope.codeRepositoryId },
+              OR: [
+                {
+                  planConfirmation: { is: null },
+                  invocation: {
+                    source: 'GITHUB',
+                    anchor: { in: ['ISSUE', 'PULL_REQUEST', 'COMMENT'] },
+                    larkMessage: { is: null },
+                  },
+                },
+                {
+                  planConfirmation: { is: null },
+                  invocation: {
+                    source: 'FEISHU',
+                    anchor: 'MESSAGE',
+                    larkMessage: { is: { kind: 'CHAT' } },
+                  },
+                },
+                {
+                  planConfirmation: { isNot: null },
+                  invocation: {
+                    source: 'FEISHU',
+                    anchor: 'MESSAGE',
+                    larkMessage: { is: { kind: 'PLAN_EXECUTION' } },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      ],
+    };
   if ('feishu' in scope) {
     const office = scope.feishu.office;
     const capabilityId = office
@@ -144,6 +238,7 @@ function executionWorkflowScope(scope?: BootstrapScope) {
       attempt: {
         job: {
           capabilityId,
+          repositoryAnalysis: { is: null },
           planConfirmation: { is: null },
           invocation: {
             source: 'FEISHU',
@@ -175,6 +270,7 @@ function executionWorkflowScope(scope?: BootstrapScope) {
     attempt: {
       job: {
         capabilityId: codexSmokeCapabilityId,
+        repositoryAnalysis: { is: null },
         planConfirmation: { is: null },
         invocation: {
           source: 'INTERNAL' as const,
@@ -186,17 +282,22 @@ function executionWorkflowScope(scope?: BootstrapScope) {
   } satisfies Prisma.ExecutionWhereInput;
 }
 
-export function runWorkflowScope(run?: ExecutionRunIdentity) {
+export function runWorkflowScope(
+  run?: ExecutionRunIdentity,
+): Prisma.ExecutionWhereInput {
   return executionWorkflowScope(
     run?.feishu
       ? { feishu: run.feishu }
       : run?.smokeWorkspaceId !== undefined
         ? { smokeWorkspaceId: run.smokeWorkspaceId }
-        : undefined,
+        : run?.codeRepositoryId !== undefined
+          ? { codeRepositoryId: run.codeRepositoryId }
+          : undefined,
   );
 }
 
 export type ExpiredExecutionCallback = {
+  binding: ExecutionBinding;
   executionId: string;
   attemptId: string;
   externalRunId: bigint;
@@ -206,6 +307,7 @@ export type ExpiredExecutionCallback = {
 };
 
 export type ActiveBoundExecution = {
+  attemptNumber: number;
   executionId: string;
   conversationKey: string;
   jobId: string;
@@ -306,6 +408,9 @@ export async function consumeExecutionBootstrapCapability(
     const unclaimed = {
       id: executionId,
       ...activeClaim,
+      ...(!scope || (typeof scope === 'object' && 'codeRepositoryId' in scope)
+        ? { capabilityId: 'repository.change-pr.v1' }
+        : {}),
       externalRunId: null,
       bootstrapCapabilityHash: capabilityHash,
       bootstrapUsedAt: null,
@@ -574,13 +679,24 @@ function executionStartData(
 export async function startQueuedJobExecution(
   prisma: PrismaClient,
   jobId: string,
-  input: Omit<StartExecutionInput, 'attemptId'>,
+  input: QueuedExecutionPreflight & {
+    callbackExpiresAt: Date;
+    bootstrapCapabilityHash: string;
+    bootstrapExpiresAt: Date;
+  },
   now = new Date(),
 ) {
-  const data = executionStartData(input, now);
   return prisma.$transaction(async (transaction) => {
     const attempt = await beginJobAttemptInTransaction(transaction, jobId);
     if (!attempt) return null;
+    // A mismatch after the conditional update must roll the Attempt back too.
+    const capabilitySnapshot = await verifyClaimedExecution(
+      transaction,
+      jobId,
+      attempt.number,
+      input,
+    );
+    const data = executionStartData({ ...input, capabilitySnapshot }, now);
     return transaction.execution.create({
       data: { ...data, attemptId: attempt.id },
       include: { callbackClaim: true },
@@ -652,13 +768,18 @@ export async function getActiveExecutionBootstrap(
   now = new Date(),
   cipher?: LarkTokenCipher,
   run?: ExecutionRunIdentity,
+  codeRepositoryId?: string,
 ): Promise<ExecutionBootstrap | null> {
   if (run?.feishu && run.externalRunAttempt !== codexFeishuRunAttempt)
     return null;
   const execution = await prisma.execution.findFirst({
     where: {
       id: executionId,
-      AND: [runWorkflowScope(run)],
+      AND: [
+        !run && codeRepositoryId !== undefined
+          ? executionWorkflowScope({ codeRepositoryId })
+          : runWorkflowScope(run),
+      ],
       status: 'RUNNING',
       externalRunId: run?.externalRunId,
       externalRunAttempt: run?.externalRunAttempt,
@@ -811,7 +932,10 @@ export async function reconcileExpiredExecutionBootstraps(
 export async function acceptExecutionCallbackByExecutionId(
   prisma: PrismaClient,
   input: ExecutionCallbackByExecutionIdInput,
-  run?: Pick<ExecutionRunIdentity, 'externalRunId' | 'externalRunAttempt'>,
+  run?: Pick<
+    ExecutionRunIdentity,
+    'externalRunId' | 'externalRunAttempt' | 'codeRepositoryId'
+  >,
 ): Promise<ExecutionCallbackResult> {
   return acceptWorkflowCallback(
     prisma,
@@ -819,6 +943,7 @@ export async function acceptExecutionCallbackByExecutionId(
     run && {
       externalRunId: run.externalRunId,
       externalRunAttempt: run.externalRunAttempt,
+      codeRepositoryId: run.codeRepositoryId,
     },
   );
 }
@@ -1100,7 +1225,6 @@ async function acceptExecutionCallbackWithOptions(
         id: true,
         attemptId: true,
         externalRunId: true,
-        cancellationRequest: { select: { id: true } },
         capabilityId: true,
       },
     });
@@ -1111,20 +1235,27 @@ async function acceptExecutionCallbackWithOptions(
       where: { id: execution.attemptId },
       select: { jobId: true, number: true },
     });
-    if (options.rejectCancellation) {
+    const mayRetry =
+      (execution.capabilityId === null ||
+        execution.capabilityId === 'repository.change-pr.v1') &&
+      shouldScheduleRetry(result, attempt.number);
+    let cancellationRequested = false;
+    if (options.rejectCancellation || mayRetry) {
       // Cancellation takes the Job row lock before writing its intent.
+      // A code failure eligible for retry must not use a pre-lock observation.
       const activeJobs = await transaction.$queryRaw<Array<{ id: string }>>`
         SELECT "id" FROM "Job" WHERE "id" = ${attempt.jobId}
           AND "status" = 'RUNNING' AND "currentAttemptNumber" = ${attempt.number}
         FOR UPDATE
       `;
-      if (
-        !activeJobs.length ||
-        (await transaction.executionCancellationRequest.findUnique({
+      if (!activeJobs.length) return { accepted: false };
+      cancellationRequested = Boolean(
+        await transaction.executionCancellationRequest.findUnique({
           where: { executionId: execution.id },
           select: { id: true },
-        }))
-      )
+        }),
+      );
+      if (options.rejectCancellation && cancellationRequested)
         return { accepted: false };
     }
     if (
@@ -1137,11 +1268,7 @@ async function acceptExecutionCallbackWithOptions(
       });
       if (runningWrite) return { accepted: false };
     }
-    const retryScheduled =
-      !execution.cancellationRequest &&
-      (execution.capabilityId === null ||
-        execution.capabilityId === 'repository.change-pr.v1') &&
-      shouldScheduleRetry(result, attempt.number);
+    const retryScheduled = mayRetry && !cancellationRequested;
     const jobStatus = retryScheduled
       ? JobStatus.QUEUED
       : jobStatusForExecution(result.status);
@@ -1299,6 +1426,7 @@ export async function getExpiredBoundExecutionCallbacks(
       status: 'RUNNING',
       externalRunId: { not: null },
       capabilityId,
+      AND: [executionBindingWhere],
       callbackClaim: { usedAt: null, expiresAt: { lte: now } },
       attempt: {
         status: AttemptStatus.RUNNING,
@@ -1306,29 +1434,30 @@ export async function getExpiredBoundExecutionCallbacks(
       },
     },
     select: {
-      id: true,
-      attemptId: true,
-      externalRunId: true,
-      externalRunAttempt: true,
-      capabilityId: true,
+      ...executionBindingSelect,
       callbackClaim: { select: { expiresAt: true } },
     },
     take: 100,
   });
-  return executions.flatMap((execution) =>
-    execution.externalRunId && execution.callbackClaim
-      ? [
-          {
-            executionId: execution.id,
-            attemptId: execution.attemptId,
-            externalRunId: execution.externalRunId,
-            externalRunAttempt: execution.externalRunAttempt,
-            capabilityId: execution.capabilityId,
-            callbackExpiresAt: execution.callbackClaim.expiresAt,
-          },
-        ]
-      : [],
-  );
+  return executions.flatMap(({ callbackClaim, ...binding }) => {
+    if (
+      !binding.externalRunId ||
+      !callbackClaim ||
+      binding.attempt.number !== binding.attempt.job.currentAttemptNumber
+    )
+      return [];
+    return [
+      {
+        binding,
+        executionId: binding.id,
+        attemptId: binding.attemptId,
+        externalRunId: binding.externalRunId,
+        externalRunAttempt: binding.externalRunAttempt,
+        capabilityId: binding.capabilityId,
+        callbackExpiresAt: callbackClaim.expiresAt,
+      },
+    ];
+  });
 }
 
 export async function getActiveBoundExecutions(
@@ -1338,14 +1467,20 @@ export async function getActiveBoundExecutions(
     where: {
       status: ExecutionStatus.RUNNING,
       externalRunId: { not: null },
+      attempt: {
+        status: 'RUNNING',
+        job: { status: 'RUNNING', cancelledAt: null },
+      },
     },
     select: {
       id: true,
       attempt: {
         select: {
           jobId: true,
+          number: true,
           job: {
             select: {
+              currentAttemptNumber: true,
               conversationKey: true,
               invocation: { select: { actorId: true } },
             },
@@ -1354,12 +1489,19 @@ export async function getActiveBoundExecutions(
       },
     },
   });
-  return executions.map((execution) => ({
-    executionId: execution.id,
-    conversationKey: execution.attempt.job.conversationKey,
-    jobId: execution.attempt.jobId,
-    actorId: execution.attempt.job.invocation.actorId,
-  }));
+  return executions.flatMap(({ id, attempt }) =>
+    attempt.number === attempt.job.currentAttemptNumber
+      ? [
+          {
+            executionId: id,
+            attemptNumber: attempt.number,
+            conversationKey: attempt.job.conversationKey,
+            jobId: attempt.jobId,
+            actorId: attempt.job.invocation.actorId,
+          },
+        ]
+      : [],
+  );
 }
 
 export async function acceptExpiredExecutionCallback(
@@ -1392,7 +1534,7 @@ export async function acceptExpiredExecutionCallback(
       executionId: execution.executionId,
       externalRunId: execution.externalRunId,
       externalRunAttempt: execution.externalRunAttempt,
-      capabilityWhere: { capabilityId: execution.capabilityId },
+      capabilityWhere: observedExecutionWhere(execution.binding),
       expiredClaimCutoff,
     },
   );

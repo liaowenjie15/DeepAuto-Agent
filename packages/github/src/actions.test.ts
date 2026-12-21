@@ -171,6 +171,29 @@ test('gets one workflow run by its persisted ID', async () => {
   );
 });
 
+test('P2-D04/D05 an unpinned lookup preserves the exact display title and verifies its Run ID', async () => {
+  const target = { repository: 'example/synthetic', runId: 41 };
+  const displayTitle = ' DeepAuto execution sample ';
+  const lookup = (id: number) =>
+    getGitHubWorkflowRun('fixture', target, {
+      fetch: async () =>
+        Response.json({
+          id,
+          run_attempt: 2,
+          status: 'in_progress',
+          conclusion: null,
+          display_title: displayTitle,
+          html_url: 'https://example.test/run',
+        }),
+    });
+  await expect(lookup(41)).resolves.toMatchObject({
+    id: 41,
+    runAttempt: 2,
+    displayTitle,
+  });
+  await expect(lookup(42)).rejects.toThrow('identity mismatch');
+});
+
 test('rejects malformed repository names before an API request', async () => {
   const request: GitHubFetch = async () => {
     throw new Error('request should not be called');

@@ -1,9 +1,11 @@
 import {
   allowsExecutionCapabilitySource,
-  createExecutionCapabilitySnapshot,
+  createAdmittedSnapshot,
+  defaultExecutionCapabilityId,
   resolveExecutionCapability,
 } from '@deepauto/contracts';
 import type { Prisma, PrismaClient } from './generated/prisma/client';
+import { enqueueInvocationJob, invocationJobData } from './invocation-service';
 
 type LarkJobInput = {
   workspaceId: string;
@@ -30,7 +32,7 @@ export async function createAuthorizedLarkJob(
   input: LarkJobInput &
     ({ mode: 'chat' } | { mode: 'confirmed-plan'; planId: string }),
 ): Promise<{ jobId: string; created: boolean } | null> {
-  const capability = resolveExecutionCapability();
+  const capability = resolveExecutionCapability(defaultExecutionCapabilityId);
   if (!allowsExecutionCapabilitySource(capability, 'feishu')) return null;
 
   const invocation = await transaction.invocation.findFirst({
@@ -105,7 +107,10 @@ export async function createAuthorizedLarkJob(
   ]);
   if (!member || !repository) return null;
 
-  const snapshot = createExecutionCapabilitySnapshot(capability);
+  const snapshot = createAdmittedSnapshot(
+    defaultExecutionCapabilityId,
+    'feishu',
+  );
   const idempotencyKey = `feishu:message:${input.appId}:${input.tenantKey}:${invocation.larkMessage.messageId}`;
   const claimed = await transaction.invocation.updateMany({
     where: {
@@ -121,22 +126,15 @@ export async function createAuthorizedLarkJob(
   const job = await transaction.job.create({
     data: {
       invocationId: invocation.id,
-      conversationKey: invocation.conversationKey,
-      idempotencyKey,
-      capabilityId: snapshot.id,
-      capabilityPolicyHash: snapshot.policyHash,
-      capabilityPolicy: snapshot.policy as Prisma.InputJsonValue,
+      ...invocationJobData(
+        invocation.conversationKey,
+        idempotencyKey,
+        snapshot,
+      ),
     },
     select: { id: true },
   });
-  await transaction.outboxEvent.create({
-    data: {
-      jobId: job.id,
-      kind: 'JOB_ENQUEUE',
-      queueSequence: 0,
-      dedupeKey: `job:${job.id}:enqueue`,
-    },
-  });
+  await enqueueInvocationJob(transaction, job.id);
   await transaction.auditEvent.create({
     data: {
       workspaceId: input.workspaceId,

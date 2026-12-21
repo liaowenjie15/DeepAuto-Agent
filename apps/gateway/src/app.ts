@@ -1,16 +1,13 @@
 import {
-  codexFeishuAudience,
   codexFeishuCallbackSchema,
-  codexFeishuOfficeAudience,
+  codexFeishuCapabilityId,
   codexFeishuOfficeCallbackSchema,
-  codexFeishuOfficeWorkflow,
+  codexFeishuOfficeCapabilityId,
   codexFeishuRunAttempt,
-  codexFeishuWorkflow,
-  codexSmokeAudience,
   codexSmokeCallbackSchema,
-  codexSmokeRepository,
-  codexSmokeRepositoryId,
+  codexSmokeCapabilityId,
   codexSmokeRunAttempt,
+  defaultExecutionCapabilityId,
   executionEventSchema,
   executionProgressRequestSchema,
   executionResultSchema,
@@ -49,6 +46,7 @@ import {
   type GitHubRepositoryPermissionReader,
   getGitHubIssueCommentReceiptTarget,
   getGitHubPullRequestReviewCommentReceiptTarget,
+  hasGitHubCodePermission,
   isGitHubIssueCommentFromActor,
   isGitHubPullRequestReviewCommentFromActor,
   issueExecutionProxyToken,
@@ -71,6 +69,7 @@ import {
   dispatchExecutionControl,
   dispatchInboundInvocation,
   dispatchPrReviewInvocation,
+  type InboundInvocationAdmission,
   type PilotAdmissionProvider,
 } from './dispatcher';
 import {
@@ -78,6 +77,7 @@ import {
   hasGitHubExecutionControlPrefix,
   parseGitHubExecutionControlCommand,
 } from './execution-control-command';
+import { matchesWorkflowTrustPolicy } from './execution-identity';
 import { admitGitHubAutomationComment } from './github-automation-ingress';
 import {
   createLarkOfficeService,
@@ -168,6 +168,7 @@ export type GatewayConfiguration = {
   githubBotMention: string;
   githubBotUserId?: string;
   githubPullRequestInspector?: GitHubPullRequestInspector;
+  githubCodePermissionReader?: GitHubRepositoryPermissionReader;
   githubPullRequestReviewReader?: GitHubPullRequestReviewReader;
   githubActions?: GitHubActionsGatewayConfiguration;
   executionProgressEnabled?: boolean;
@@ -245,6 +246,24 @@ export function configuredCodexProxy(configuration: CodexProxyConfiguration) {
   return codexProxyConfigurationSchema.parse(configuration);
 }
 
+function questionProxyError(status = 502, mediaType?: string) {
+  // A 304 cannot carry JSON, and a network error can have status 0.
+  const usableStatus = status >= 300 && status !== 304 && status <= 599;
+  return Response.json(
+    { error: 'Codex upstream is unavailable' },
+    {
+      status: usableStatus ? status : 502,
+      headers: {
+        'cache-control': 'no-store',
+        'content-type':
+          mediaType === 'application/problem+json'
+            ? 'application/problem+json'
+            : 'application/json',
+      },
+    },
+  );
+}
+
 async function readBoundedJson(request: Request, maximumBytes: number) {
   const reader = request.body?.getReader();
   if (!reader) return undefined;
@@ -268,6 +287,14 @@ async function readBoundedJson(request: Request, maximumBytes: number) {
 }
 
 export function createGatewayApp(configuration: GatewayConfiguration) {
+  if (
+    configuration.githubActions &&
+    !matchesWorkflowTrustPolicy(
+      defaultExecutionCapabilityId,
+      configuration.githubActions.oidcTrustPolicy,
+    )
+  )
+    throw new Error('GitHub code workflow OIDC policy is invalid');
   if (configuration.githubReviewActions) {
     const policy = configuration.githubReviewActions.oidcTrustPolicy;
     if (
@@ -286,13 +313,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     const policy = smoke.oidcTrustPolicy;
     if (
       !smoke.workspaceId.trim() ||
-      policy.audience !== codexSmokeAudience ||
-      policy.repository !== codexSmokeRepository ||
-      policy.repositoryId !== codexSmokeRepositoryId ||
-      policy.workflowRef !==
-        `${codexSmokeRepository}/.github/workflows/codex.yml@refs/heads/main` ||
-      policy.ref !== 'refs/heads/main' ||
-      policy.eventName !== 'workflow_dispatch' ||
+      !matchesWorkflowTrustPolicy(codexSmokeCapabilityId, policy) ||
       configuration.githubActions?.oidcTrustPolicy.workflowRef ===
         policy.workflowRef
     ) {
@@ -306,13 +327,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       ![workspaceId, appId, tenantKey].every(
         (value) => typeof value === 'string' && value.trim(),
       ) ||
-      policy.audience !== codexFeishuAudience ||
-      policy.repository !== codexSmokeRepository ||
-      policy.repositoryId !== codexSmokeRepositoryId ||
-      policy.workflowRef !==
-        `${codexSmokeRepository}/.github/workflows/${codexFeishuWorkflow}@refs/heads/main` ||
-      policy.ref !== 'refs/heads/main' ||
-      policy.eventName !== 'workflow_dispatch' ||
+      !matchesWorkflowTrustPolicy(codexFeishuCapabilityId, policy) ||
       configuration.githubActions?.oidcTrustPolicy.workflowRef ===
         policy.workflowRef
     )
@@ -324,13 +339,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     if (
       office.scope.office?.memberId !== pilot.memberId ||
       office.scope.office?.groupChatId !== pilot.groupChatId ||
-      policy.audience !== codexFeishuOfficeAudience ||
-      policy.repository !== codexSmokeRepository ||
-      policy.repositoryId !== codexSmokeRepositoryId ||
-      policy.workflowRef !==
-        `${codexSmokeRepository}/.github/workflows/${codexFeishuOfficeWorkflow}@refs/heads/main` ||
-      policy.ref !== 'refs/heads/main' ||
-      policy.eventName !== 'workflow_dispatch' ||
+      !matchesWorkflowTrustPolicy(codexFeishuOfficeCapabilityId, policy) ||
       configuration.githubActions?.oidcTrustPolicy.workflowRef ===
         policy.workflowRef
     )
@@ -407,6 +416,9 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     return {
       externalRunId: BigInt(claims.run_id),
       externalRunAttempt: claims.run_attempt,
+      ...(codeClaims
+        ? { codeRepositoryId: String(codeClaims.repository_id) }
+        : {}),
       smokeWorkspaceId: smokeClaims ? smoke?.workspaceId : undefined,
       ...(officeClaims
         ? { feishu: office?.scope }
@@ -653,9 +665,9 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       }
     }
 
-    const pullRequestAdmission =
+    const pullRequestAdmission: InboundInvocationAdmission | undefined =
       invocation?.anchor === 'pull-request' || invocation?.anchor === 'comment'
-        ? async () => {
+        ? async (request, authorized) => {
             if (!receiptTarget || !configuration.githubPullRequestInspector) {
               return {
                 accepted: false as const,
@@ -668,19 +680,44 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
                   repository: receiptTarget.repository,
                   pullRequestNumber: receiptTarget.issueNumber,
                 });
-              return pullRequest.isFork
-                ? {
-                    accepted: false as const,
-                    reason: 'fork_pull_request',
-                    isFork: true,
-                  }
-                : { accepted: true as const };
+              if (pullRequest.isFork)
+                return {
+                  accepted: false as const,
+                  reason: 'fork_pull_request',
+                  isFork: true,
+                };
             } catch {
               return {
                 accepted: false as const,
                 reason: 'pull_request_inspection_failed',
               };
             }
+            const member = await configuration.prisma.workspaceMember.findFirst(
+              {
+                where: {
+                  id: authorized.actorId,
+                  workspaceId: authorized.workspaceId,
+                  active: true,
+                  githubUserId: request.providerActorId,
+                },
+                select: { githubLogin: true },
+              },
+            );
+            const permitted = await hasGitHubCodePermission(
+              configuration.githubCodePermissionReader,
+              {
+                repository: receiptTarget.repository,
+                repositoryId: request.repositoryId,
+                githubUserId: request.providerActorId,
+                githubLogin: member?.githubLogin,
+              },
+            );
+            return permitted
+              ? { accepted: true as const }
+              : {
+                  accepted: false as const,
+                  reason: 'repository_permission_denied',
+                };
           }
         : undefined;
     const result = await dispatchInboundInvocation(
@@ -797,7 +834,9 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
             ? { feishu: run.feishu }
             : run.smokeWorkspaceId
               ? { smokeWorkspaceId: run.smokeWorkspaceId }
-              : undefined,
+              : run.codeRepositoryId
+                ? { codeRepositoryId: run.codeRepositoryId }
+                : undefined,
         ))
       ) {
         return context.json({ error: 'execution is unavailable' }, 404);
@@ -1203,6 +1242,8 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
             claims.execution_id,
             now,
             configuration.larkOAuth?.cipher,
+            undefined,
+            configuration.githubActions?.oidcTrustPolicy.repositoryId,
           ),
         );
       }
@@ -1300,9 +1341,8 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
             : { ...body, model: proxy.model },
         ),
       });
-      const headers = new Headers({ 'cache-control': 'no-store' });
       const contentType = response.headers.get('content-type');
-      if (contentType) headers.set('content-type', contentType);
+      const mediaType = contentType?.split(';')[0]?.trim().toLowerCase();
       if (
         smoke?.trace &&
         questionExecution?.run.smokeWorkspaceId &&
@@ -1314,20 +1354,26 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
             executionId: questionExecution.id,
             status: response.status,
             streamRequested: body.stream === true,
-            isEventStream:
-              contentType?.split(';')[0]?.trim().toLowerCase() ===
-              'text/event-stream',
+            isEventStream: mediaType === 'text/event-stream',
             durationMs: Math.round(performance.now() - started),
           });
         } catch {
           // Optional local diagnostics must not change the response stream.
         }
       }
+      if (questionExecution && !response.ok) {
+        // Discard provider details without buffering or waiting for a stream.
+        void response.body?.cancel().catch(() => undefined);
+        return questionProxyError(response.status, mediaType);
+      }
+      const headers = new Headers({ 'cache-control': 'no-store' });
+      if (contentType) headers.set('content-type', contentType);
       return new Response(response.body, {
         status: response.status,
         headers,
       });
     } catch {
+      if (questionExecution) return questionProxyError();
       return context.json({ error: 'Codex upstream is unavailable' }, 502);
     }
   });

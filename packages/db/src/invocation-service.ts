@@ -3,10 +3,11 @@ import {
   codexSmokeInstruction,
   codexSmokeRepositoryId,
   codexSmokeSourceEventId,
-  createExecutionCapabilitySnapshot,
+  createAdmittedSnapshot,
+  defaultExecutionCapabilityId,
   type ExecutionCapabilitySnapshot,
   isFeishuCodexCapability,
-  resolveExecutionCapability,
+  resolveQueuedExecution,
 } from '@deepauto/contracts';
 import type {
   Invocation,
@@ -93,9 +94,13 @@ export async function createOrGetInvocationJob(
   prisma: PrismaClient,
   input: CreateInvocationJobInput,
 ): Promise<InvocationJob> {
+  // Compatibility for existing code-only callers. Dedicated admissions always
+  // supply a snapshot, and a supplied invalid snapshot never selects a default.
   const capabilitySnapshot =
-    input.capabilitySnapshot ??
-    createExecutionCapabilitySnapshot(resolveExecutionCapability());
+    input.capabilitySnapshot === undefined
+      ? createAdmittedSnapshot(defaultExecutionCapabilityId, input.source)
+      : input.capabilitySnapshot;
+  if (!capabilitySnapshot) throw new Error('INVALID_SNAPSHOT');
   if (isFeishuCodexCapability(capabilitySnapshot.id)) {
     throw new Error('Feishu Codex requires an admitted Lark message');
   }
@@ -105,6 +110,20 @@ export async function createOrGetInvocationJob(
   ) {
     throw new Error('Internal source and Codex smoke capability must match');
   }
+  const plan = resolveQueuedExecution(
+    {
+      capabilityId: capabilitySnapshot.id,
+      capabilityPolicyHash: capabilitySnapshot.policyHash,
+      capabilityPolicy: capabilitySnapshot.policy,
+    },
+    sourceMap[input.source],
+  );
+  if (
+    !plan.ok ||
+    (plan.profile.id !== defaultExecutionCapabilityId &&
+      plan.profile.id !== codexSmokeCapabilityId)
+  )
+    throw new Error('Invalid invocation capability');
   try {
     const invocation = await prisma.$transaction(async (transaction) => {
       if (input.source === 'internal') {
@@ -135,7 +154,7 @@ export async function createOrGetInvocationJob(
             create: invocationJobData(
               input.conversationKey,
               input.idempotencyKey,
-              capabilitySnapshot,
+              plan.snapshot,
             ),
           },
         },
@@ -159,6 +178,18 @@ export async function createOrGetInvocationJob(
   } catch (error) {
     if (!isUniqueConstraintError(error)) throw error;
 
+    const sameScope = (
+      stored: Invocation,
+      job: { conversationKey: string; capabilityId: string | null },
+    ) =>
+      stored.source === sourceMap[input.source] &&
+      stored.workspaceId === input.workspaceId &&
+      stored.actorId === input.actorId &&
+      stored.anchor === anchorMap[input.anchor] &&
+      stored.repositoryId === (input.repositoryId ?? null) &&
+      stored.conversationKey === input.conversationKey &&
+      job.conversationKey === stored.conversationKey &&
+      job.capabilityId === plan.snapshot.id;
     const invocation = await prisma.invocation.findUnique({
       where: {
         source_sourceEventId: {
@@ -169,27 +200,21 @@ export async function createOrGetInvocationJob(
       include: { job: true },
     });
 
-    if (
-      invocation?.job &&
-      (input.source !== 'internal' ||
-        (invocation.workspaceId === input.workspaceId &&
-          invocation.repositoryId === codexSmokeRepositoryId &&
-          invocation.job.capabilityId === codexSmokeCapabilityId))
-    ) {
+    if (invocation?.job && sameScope(invocation, invocation.job)) {
       return { invocation, job: invocation.job, created: false };
     }
-
-    if (input.source === 'internal') throw error;
+    if (invocation || input.source === 'internal')
+      throw new Error('INVOCATION_SCOPE_CONFLICT');
 
     const job = await prisma.job.findUnique({
       where: { idempotencyKey: input.idempotencyKey },
       include: { invocation: true },
     });
 
-    if (job) {
+    if (job && sameScope(job.invocation, job)) {
       return { invocation: job.invocation, job, created: false };
     }
-
+    if (job) throw new Error('INVOCATION_SCOPE_CONFLICT');
     throw error;
   }
 }
@@ -211,8 +236,9 @@ export function enqueueCodexSmoke(
     sourceEventId,
     receivedAt: new Date(),
     idempotencyKey: sourceEventId,
-    capabilitySnapshot: createExecutionCapabilitySnapshot(
-      resolveExecutionCapability(codexSmokeCapabilityId),
+    capabilitySnapshot: createAdmittedSnapshot(
+      codexSmokeCapabilityId,
+      'internal',
     ),
   });
 }

@@ -1,0 +1,199 @@
+import {
+  allowsExecutionCapabilitySource,
+  codexSmokeReferenceFromSourceEvent,
+  codexSmokeRepositoryId,
+  type ExecutionProfile,
+  executionProfiles,
+  isCurrentRepositoryAnalysisBudget,
+  repositoryAnalysisRequestSchema,
+} from '@deepauto/contracts';
+import {
+  analysisAAD,
+  analysisHash,
+  analysisPolicyVersion,
+  type LarkTokenCipher,
+  type QueuedExecutionJob,
+} from '@deepauto/db';
+import { isGitHubCodeAnchor } from './execution-router';
+
+export type QueuedExecutionScope = {
+  analysisEnabled?: boolean;
+  analysisCipher?: LarkTokenCipher;
+  configuredRepository?: string;
+  smokeWorkspaceId?: string;
+  feishuCodexEnabled?: boolean;
+  larkTrust?: {
+    appId: string;
+    tenantKey: string;
+    workspaceId: string;
+    allowedGroupChatIds?: readonly string[];
+  };
+};
+
+export function queuedScopeFailure(
+  job: QueuedExecutionJob,
+  scope: QueuedExecutionScope,
+) {
+  const profile = executionProfiles.find(({ id }) => id === job.capabilityId);
+  if (!profile) return 'UNKNOWN_CAPABILITY';
+  const { invocation } = job;
+  if (
+    !allowsExecutionCapabilitySource(
+      profile.policy,
+      invocation.source.toLowerCase(),
+    )
+  )
+    return 'SOURCE_DENIED';
+  if (
+    profile.identity === 'smoke' &&
+    (!scope.smokeWorkspaceId ||
+      invocation.workspaceId !== scope.smokeWorkspaceId ||
+      invocation.actorId !== 'internal:codex-smoke' ||
+      invocation.sourceEventId !== job.conversationKey ||
+      !codexSmokeReferenceFromSourceEvent(
+        invocation.workspaceId,
+        invocation.sourceEventId,
+      ))
+  )
+    return 'INVALID_SMOKE_SCOPE';
+  if (profile.identity === 'REPOSITORY_ANALYSIS' && !scope.analysisEnabled)
+    return 'UNAVAILABLE_CAPABILITY';
+  if (
+    profile.dispatchFailure === 'feishu-rejection' &&
+    !scope.feishuCodexEnabled
+  )
+    return 'UNAVAILABLE_CAPABILITY';
+  return null;
+}
+
+function matchesAnalysis(job: QueuedExecutionJob, scope: QueuedExecutionScope) {
+  const row = job.repositoryAnalysis;
+  const { invocation } = job;
+  const message = invocation.larkMessage;
+  if (
+    !row ||
+    !message ||
+    !scope.analysisCipher ||
+    row.jobId !== job.id ||
+    row.actorId !== invocation.actorId ||
+    row.workspaceId !== invocation.workspaceId ||
+    row.conversationKey !== job.conversationKey ||
+    row.appId !== message.appId ||
+    row.tenantKey !== message.tenantKey ||
+    row.senderOpenId !== message.senderOpenId ||
+    row.repositoryId !== invocation.repositoryId ||
+    row.repository !== scope.configuredRepository ||
+    row.policyVersion !== analysisPolicyVersion ||
+    !isCurrentRepositoryAnalysisBudget(row.budget) ||
+    row.budgetHash !== analysisHash(row.budget)
+  )
+    return false;
+  try {
+    const request = repositoryAnalysisRequestSchema.parse(
+      JSON.parse(
+        scope.analysisCipher.decrypt(
+          row.requestEncrypted,
+          analysisAAD(row, 'request'),
+        ),
+      ),
+    );
+    return (
+      request.repositoryId === row.repositoryId &&
+      request.repository === row.repository &&
+      request.commit === row.fixedCommit &&
+      analysisHash(request.budget) === row.budgetHash
+    );
+  } catch {
+    return false;
+  }
+}
+
+function matchesCodeJob(job: QueuedExecutionJob, scope: QueuedExecutionScope) {
+  const { invocation, planConfirmation: confirmation } = job;
+  if (invocation.source === 'GITHUB')
+    return (
+      !confirmation &&
+      !invocation.larkMessage &&
+      isGitHubCodeAnchor(invocation.anchor)
+    );
+  const message = invocation.larkMessage;
+  if (!message) return false;
+  if (message.kind === 'CHAT') return !confirmation;
+  if (message.kind !== 'PLAN_EXECUTION' || !confirmation) return false;
+  const { plan } = confirmation;
+  const { context } = plan;
+  return (
+    confirmation.confirmationInvocationId === invocation.id &&
+    confirmation.actorId === invocation.actorId &&
+    confirmation.contentHash === plan.contentHash &&
+    confirmation.scopeHash === plan.scopeHash &&
+    plan.state === 'EXECUTION_QUEUED' &&
+    plan.allowedAction === job.capabilityId &&
+    plan.repositoryId === invocation.repositoryId &&
+    plan.repository === scope.configuredRepository &&
+    plan.baseRef === 'main' &&
+    /^[a-f0-9]{40}$/i.test(plan.baseSha) &&
+    context.workspaceId === invocation.workspaceId &&
+    context.actorId === invocation.actorId &&
+    context.conversationKey === job.conversationKey &&
+    context.appId === message.appId &&
+    context.tenantKey === message.tenantKey &&
+    context.senderOpenId === message.senderOpenId
+  );
+}
+
+export function matchesQueuedIdentity(
+  job: QueuedExecutionJob,
+  profile: ExecutionProfile,
+  scope: QueuedExecutionScope,
+): boolean {
+  const { invocation } = job;
+  const message = invocation.larkMessage;
+  if (
+    !job.conversationKey ||
+    invocation.conversationKey !== job.conversationKey ||
+    invocation.githubAutomationRequest ||
+    (profile.repositorySource === 'fixed-codex' &&
+      invocation.repositoryId !== codexSmokeRepositoryId) ||
+    (profile.identity !== 'REPOSITORY_ANALYSIS' && job.repositoryAnalysis) ||
+    (profile.identity !== 'code' && job.planConfirmation)
+  )
+    return false;
+  if (invocation.source === 'FEISHU') {
+    const trust = scope.larkTrust;
+    if (
+      !trust ||
+      !message ||
+      invocation.anchor !== 'MESSAGE' ||
+      !message.appId ||
+      !message.tenantKey ||
+      !message.senderOpenId ||
+      !message.chatId ||
+      trust.workspaceId !== invocation.workspaceId ||
+      trust.appId !== message.appId ||
+      trust.tenantKey !== message.tenantKey ||
+      (message.chatType === 'GROUP' &&
+        !trust.allowedGroupChatIds?.includes(message.chatId))
+    )
+      return false;
+  }
+  switch (profile.identity) {
+    case 'smoke':
+      return invocation.anchor === 'MESSAGE' && !message;
+    case 'code':
+      return matchesCodeJob(job, scope);
+    case 'CODEX_FEISHU_QA':
+      return (
+        message?.kind === profile.identity &&
+        message.contextSource === 'UNCLASSIFIED'
+      );
+    case 'CODEX_FEISHU_OFFICE':
+      return (
+        message?.kind === profile.identity &&
+        /^[a-f0-9]{64}$/.test(message.contextSource) &&
+        message.contextSource !== job.capabilityPolicyHash
+      );
+    case 'REPOSITORY_ANALYSIS':
+      return message?.kind === profile.identity && matchesAnalysis(job, scope);
+  }
+}

@@ -1,9 +1,6 @@
 import {
-  codexFeishuOfficeCapabilityId,
-  codexFeishuRunAttempt,
   codexSmokeCapabilityId,
   codexSmokeReconciliationGraceMilliseconds,
-  codexSmokeRunAttempt,
   type ExecutionResult,
   isFeishuCodexCapability,
 } from '@deepauto/contracts';
@@ -31,14 +28,8 @@ export type GitHubActionsExecutionReconciler = {
 
 export type GitHubActionsExecutionReconcilerDependencies = Pick<
   ExecuteQueuedGitHubActionsJobDependencies,
-  | 'prisma'
-  | 'redis'
-  | 'analysisExecutor'
-  | 'smokeExecutor'
-  | 'feishuCodexExecutor'
-  | 'feishuOfficeExecutor'
+  'prisma' | 'redis' | 'router'
 > & {
-  githubActionsExecutor: Pick<GitHubActionsExecutor, 'getStatus'>;
   now?: () => Date;
 };
 
@@ -154,6 +145,8 @@ export function startGitHubActionsExecutionReconciler(
           await requestJobCancellation(dependencies.prisma, {
             jobId: execution.jobId,
             requestedByActorId: execution.actorId,
+            expectedStatus: 'RUNNING',
+            expectedAttemptNumber: execution.attemptNumber,
             now: current,
           });
         }
@@ -164,42 +157,32 @@ export function startGitHubActionsExecutionReconciler(
       );
       let reconciled = 0;
       for (const execution of expired) {
-        const isSmoke = execution.capabilityId === codexSmokeCapabilityId;
-        const isFeishuCodex = isFeishuCodexCapability(execution.capabilityId);
-        if (
-          (isSmoke && execution.externalRunAttempt !== codexSmokeRunAttempt) ||
-          (isFeishuCodex &&
-            execution.externalRunAttempt !== codexFeishuRunAttempt)
-        )
+        const route = dependencies.router.forBoundExecution(execution.binding);
+        if (!route) {
+          console.warn(
+            'Execution reconciliation skipped: INVALID_EXECUTION_BINDING',
+          );
           continue;
+        }
         const deadline =
-          isSmoke || isFeishuCodex
+          route.profile.deadline === 'codex-question'
             ? execution.callbackExpiresAt.getTime() +
               codexSmokeReconciliationGraceMilliseconds
             : Number.POSITIVE_INFINITY;
-        const executor = isSmoke
-          ? dependencies.smokeExecutor
-          : isFeishuCodex
-            ? execution.capabilityId === codexFeishuOfficeCapabilityId
-              ? dependencies.feishuOfficeExecutor
-              : dependencies.feishuCodexExecutor
-            : execution.capabilityId === 'repository.analyze.v1'
-              ? dependencies.analysisExecutor
-              : execution.capabilityId === 'repository.change-pr.v1' ||
-                  execution.capabilityId === null
-                ? dependencies.githubActionsExecutor
-                : undefined;
-        if (!executor || now().getTime() >= deadline) continue;
+        if (now().getTime() >= deadline) continue;
         let state: Awaited<
           ReturnType<GitHubActionsExecutor['getStatus']>
         >['state'];
         try {
-          state = (
-            await executor.getStatus({
-              executionId: execution.executionId,
-              externalRunId: execution.externalRunId,
-            })
-          ).state;
+          const observed = await route.executor.getStatus({
+            executionId: execution.executionId,
+            externalRunId: execution.externalRunId,
+            externalRunAttempt: execution.externalRunAttempt ?? undefined,
+          });
+          state =
+            observed.externalRunId === execution.externalRunId
+              ? observed.state
+              : 'unknown';
         } catch {
           state = 'unknown';
         }
