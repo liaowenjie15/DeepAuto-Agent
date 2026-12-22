@@ -665,32 +665,39 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       }
     }
 
-    const pullRequestAdmission: InboundInvocationAdmission | undefined =
-      invocation?.anchor === 'pull-request' || invocation?.anchor === 'comment'
+    const commentAdmission: InboundInvocationAdmission | undefined =
+      invocation?.source === 'github'
         ? async (request, authorized) => {
-            if (!receiptTarget || !configuration.githubPullRequestInspector) {
+            if (!receiptTarget) {
               return {
                 accepted: false as const,
                 reason: 'pull_request_inspection_unavailable',
               };
             }
-            try {
-              const pullRequest =
-                await configuration.githubPullRequestInspector.inspect({
-                  repository: receiptTarget.repository,
-                  pullRequestNumber: receiptTarget.issueNumber,
-                });
-              if (pullRequest.isFork)
+            if (request.anchor !== 'issue') {
+              if (!configuration.githubPullRequestInspector)
                 return {
                   accepted: false as const,
-                  reason: 'fork_pull_request',
-                  isFork: true,
+                  reason: 'pull_request_inspection_unavailable',
                 };
-            } catch {
-              return {
-                accepted: false as const,
-                reason: 'pull_request_inspection_failed',
-              };
+              try {
+                const pullRequest =
+                  await configuration.githubPullRequestInspector.inspect({
+                    repository: receiptTarget.repository,
+                    pullRequestNumber: receiptTarget.issueNumber,
+                  });
+                if (pullRequest.isFork)
+                  return {
+                    accepted: false as const,
+                    reason: 'fork_pull_request',
+                    isFork: true,
+                  };
+              } catch {
+                return {
+                  accepted: false as const,
+                  reason: 'pull_request_inspection_failed',
+                };
+              }
             }
             const member = await configuration.prisma.workspaceMember.findFirst(
               {
@@ -724,7 +731,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       configuration.prisma,
       invocation,
       configuration.pilotAdmission,
-      pullRequestAdmission,
+      commentAdmission,
     );
     return context.json(result, result.status === 'unauthorized' ? 403 : 202);
   });

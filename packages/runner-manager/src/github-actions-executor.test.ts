@@ -15,6 +15,7 @@ import {
 
 const workflowRun: GitHubWorkflowRun = {
   id: 41,
+  runAttempt: 1,
   displayTitle: 'DeepAuto execution execution-1',
   status: 'in_progress',
   conclusion: null,
@@ -180,7 +181,11 @@ test('maps a persisted GitHub Actions run to executor status', async () => {
   );
 
   await expect(
-    executor.getStatus({ executionId: 'execution-1', externalRunId: 41n }),
+    executor.getStatus({
+      executionId: 'execution-1',
+      externalRunId: 41n,
+      externalRunAttempt: 1,
+    }),
   ).resolves.toEqual({
     executionRef:
       'github-actions:liaowenjie15/deepauto-harness-sandbox:execution-1',
@@ -210,7 +215,11 @@ test('cancels only the persisted run for an active execution', async () => {
   );
 
   await expect(
-    executor.cancel({ executionId: 'execution-1', externalRunId: 41n }),
+    executor.cancel({
+      executionId: 'execution-1',
+      externalRunId: 41n,
+      externalRunAttempt: 1,
+    }),
   ).resolves.toEqual({
     executionRef:
       'github-actions:liaowenjie15/deepauto-harness-sandbox:execution-1',
@@ -245,7 +254,11 @@ test('does not cancel a completed GitHub Actions run', async () => {
   );
 
   await expect(
-    executor.cancel({ executionId: 'execution-1', externalRunId: 41n }),
+    executor.cancel({
+      executionId: 'execution-1',
+      externalRunId: 41n,
+      externalRunAttempt: 1,
+    }),
   ).resolves.toEqual({
     executionRef:
       'github-actions:liaowenjie15/deepauto-harness-sandbox:execution-1',
@@ -274,7 +287,11 @@ test('uses a persisted Run ID without scanning workflow runs again', async () =>
   );
 
   await expect(
-    executor.getStatus({ executionId: 'execution-1', externalRunId: 41n }),
+    executor.getStatus({
+      executionId: 'execution-1',
+      externalRunId: 41n,
+      externalRunAttempt: 1,
+    }),
   ).resolves.toMatchObject({ state: 'completed', externalRunId: 41n });
   expect(runIds).toEqual([41]);
 });
@@ -391,6 +408,7 @@ test('E05 regular code and analysis executor timeout mapping remains unchanged',
         await executor.getStatus({
           executionId: 'synthetic',
           externalRunId: 41n,
+          externalRunAttempt: 1,
         })
       ).state,
     ).toBe('failed');
@@ -405,7 +423,7 @@ test('P2-D04/D05: status and cancellation both verify the bound Run and full tit
     const valid = { ...workflowRun, displayTitle: title, runAttempt: 1 };
     let run: GitHubWorkflowRun = valid;
     let cancellations = 0;
-    let reads = 0;
+    const reads: (number | undefined)[] = [];
     const executor = new GitHubActionsExecutor(
       {
         ...target,
@@ -415,11 +433,11 @@ test('P2-D04/D05: status and cancellation both verify the bound Run and full tit
       {
         dispatch: async () => {},
         getRun: async (input) => {
-          reads++;
+          reads.push(input.runAttempt);
           expect(input).toEqual({
             repository: target.repository,
             runId: 41,
-            ...(pinned ? { runAttempt: 1 } : {}),
+            ...(pinned || reads.length % 2 === 1 ? { runAttempt: 1 } : {}),
           });
           return run;
         },
@@ -430,10 +448,14 @@ test('P2-D04/D05: status and cancellation both verify the bound Run and full tit
       },
       row.id,
     );
-    const request = { executionId: 'sample', externalRunId: 41n };
+    const request = {
+      executionId: 'sample',
+      externalRunId: 41n,
+      externalRunAttempt: 1,
+    };
     await executor.cancel({ executionId: 'sample' });
     await executor.getStatus({ executionId: 'sample' });
-    expect(reads).toBe(0);
+    expect(reads).toHaveLength(0);
     for (const changed of [
       { id: 42 },
       { displayTitle: undefined },
@@ -442,7 +464,8 @@ test('P2-D04/D05: status and cancellation both verify the bound Run and full tit
       { displayTitle: `${row.title}  sample` },
       { displayTitle: `${title}-other` },
       { displayTitle: 'DeepAuto review sample' },
-      ...(pinned ? [{ runAttempt: 2 }, { runAttempt: undefined }] : []),
+      { runAttempt: 2 },
+      { runAttempt: undefined },
     ]) {
       run = { ...valid, ...changed };
       await expect(executor.getStatus(request)).rejects.toThrow(
@@ -466,6 +489,59 @@ test('P2-D04/D05: status and cancellation both verify the bound Run and full tit
       pinned ? 'running' : 'cancelling',
     );
     expect(cancellations).toBe(pinned ? 0 : 1);
+  }
+});
+
+test('P2-PR R05/R06/R08 read the bound attempt and never cancel a rerun', async () => {
+  for (const row of executionMatrix.filter(
+    (item) => item.callbackMinutes === 62,
+  )) {
+    const lookups: (number | undefined)[] = [];
+    let claims = 0;
+    let cancellations = 0;
+    const adapter = new GitHubActionsExecutor(
+      {
+        ...syntheticRepository(row),
+        workflow: row.workflow,
+        workflowRef: 'main',
+      },
+      {
+        dispatch: async () => {
+          throw new Error('Unexpected dispatch');
+        },
+        getRun: async ({ runAttempt }) => {
+          lookups.push(runAttempt);
+          return {
+            ...workflowRun,
+            displayTitle: `${row.title} original`,
+            runAttempt: runAttempt ?? 4,
+            status: runAttempt === 3 ? 'completed' : 'in_progress',
+            conclusion: runAttempt === 3 ? 'failure' : null,
+          };
+        },
+        cancelRun: async () => {
+          cancellations++;
+        },
+      },
+      row.id,
+    );
+    const missing = { executionId: 'original', externalRunId: 41n };
+    await expect(adapter.getStatus(missing)).rejects.toThrow(
+      'identity mismatch',
+    );
+    await expect(adapter.cancel(missing)).rejects.toThrow('identity mismatch');
+    expect(lookups).toHaveLength(0);
+    const request = { ...missing, externalRunAttempt: 3 };
+    expect((await adapter.getStatus(request)).state).toBe('failed');
+    await expect(
+      adapter.cancel(request, async () => {
+        claims++;
+        return true;
+      }),
+    ).rejects.toThrow('identity mismatch');
+    expect(lookups).toEqual([3, undefined]);
+    expect(claims).toBe(0);
+    expect(cancellations).toBe(0);
   }
 });
 
@@ -504,7 +580,11 @@ test('P2-D06 all five adapters preserve provider status and conclusion mappings'
         }),
         row.id,
       );
-      const request = { executionId: 'sample', externalRunId: 41n };
+      const request = {
+        executionId: 'sample',
+        externalRunId: 41n,
+        externalRunAttempt: 1,
+      };
       expect((await adapter.getStatus(request)).state).toBe(expected);
       if (expected !== 'queued' && expected !== 'running') {
         expect((await adapter.cancel(request)).state).toBe(expected);

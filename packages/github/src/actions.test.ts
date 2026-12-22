@@ -3,6 +3,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import {
   cancelGitHubWorkflowRun,
   createGitHubAppJwt,
+  createGitHubAppWorkflowController,
   createGitHubInstallationAccessToken,
   dispatchGitHubWorkflow,
   type GitHubFetch,
@@ -135,6 +136,77 @@ test('cancels a supplied workflow run ID', async () => {
       }),
     },
   });
+});
+
+test('P2-PR R08 rechecks the latest attempt after authorization and before cancellation', async () => {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2_048 });
+  const target = { repository: 'example/synthetic', runId: 43 };
+  const expected = {
+    runAttempt: 2,
+    displayTitle: 'DeepAuto execution original',
+  };
+  let latest = 3;
+  const operations: string[] = [];
+  const controller = createGitHubAppWorkflowController(
+    {
+      appId: '1',
+      installationId: '2',
+      privateKey: privateKey
+        .export({ format: 'pem', type: 'pkcs8' })
+        .toString(),
+    },
+    {
+      fetch: async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        if (path.endsWith('/access_tokens')) {
+          operations.push('authorize');
+          return Response.json({
+            token: crypto.randomUUID(),
+            expires_at: '2026-12-21T01:00:00.000Z',
+          });
+        }
+        if (path === '/repos/example/synthetic/actions/runs/43') {
+          operations.push('latest');
+          return Response.json({
+            id: 43,
+            run_attempt: latest,
+            display_title: expected.displayTitle,
+            status: 'in_progress',
+            conclusion: null,
+            html_url: 'https://example.test/run',
+          });
+        }
+        if (
+          path !== '/repos/example/synthetic/actions/runs/43/cancel' ||
+          init?.method !== 'POST'
+        )
+          throw new Error('Unexpected request');
+        operations.push('cancel');
+        return new Response(null, { status: 202 });
+      },
+    },
+  );
+  await expect(controller.cancelRun(target, expected)).rejects.toThrow(
+    'identity mismatch',
+  );
+  expect(operations).toEqual(['authorize', 'latest']);
+  latest = 2;
+  await controller.cancelRun(target, expected);
+  expect(operations).toEqual([
+    'authorize',
+    'latest',
+    'authorize',
+    'latest',
+    'cancel',
+  ]);
+  operations.length = 0;
+  await expect(
+    controller.cancelRun(target, expected, async () => {
+      operations.push('local');
+      throw new Error('Superseded cancellation');
+    }),
+  ).rejects.toThrow('Superseded cancellation');
+  expect(operations).toEqual(['authorize', 'latest', 'local']);
 });
 
 test('gets one workflow run by its persisted ID', async () => {

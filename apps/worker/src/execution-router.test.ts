@@ -139,6 +139,8 @@ test('P2-D02/F06: only a running, bound historical code Job can use null capabil
     const { job } = attempt;
     for (const invalid of [
       { ...original, externalRunId: null },
+      { ...original, externalRunAttempt: null },
+      { ...original, externalRunAttempt: 0 },
       { ...original, capabilityId: 'repository.review-pr.v1' },
       { ...original, status: 'COMPLETED' as const },
       { ...original, capabilityPolicyHash: '0'.repeat(64) },

@@ -1,7 +1,7 @@
 import {
   codexSmokeCapabilityId,
-  codexSmokeReconciliationGraceMilliseconds,
   type ExecutionResult,
+  executionReconciliationGraceMilliseconds,
   isFeishuCodexCapability,
 } from '@deepauto/contracts';
 import {
@@ -9,7 +9,7 @@ import {
   getActiveBoundExecutions,
   getExpiredBoundExecutionCallbacks,
   requestJobCancellation,
-  settleOverdueCodexQuestionExecutions,
+  settleOverdueBoundExecutions,
 } from '@deepauto/db';
 import type { GitHubActionsExecutor } from '@deepauto/runner-manager';
 import {
@@ -57,7 +57,9 @@ export function resultForState(
           ? 'GitHub Actions finished without an accepted Codex smoke answer.'
           : isFeishuCodexCapability(capabilityId ?? null)
             ? 'GitHub Actions finished without an accepted Feishu Codex answer.'
-            : 'GitHub Actions finished without an accepted code task result.',
+            : capabilityId === 'repository.analyze.v1'
+              ? 'GitHub Actions finished without an accepted repository analysis report.'
+              : 'GitHub Actions finished without an accepted code task result.',
       retryable: false,
       artifacts: [],
       finishedAt: now.toISOString(),
@@ -95,19 +97,16 @@ export function startGitHubActionsExecutionReconciler(
   }
   const now = dependencies.now ?? (() => new Date());
   let reconciling = false;
-  let settlingOverdueQuestions = false;
+  let settlingOverdue = false;
   let lastLeaseRenewalAt = 0;
-  const settleOverdueQuestions = async () => {
-    if (settlingOverdueQuestions) return 0;
-    settlingOverdueQuestions = true;
+  const settleOverdue = async () => {
+    if (settlingOverdue) return 0;
+    settlingOverdue = true;
     let settled: string[];
     try {
-      settled = await settleOverdueCodexQuestionExecutions(
-        dependencies.prisma,
-        now(),
-      );
+      settled = await settleOverdueBoundExecutions(dependencies.prisma, now());
     } finally {
-      settlingOverdueQuestions = false;
+      settlingOverdue = false;
     }
     for (const executionId of settled) {
       // The release Outbox survives a failed immediate Redis release.
@@ -118,39 +117,44 @@ export function startGitHubActionsExecutionReconciler(
     }
     return settled.length;
   };
+  const renewLeases = async (current: Date) => {
+    if (
+      current.getTime() - lastLeaseRenewalAt <
+      leaseRenewalIntervalMilliseconds
+    )
+      return;
+    lastLeaseRenewalAt = current.getTime();
+    const activeExecutions = await getActiveBoundExecutions(
+      dependencies.prisma,
+      current,
+    );
+    for (const execution of activeExecutions) {
+      try {
+        const renewed = await renewGitHubActionsExecutionConversation(
+          execution.conversationKey,
+          execution.executionId,
+          dependencies,
+        );
+        if (renewed) continue;
+      } catch {}
+      await requestJobCancellation(dependencies.prisma, {
+        jobId: execution.jobId,
+        requestedByActorId: execution.actorId,
+        expectedStatus: 'RUNNING',
+        expectedAttemptNumber: execution.attemptNumber,
+        now: current,
+      });
+    }
+  };
   const reconcileOnce = async () => {
-    // An in-flight GitHub read must not hold the local timeout sweep open.
-    const settled = await settleOverdueQuestions();
+    // An in-flight provider read must not delay local expiry or lease renewal
+    // for unrelated attempts that are still inside their own recovery window.
+    const settled = await settleOverdue();
+    const current = now();
+    await renewLeases(current);
     if (reconciling) return settled;
     reconciling = true;
     try {
-      const current = now();
-      if (
-        current.getTime() - lastLeaseRenewalAt >=
-        leaseRenewalIntervalMilliseconds
-      ) {
-        lastLeaseRenewalAt = current.getTime();
-        const activeExecutions = await getActiveBoundExecutions(
-          dependencies.prisma,
-        );
-        for (const execution of activeExecutions) {
-          try {
-            const renewed = await renewGitHubActionsExecutionConversation(
-              execution.conversationKey,
-              execution.executionId,
-              dependencies,
-            );
-            if (renewed) continue;
-          } catch {}
-          await requestJobCancellation(dependencies.prisma, {
-            jobId: execution.jobId,
-            requestedByActorId: execution.actorId,
-            expectedStatus: 'RUNNING',
-            expectedAttemptNumber: execution.attemptNumber,
-            now: current,
-          });
-        }
-      }
       const expired = await getExpiredBoundExecutionCallbacks(
         dependencies.prisma,
         current,
@@ -165,10 +169,8 @@ export function startGitHubActionsExecutionReconciler(
           continue;
         }
         const deadline =
-          route.profile.deadline === 'codex-question'
-            ? execution.callbackExpiresAt.getTime() +
-              codexSmokeReconciliationGraceMilliseconds
-            : Number.POSITIVE_INFINITY;
+          execution.callbackExpiresAt.getTime() +
+          executionReconciliationGraceMilliseconds;
         if (now().getTime() >= deadline) continue;
         let state: Awaited<
           ReturnType<GitHubActionsExecutor['getStatus']>

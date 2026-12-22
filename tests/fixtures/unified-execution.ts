@@ -171,7 +171,8 @@ function controllers(workspaceId: string) {
           url: 'https://example.test/run',
         };
       },
-      async cancelRun(input) {
+      async cancelRun(input, _expected, assertCanSend) {
+        if (assertCanSend) await assertCanSend();
         calls.cancelRun++;
         const run = runs.get(input.runId);
         if (
@@ -329,13 +330,13 @@ export async function executionFixture() {
     },
     close() {},
   };
-  const poll = () =>
+  const poll = (repository = syntheticRepository(qa).repository) =>
     startLarkChatRuntime(
       prisma,
       {
         ...larkTrust,
         appSecret: crypto.randomUUID(),
-        repository: syntheticRepository(qa).repository,
+        repository,
         codexReceipts: {},
         cipher,
       },
@@ -420,16 +421,15 @@ export async function executionFixture() {
     githubCodePermissionReader: codePermissionReader,
   });
   const pullRequests = new Map<string, number>();
-  function receiveGitHub(reference: string) {
-    if (!pullRequests.has(reference))
-      pullRequests.set(reference, ++runSequence);
+  function receiveGitHub(reference: string, thread = reference) {
+    if (!pullRequests.has(thread)) pullRequests.set(thread, ++runSequence);
     const body = JSON.stringify({
       action: 'created',
       repository: {
         id: configured.repositoryId,
         full_name: configured.repository,
       },
-      issue: { number: pullRequests.get(reference), pull_request: {} },
+      issue: { number: pullRequests.get(thread), pull_request: {} },
       comment: {
         id: reference,
         body: '@fixture Synthetic change request',
@@ -453,6 +453,7 @@ export async function executionFixture() {
     row: ExpectedExecution,
     reference: string = crypto.randomUUID(),
     feishuCode = false,
+    thread = reference,
   ) {
     if (row.id === smoke.id)
       return (await enqueueCodexSmoke(prisma, workspaceId, reference)).job.id;
@@ -464,7 +465,7 @@ export async function executionFixture() {
       return saved.invocation.job.id;
     }
     if (row.id === code.id && !feishuCode) {
-      const response = await receiveGitHub(reference);
+      const response = await receiveGitHub(reference, thread);
       const result = (await response.json()) as {
         status: string;
         jobId?: string;
@@ -477,7 +478,7 @@ export async function executionFixture() {
         throw new Error('Synthetic GitHub admission denied');
       return result.jobId;
     }
-    const conversationKey = `feishu:${scope.tenantKey}:${chatId}:${reference}`;
+    const conversationKey = `feishu:${scope.tenantKey}:${chatId}:${thread}`;
     const { invocationId } = await createOrGetLarkMessage(prisma, {
       authorized: {
         source: 'feishu',

@@ -14,6 +14,7 @@ import {
   rejectQueuedJobForPolicy,
   releaseConversationClaim,
   renewConversationClaim,
+  settleExecutionDispatchFailure,
   startExecution,
   startQueuedJobExecution,
   transferConversationClaim,
@@ -116,29 +117,6 @@ function assertCallbackTtl(value: number): void {
   ) {
     throw new Error('Worker callback TTL must be between 1ms and one hour');
   }
-}
-
-async function failExecutionBeforeDispatch(
-  prisma: PrismaClient,
-  execution: { id: string; callbackClaim: { id: string } | null },
-  attemptId: string,
-  reason: string,
-  now: Date,
-): Promise<{ accepted: boolean; retryScheduled?: true }> {
-  return acceptExecutionCallback(prisma, {
-    attemptId,
-    callbackClaimId: execution.callbackClaim?.id ?? '',
-    result: {
-      status: 'FAILED',
-      failureCategory: 'INFRASTRUCTURE_FAILED',
-      safeSummary: reason,
-      retryable: true,
-      artifacts: [],
-      finishedAt: now.toISOString(),
-    },
-    events: [],
-    now,
-  });
 }
 
 async function rejectQueuedGitHubActionsJob(
@@ -348,6 +326,12 @@ export async function executeQueuedGitHubActionsJob(
     }
     if (!execution) return { status: 'skipped' };
     const attemptId = execution.attemptId;
+    const dispatch = {
+      executionId: execution.id,
+      attemptId,
+      callbackClaimId: execution.callbackClaim?.id ?? '',
+      bootstrapCapabilityHash: bootstrapCapability.hash,
+    };
     const lockTransferred = await transferConversationClaim(
       dependencies.redis,
       job.conversationKey,
@@ -356,12 +340,13 @@ export async function executeQueuedGitHubActionsJob(
       leaseMilliseconds,
     ).catch(() => false);
     if (!lockTransferred) {
-      const callback = await failExecutionBeforeDispatch(
+      const callback = await settleExecutionDispatchFailure(
         dependencies.prisma,
-        execution,
-        attemptId,
-        'Worker lost the conversation claim before GitHub Actions dispatch',
-        now(),
+        {
+          ...dispatch,
+          failure: 'lease-lost',
+          now: now(),
+        },
       );
       return {
         status: callback.retryScheduled
@@ -375,12 +360,14 @@ export async function executeQueuedGitHubActionsJob(
     }
 
     conversationOwner = execution.id;
+    // Once transferred, only a committed dispatch failure may release here.
+    // The bound runner, termination or expiry owns all other release paths.
+    releaseConversation = false;
     try {
       const started = await executor.start({
         executionId: execution.id,
         bootstrapCapability: bootstrapCapability.value,
       });
-      releaseConversation = false;
       return {
         status: 'dispatched',
         attemptId,
@@ -398,7 +385,6 @@ export async function executeQueuedGitHubActionsJob(
       ) {
         // Dispatch may have succeeded despite a lost response. Retain the
         // execution/lease for bootstrap or expiry; never issue another run.
-        releaseConversation = false;
         return {
           status: 'dispatched',
           attemptId,
@@ -408,32 +394,21 @@ export async function executeQueuedGitHubActionsJob(
       const retryable =
         profile.dispatchFailure === 'code-policy' &&
         isRetryableExecutorStartError(error);
-      const callback = await acceptExecutionCallback(dependencies.prisma, {
-        attemptId,
-        callbackClaimId: execution.callbackClaim?.id ?? '',
-        result: {
-          status: 'FAILED',
-          failureCategory: retryable
-            ? 'INFRASTRUCTURE_FAILED'
-            : 'POLICY_REJECTED',
-          safeSummary: retryable
-            ? 'The execution environment was unavailable and will retry.'
-            : 'GitHub Actions rejected the execution dispatch.',
-          retryable,
-          artifacts: [],
-          finishedAt: now().toISOString(),
+      const failure = await settleExecutionDispatchFailure(
+        dependencies.prisma,
+        {
+          ...dispatch,
+          failure: retryable ? 'transient' : 'rejected',
+          now: now(),
         },
-        events: [],
-        now: now(),
-      });
-      const accepted = callback.accepted;
-      const retryScheduled = callback.retryScheduled;
+      );
+      releaseConversation = failure.accepted;
       return {
-        status: retryScheduled
+        status: failure.retryScheduled
           ? 'retry_scheduled'
-          : accepted
+          : failure.accepted
             ? 'failed'
-            : 'rejected',
+            : 'skipped',
         attemptId,
         executionId: execution.id,
       };

@@ -4,6 +4,10 @@ import {
   type ExecutionCapabilitySnapshot,
   resolveQueuedExecution,
 } from '@deepauto/contracts';
+import {
+  isGitHubCommentAuthorId,
+  lockGitHubCommentAuthority,
+} from './authorization';
 import type { Prisma } from './generated/prisma/client';
 
 // Shared by preflight and the re-read under the Job row lock. No instructions,
@@ -23,6 +27,7 @@ const queuedExecutionSelect = {
       id: true,
       workspaceId: true,
       actorId: true,
+      githubCommentAuthorId: true,
       conversationKey: true,
       source: true,
       sourceEventId: true,
@@ -127,6 +132,8 @@ export async function getQueuedExecutionAuthority(
   const { workspaceId, repositoryId, source, actorId, larkMessage } =
     job.invocation;
   if (!workspaceId || !repositoryId || !actorId) return null;
+  if (source !== 'GITHUB' && job.invocation.githubCommentAuthorId !== null)
+    return null;
   const repository = await db.workspaceRepository.findFirst({
     where: { workspaceId, providerRepositoryId: repositoryId, enabled: true },
     select: { id: true },
@@ -154,14 +161,16 @@ export async function getQueuedExecutionAuthority(
     return member ? authority : null;
   }
   if (!feishu) {
+    const authorId = job.invocation.githubCommentAuthorId;
+    if (source !== 'GITHUB' || !isGitHubCommentAuthorId(authorId)) return null;
     const member = await db.workspaceMember.findFirst({
-      where,
+      where: { ...where, githubUserId: authorId },
       select: { githubUserId: true, githubLogin: true },
     });
-    return member?.githubUserId && member.githubLogin
+    return member?.githubUserId === authorId && member.githubLogin
       ? {
           ...authority,
-          githubUserId: member.githubUserId,
+          githubUserId: authorId,
           githubLogin: member.githubLogin,
         }
       : null;
@@ -236,6 +245,11 @@ export async function verifyClaimedExecution(
     throw new QueuedExecutionConflict();
   const plan = resolveQueuedExecution(job, job.invocation.source);
   if (!plan.ok || !isDeepStrictEqual(plan.snapshot, input.capabilitySnapshot))
+    throw new QueuedExecutionConflict();
+  if (
+    job.invocation.source === 'GITHUB' &&
+    !(await lockGitHubCommentAuthority(tx, job.invocation))
+  )
     throw new QueuedExecutionConflict();
   const authority = await getQueuedExecutionAuthority(tx, job);
   if (!authority || !isDeepStrictEqual(authority, input.authority))

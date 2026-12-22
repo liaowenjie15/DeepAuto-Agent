@@ -21,8 +21,13 @@ import {
 import {
   codexSmokeAudience,
   codexSmokeCapabilityId,
+  codexSmokeReconciliationGraceMilliseconds,
   codexSmokeRunAttempt,
 } from './codex-smoke';
+
+// All five profiles share this finite grace period after their own callback TTL.
+export const executionReconciliationGraceMilliseconds =
+  codexSmokeReconciliationGraceMilliseconds;
 
 export type CapabilityId = ExecutionCapability['id'];
 export type ExecutionSource = 'INTERNAL' | 'FEISHU' | 'GITHUB';

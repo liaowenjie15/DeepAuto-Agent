@@ -1,4 +1,4 @@
-import { Prisma } from './generated/prisma/client';
+import { type ExecutionStatus, Prisma } from './generated/prisma/client';
 
 const storedPolicy = {
   capabilityId: true,
@@ -58,6 +58,48 @@ export const executionBindingSelect = {
 export type ExecutionBinding = Prisma.ExecutionGetPayload<{
   select: typeof executionBindingSelect;
 }>;
+
+// The Job transition has already won the race with any accepted callback.
+// Only the dedicated analysis callback may publish a report or checkpoint.
+export async function recordMissingExecutionResult(
+  tx: Prisma.TransactionClient,
+  binding: ExecutionBinding,
+  status: ExecutionStatus,
+  now: Date,
+) {
+  const { job } = binding.attempt;
+  const { workspaceId, actorId, repositoryId } = job.invocation;
+  if (binding.capabilityId === 'repository.analyze.v1') {
+    if (!repositoryId) throw new Error('INVALID_ANALYSIS_BINDING');
+    const closed = await tx.repositoryAnalysis.updateMany({
+      where: {
+        jobId: job.id,
+        workspaceId,
+        actorId,
+        repositoryId,
+        conversationKey: job.conversationKey,
+        finishedAt: null,
+        reportEncrypted: null,
+        resultStatus: null,
+      },
+      data: {
+        finishedAt: now,
+        resultStatus: status === 'CANCELLED' ? null : 'failed',
+      },
+    });
+    if (closed.count !== 1) throw new Error('INVALID_ANALYSIS_BINDING');
+  }
+  await tx.auditEvent.create({
+    data: {
+      workspaceId,
+      actorId,
+      jobId: job.id,
+      attemptId: binding.attemptId,
+      action: 'execution.closed_without_callback',
+      metadata: { status, runAttempt: binding.externalRunAttempt },
+    },
+  });
+}
 
 // Apply a provider observation only to the exact binding we looked up.
 // This predicate is evaluated again in the settlement transaction.

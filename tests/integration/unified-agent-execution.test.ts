@@ -1,8 +1,10 @@
 import { afterAll, expect, test } from 'bun:test';
+import { generateKeyPairSync } from 'node:crypto';
 import { executeQueuedGitHubActionsJob } from '../../apps/worker/src/execute-job';
 import { processExecutionControl } from '../../apps/worker/src/execution-control';
 import { startGitHubActionsExecutionReconciler } from '../../apps/worker/src/github-actions-execution-reconciler';
 import { createGitHubActionsQueueProcessor } from '../../apps/worker/src/github-actions-queue-processor';
+import { createWorkerExecutionRouter } from '../../apps/worker/src/worker-bootstrap';
 import {
   createAdmittedSnapshot,
   createExecutionCapabilitySnapshot,
@@ -14,24 +16,36 @@ import {
   acceptExecutionCallbackByExecutionId,
   analysisAAD,
   beginJobAttempt,
+  claimExecutionCancellationDispatch,
+  confirmExecutionCancellationDispatch,
   consumeExecutionBootstrapCapability,
   createExecutionBootstrapCapability,
   createLarkRepositoryAnalysis,
   createOrGetInvocationJob,
   createOrGetLarkMessage,
   enqueueCodexSmoke,
+  enqueueInvocationJob,
+  finishLarkProcessing,
+  getExecutionCancellationControl,
   getQueuedExecutionAuthority,
   getQueuedExecutionJob,
+  invocationJobData,
   Prisma,
   type PrismaClient,
   reconcileExpiredExecutionBootstraps,
+  recordExecutionCancellationAttempt,
   releaseConversationClaim,
   requestJobCancellation,
+  saveGitHubIdentityBinding,
+  settleOverdueBoundExecutions,
   startExecution,
   startQueuedJobExecution,
   tryClaimConversation,
 } from '../../packages/db/src';
-import { GitHubRequestError } from '../../packages/github/dist/index.js';
+import {
+  createGitHubAppWorkflowController,
+  GitHubRequestError,
+} from '../../packages/github/dist/index.js';
 import {
   executionMatrix,
   type ExpectedExecution,
@@ -121,6 +135,16 @@ function codeResult(attemptId: string) {
       { type: 'started', attemptId },
       { type: 'completed', attemptId },
     ],
+  };
+}
+
+function analysisView() {
+  return {
+    files: [{ path: 'src/control.ts', lines: 5 }],
+    sourceBytes: 100,
+    toolCalls: 1,
+    softLimitReached: false,
+    visitedPathHashes: ['b'.repeat(64)],
   };
 }
 
@@ -224,13 +248,7 @@ for (const { row, source, unknownWrite } of cases) {
       if (row === analysis) {
         expect(payload.request?.commit).toBe(fixedCommit);
         expect((await gateway.request('start')).status).toBe(200);
-        const view = {
-          files: [{ path: 'src/control.ts', lines: 5 }],
-          sourceBytes: 100,
-          toolCalls: 1,
-          softLimitReached: false,
-          visitedPathHashes: ['b'.repeat(64)],
-        };
+        const view = analysisView();
         expect((await gateway.request('view', view)).status).toBe(202);
         expect((await gateway.request('view', view)).status).toBe(409);
       }
@@ -626,6 +644,198 @@ isolated(
     expect(f.permission.reads).toBe(4);
   },
 );
+
+async function rebindCommentAuthor(f: ExecutionFixture) {
+  // Even a matching login and a permitted replacement account cannot
+  // authorize the original signed comment.
+  return saveGitHubIdentityBinding(f.prisma, {
+    state: {
+      workspaceId: f.scope.workspaceId,
+      actorId: f.actorId,
+      expectedLarkOpenId: f.senderOpenId,
+    },
+    githubUserId: '1702',
+    githubLogin: 'synthetic',
+  });
+}
+
+isolated(
+  'P2-PR R01 original comment author is immutable across replay and dispatch',
+  async (f) => {
+    const reference = crypto.randomUUID();
+    const jobId = await f.submit(code, reference);
+    const { invocationId } = await f.stored(jobId);
+    const saved = await db.invocation.findUniqueOrThrow({
+      where: { id: invocationId },
+      select: { githubCommentAuthorId: true },
+    });
+    expect(saved.githubCommentAuthorId).toBe('1701');
+    // Await Prisma's lazy operation directly. Only the immutable-author
+    // trigger counts as the expected rejection, not an arbitrary DB failure.
+    let rejectedByTrigger = false;
+    try {
+      await db.invocation.update({
+        where: { id: invocationId },
+        data: { githubCommentAuthorId: '1702' },
+      });
+    } catch (error) {
+      rejectedByTrigger =
+        error instanceof Error &&
+        error.message.includes('GITHUB_COMMENT_AUTHOR_IMMUTABLE');
+    }
+    expect(rejectedByTrigger).toBe(true);
+    expect(
+      await db.invocation.findUniqueOrThrow({
+        where: { id: invocationId },
+        select: { githubCommentAuthorId: true },
+      }),
+    ).toEqual(saved);
+    expect(await f.submit(code, reference)).toBe(jobId);
+    expect(f.permission.reads).toBe(2);
+    expect((await f.dispatch(jobId)).status).toBe('dispatched');
+    expect((await f.dispatch(jobId)).status).toBe('skipped');
+    expect(f.permission.reads).toBe(3);
+    expect(f.actions.adapter(code.id).calls.start).toBe(1);
+    await claimed(f, jobId, code);
+  },
+);
+
+isolated(
+  'P2-PR R02 rebind before the first queue read never borrows new write permission',
+  async (f) => {
+    const jobId = await f.submit(code);
+    expect(await rebindCommentAuthor(f)).toBe(true);
+    let reads = 0;
+    f.deps.codePermissionReader.read = async () => {
+      reads++;
+      return 'write' as const;
+    };
+    await rejected(f, jobId);
+    expect(reads).toBe(0);
+    expect(
+      await db.auditEvent.findFirst({
+        where: { jobId, action: 'job_rejected_by_execution_policy' },
+        select: { metadata: true },
+      }),
+    ).toEqual({ metadata: { reason: 'EXECUTION_AUTHORITY_DENIED' } });
+  },
+);
+
+isolated(
+  'P2-PR R02 rebind during admission invalidates the earlier permission lookup',
+  async (f) => {
+    const read = f.deps.codePermissionReader.read;
+    let rebound = false;
+    f.deps.codePermissionReader.read = async (identity) => {
+      const allowed = await read(identity);
+      rebound = await rebindCommentAuthor(f);
+      return allowed;
+    };
+    expect((await f.receiveGitHub(crypto.randomUUID())).status).toBe(403);
+    expect(rebound).toBe(true);
+    expect(
+      await db.invocation.count({
+        where: { workspaceId: f.scope.workspaceId },
+      }),
+    ).toBe(0);
+    expect(f.actions.runs.size).toBe(0);
+  },
+);
+
+for (const change of ['rebind', 'repository'] as const) {
+  isolated(
+    `P2-PR R03 ${change} after permission lookup rolls back the claim`,
+    async (f) => {
+      const jobId = await f.submit(code);
+      const read = f.deps.codePermissionReader.read;
+      let changed = false;
+      f.deps.codePermissionReader.read = async (identity) => {
+        const permission = await read(identity);
+        if (permission !== 'write') return null;
+        changed =
+          change === 'rebind'
+            ? await rebindCommentAuthor(f)
+            : (
+                await db.workspaceRepository.updateMany({
+                  where: {
+                    workspaceId: f.scope.workspaceId,
+                    providerRepositoryId: identity.repositoryId,
+                  },
+                  data: { enabled: false },
+                })
+              ).count === 1;
+        return permission;
+      };
+      await rejected(f, jobId);
+      expect(changed).toBe(true);
+      expect(f.permission.reads).toBe(2);
+      expect(
+        await db.auditEvent.findFirst({
+          where: { jobId, action: 'job_rejected_by_execution_policy' },
+          select: { metadata: true },
+        }),
+      ).toEqual({ metadata: { reason: 'QUEUED_EXECUTION_BINDING_CHANGED' } });
+      expect(
+        await db.executionCallbackClaim.count({
+          where: { execution: { attempt: { jobId } } },
+        }),
+      ).toBe(0);
+    },
+  );
+}
+
+for (const reason of ['revoked', 'unlinked', 'legacy'] as const) {
+  isolated(
+    `P2-PR R04 fail closed for ${reason} original comment authority`,
+    async (f) => {
+      let jobId: string;
+      if (reason === 'legacy') {
+        // Construct a genuine pre-migration row without ever updating its author.
+        const event = crypto.randomUUID();
+        const repositoryId = syntheticRepository(code).repositoryId;
+        const conversationKey = `github:${repositoryId}:${event}`;
+        jobId = await db.$transaction(async (tx) => {
+          const invocation = await tx.invocation.create({
+            data: {
+              workspaceId: f.scope.workspaceId,
+              actorId: f.actorId,
+              source: 'GITHUB',
+              anchor: 'PULL_REQUEST',
+              repositoryId,
+              sourceEventId: event,
+              conversationKey,
+              receivedAt: new Date(),
+              instruction: 'Synthetic legacy task',
+              job: {
+                create: invocationJobData(
+                  conversationKey,
+                  event,
+                  createAdmittedSnapshot(code.id, 'github'),
+                ),
+              },
+            },
+            select: { job: { select: { id: true } } },
+          });
+          if (!invocation.job) throw new Error('Missing legacy Job');
+          await enqueueInvocationJob(tx, invocation.job.id);
+          return invocation.job.id;
+        });
+      } else {
+        jobId = await f.submit(code);
+        if (reason === 'revoked') f.permission.allowed = false;
+        else
+          await db.workspaceMember.update({
+            where: { id: f.actorId },
+            data: { githubUserId: null },
+          });
+      }
+      await rejected(f, jobId);
+      expect(f.permission.reads).toBe(
+        reason === 'legacy' ? 0 : reason === 'revoked' ? 2 : 1,
+      );
+    },
+  );
+}
 
 for (const variant of ['parent', 'budget', 'repository', 'commit'] as const) {
   isolated(
@@ -1173,8 +1383,12 @@ isolated(
   },
 );
 
-async function running(f: ExecutionFixture, row: ExpectedExecution) {
-  const jobId = await f.submit(row);
+async function running(
+  f: ExecutionFixture,
+  row: ExpectedExecution,
+  reference = crypto.randomUUID(),
+) {
+  const jobId = await f.submit(row, reference);
   const dispatch = await f.dispatch(jobId);
   if (!dispatch.executionId || !dispatch.attemptId)
     throw new Error('Missing dispatch');
@@ -1197,6 +1411,348 @@ async function cancel(f: ExecutionFixture, jobId: string) {
     where: { jobId, kind: 'EXECUTION_CANCEL' },
   });
   return { outboxEventId: event.id };
+}
+
+async function expectSingleClosure(
+  f: ExecutionFixture,
+  jobId: string,
+  status: 'FAILED' | 'TIMED_OUT',
+) {
+  const job = await f.stored(jobId);
+  expect(job.status).toBe('FAILED');
+  expect(job.currentAttemptNumber).toBe(1);
+  expect(job.attempts).toHaveLength(1);
+  const attempt = job.attempts[0];
+  expect(attempt?.status).toBe('FAILED');
+  expect(attempt?.execution?.status).toBe(status);
+  expect(attempt?.execution?.externalRunAttempt).toBe(1);
+  expect(attempt?.execution?.callbackClaim?.usedAt).toBeInstanceOf(Date);
+  expect(
+    await db.auditEvent.count({
+      where: { jobId, action: 'execution.closed_without_callback' },
+    }),
+  ).toBe(1);
+  expect(
+    await db.outboxEvent.count({
+      where: { jobId, kind: 'JOB_ENQUEUE' },
+    }),
+  ).toBe(1);
+  const releases = await db.outboxEvent.findMany({
+    where: { jobId, kind: 'EXECUTION_CONVERSATION_RELEASE' },
+    select: { id: true, queueSequence: true },
+  });
+  expect(releases).toEqual([{ id: expect.any(String), queueSequence: 1 }]);
+  if (!releases[0]) throw new Error('Missing release');
+  return { outboxEventId: releases[0].id };
+}
+
+for (const row of [code, analysis]) {
+  isolated(
+    `P2-PR ${row === code ? 'R05' : 'R06'} missing callback after rerun: ${row.id}`,
+    async (f) => {
+      const reference = crypto.randomUUID();
+      const active = await running(f, row, reference);
+      const { job, execution } = await claimed(f, active.jobId, row);
+      if (row === analysis) {
+        await finishLarkProcessing(db, {
+          workspaceId: f.scope.workspaceId,
+          id: (await f.message(reference)).id,
+          state: 'WAITING_ANALYSIS',
+        });
+        await f.poll(syntheticRepository(row).repository);
+        expect(f.replies).toHaveLength(1);
+      }
+      const { controller, calls } = f.actions.adapter(row.id);
+      const read = controller.getRun;
+      const attempts: (number | undefined)[] = [];
+      controller.getRun = async (input) => {
+        const saved = await read(input);
+        attempts.push(input.runAttempt);
+        return {
+          ...saved,
+          runAttempt: input.runAttempt ?? 2,
+          status: 'completed',
+          conclusion: input.runAttempt === 1 ? 'success' : 'cancelled',
+        };
+      };
+      const reconciler = startGitHubActionsExecutionReconciler(
+        {
+          ...f.deps,
+          now: () => execution.callbackClaim!.expiresAt,
+        },
+        60_000,
+      );
+      try {
+        await eventually(
+          async () => (await f.stored(job.id)).status === 'FAILED',
+        );
+        expect(attempts).toEqual([1]);
+        expect(
+          await db.execution.findUniqueOrThrow({
+            where: { id: active.executionId },
+            select: {
+              failureCategory: true,
+              retryable: true,
+              externalRunId: true,
+            },
+          }),
+        ).toEqual({
+          failureCategory: 'CALLBACK_REJECTED',
+          retryable: false,
+          externalRunId: BigInt(active.gateway.runId),
+        });
+        const release = await expectSingleClosure(f, job.id, 'FAILED');
+        expect(await f.owner(job.conversationKey)).toBe(active.executionId);
+        await processExecutionControl(release, f.deps);
+        expect(await f.owner(job.conversationKey)).toBeNull();
+        expect(calls.cancelRun).toBe(0);
+        expect(calls.start).toBe(1);
+        if (row === analysis) {
+          expect(
+            await db.repositoryAnalysis.findUniqueOrThrow({
+              where: { jobId: job.id },
+              select: {
+                resultStatus: true,
+                reportEncrypted: true,
+                finishedAt: true,
+                receiptState: true,
+              },
+            }),
+          ).toEqual({
+            resultStatus: 'failed',
+            reportEncrypted: null,
+            finishedAt: execution.callbackClaim!.expiresAt,
+            receiptState: 'SENT',
+          });
+          await f.poll(syntheticRepository(row).repository);
+          await f.poll(syntheticRepository(row).repository);
+          expect(f.replies).toHaveLength(2);
+          expect(
+            f.replies.every(
+              (reply) => reply.scoped && reply.messageId === reference,
+            ),
+          ).toBe(true);
+          expect((await f.message(reference)).finalReply).toBe('SENT');
+        }
+      } finally {
+        reconciler.stop();
+      }
+    },
+  );
+}
+
+for (const row of [code, analysis]) {
+  for (const failure of ['error', 'unknown', 'stalled'] as const) {
+    isolated(
+      `P2-PR R07 finite local deadline: ${row.id} / ${failure}`,
+      async (f) => {
+        const thread = crypto.randomUUID();
+        const active = await running(f, row, thread);
+        const { job, execution } = await claimed(f, active.jobId, row);
+        const next = await f.submit(
+          code,
+          crypto.randomUUID(),
+          row === analysis,
+          thread,
+        );
+        expect((await f.stored(next)).conversationKey).toBe(
+          job.conversationKey,
+        );
+        expect((await f.dispatch(next)).status).toBe('deferred');
+        const start = execution.callbackClaim!.expiresAt.getTime();
+        const deadline = start + 5 * 60_000;
+        let current = new Date(start);
+        const { controller, calls } = f.actions.adapter(row.id);
+        const read = controller.getRun;
+        let resume!: () => void;
+        const blocked = new Promise<void>((resolve) => {
+          resume = resolve;
+        });
+        const lookups: (number | undefined)[] = [];
+        controller.getRun = async (input) => {
+          const saved = await read(input);
+          lookups.push(input.runAttempt);
+          if (failure === 'error') throw new Error('Synthetic lookup failure');
+          if (failure === 'stalled' && lookups.length === 2) {
+            await blocked;
+            return { ...saved, status: 'completed', conclusion: 'success' };
+          }
+          return { ...saved, status: 'waiting', conclusion: null };
+        };
+        const leaseKey = `deepauto:conversation:${job.conversationKey}`;
+        await redis.pexpire(leaseKey, 30_000);
+        const reconciler = startGitHubActionsExecutionReconciler(
+          {
+            ...f.deps,
+            now: () => current,
+          },
+          60_000,
+        );
+        let pending: Promise<number> | undefined;
+        try {
+          await eventually(() => lookups.length === 1);
+          expect(await redis.pttl(leaseKey)).toBeGreaterThan(30_000);
+          current = new Date(deadline - 1);
+          pending = reconciler.reconcileOnce();
+          await eventually(() => lookups.length === 2);
+          if (failure !== 'stalled') expect(await pending).toBe(0);
+          expect((await f.stored(job.id)).status).toBe('RUNNING');
+          expect(await f.owner(job.conversationKey)).toBe(active.executionId);
+          current = new Date(deadline);
+          expect(await reconciler.reconcileOnce()).toBe(1);
+          const release = await expectSingleClosure(f, job.id, 'TIMED_OUT');
+          expect(
+            await db.execution.findUniqueOrThrow({
+              where: { id: active.executionId },
+              select: {
+                retryable: true,
+                failureCategory: true,
+                finishedAt: true,
+              },
+            }),
+          ).toEqual({
+            retryable: false,
+            failureCategory: 'TIMEOUT',
+            finishedAt: current,
+          });
+          if (row === analysis) {
+            expect(
+              await db.repositoryAnalysis.findUniqueOrThrow({
+                where: { jobId: job.id },
+                select: {
+                  resultStatus: true,
+                  finishedAt: true,
+                  reportEncrypted: true,
+                },
+              }),
+            ).toEqual({
+              resultStatus: 'failed',
+              finishedAt: current,
+              reportEncrypted: null,
+            });
+          }
+          expect(await f.owner(job.conversationKey)).toBeNull();
+          expect((await f.dispatch(job.id)).status).toBe('skipped');
+          expect(calls.start).toBe(1);
+          expect(lookups).toEqual([1, 1]);
+          expect(calls.cancelRun).toBe(0);
+          const successor = await f.dispatch(next);
+          expect(successor.status).toBe('dispatched');
+          resume();
+          expect(await pending).toBe(0);
+          expect(await reconciler.reconcileOnce()).toBe(0);
+          await processExecutionControl(release, f.deps);
+          expect(await f.owner(job.conversationKey)).toBe(
+            successor.executionId,
+          );
+          await expectSingleClosure(f, job.id, 'TIMED_OUT');
+        } finally {
+          resume();
+          reconciler.stop();
+          await pending;
+        }
+      },
+    );
+  }
+}
+
+isolated(
+  'P2-PR R08 late callback, concurrent reconciliation and stale cancellation cannot affect the successor',
+  async (f) => {
+    const thread = crypto.randomUUID();
+    const active = await running(f, code, thread);
+    const next = await f.submit(code, crypto.randomUUID(), false, thread);
+    const job = await f.stored(active.jobId);
+    const control = await cancel(f, job.id);
+    const { controller, calls } = f.actions.adapter(code.id);
+    const read = controller.getRun;
+    const attempts: (number | undefined)[] = [];
+    let finished = false;
+    let resume!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    controller.getRun = async (input) => {
+      const run = await read(input);
+      attempts.push(input.runAttempt);
+      if (input.runAttempt === undefined) return { ...run, runAttempt: 2 };
+      if (!finished) return run;
+      await blocked;
+      return { ...run, status: 'completed', conclusion: 'success' };
+    };
+    expect((await processExecutionControl(control, f.deps)).status).toBe(
+      'failed',
+    );
+    expect(attempts).toEqual([1, undefined]);
+    expect(calls.cancelRun).toBe(0);
+    expect((await f.stored(job.id)).status).toBe('RUNNING');
+    finished = true;
+    await db.executionCallbackClaim.update({
+      where: { executionId: active.executionId },
+      data: { expiresAt: new Date(Date.now() - 1_000) },
+    });
+    const workers = [1, 2].map(() =>
+      startGitHubActionsExecutionReconciler(f.deps, 60_000),
+    );
+    try {
+      await eventually(() => attempts.length === 4);
+      // The Run is still bound, but the callback claim already expired.
+      expect(
+        (await active.gateway.request('callback', codeResult(active.attemptId)))
+          .status,
+      ).toBe(409);
+      resume();
+      await eventually(
+        async () => (await f.stored(job.id)).status === 'FAILED',
+      );
+      const release = await expectSingleClosure(f, job.id, 'FAILED');
+      await processExecutionControl(release, f.deps);
+      const successor = await f.dispatch(next);
+      expect(successor.status).toBe('dispatched');
+      expect((await f.stored(next)).conversationKey).toBe(job.conversationKey);
+      const before = await f.stored(job.id);
+      await Promise.all([
+        processExecutionControl(release, f.deps),
+        processExecutionControl(control, f.deps),
+        ...workers.map((worker) => worker.reconcileOnce()),
+      ]);
+      expect(
+        (await active.gateway.request('callback', codeResult(active.attemptId)))
+          .status,
+      ).toBe(404);
+      expect(await f.stored(job.id)).toEqual(before);
+      expect(await f.owner(job.conversationKey)).toBe(successor.executionId);
+      expect(attempts).toEqual([1, undefined, 1, 1]);
+      expect(calls.cancelRun).toBe(0);
+      expect(calls.start).toBe(2);
+      await expectSingleClosure(f, job.id, 'FAILED');
+    } finally {
+      resume();
+      for (const worker of workers) worker.stop();
+    }
+  },
+);
+
+for (const row of [code, analysis]) {
+  isolated(
+    `P2-PR R08 successful workflow alone cannot win a cancellation race: ${row.id}`,
+    async (f) => {
+      const active = await running(f, row);
+      const control = await cancel(f, active.jobId);
+      const { controller, calls } = f.actions.adapter(row.id);
+      const read = controller.getRun;
+      controller.getRun = async (input) => ({
+        ...(await read(input)),
+        status: 'completed',
+        conclusion: 'success',
+      });
+      expect((await processExecutionControl(control, f.deps)).status).toBe(
+        'skipped',
+      );
+      await claimed(f, active.jobId, row);
+      expect(calls.cancelRun).toBe(0);
+    },
+  );
 }
 
 for (const row of executionMatrix) {
@@ -1460,6 +2016,157 @@ isolated(
   },
 );
 
+async function completeOriginalCodeRun(f: ExecutionFixture, jobId: string) {
+  const { attempt, execution } = await claimed(f, jobId, code);
+  const gateway = runnerGateway(f, execution.id);
+  expect(execution.externalRunId).toBe(BigInt(gateway.runId));
+  expect(execution.externalRunAttempt).toBe(1);
+  expect(f.actions.runs.size).toBe(1);
+  expect(f.actions.adapter(code.id).calls.start).toBe(1);
+  expect(
+    await db.outboxEvent.findMany({
+      where: { jobId },
+      select: { kind: true, queueSequence: true },
+    }),
+  ).toEqual([{ kind: 'JOB_ENQUEUE', queueSequence: 0 }]);
+  expect(
+    (await gateway.request('callback', codeResult(attempt.id))).status,
+  ).toBe(202);
+  const finished = await f.stored(jobId);
+  expect(finished.attempts).toHaveLength(1);
+  expect([
+    finished.status,
+    finished.attempts[0]?.status,
+    finished.attempts[0]?.execution?.status,
+  ]).toEqual(['COMPLETED', 'COMPLETED', 'COMPLETED']);
+  expect(
+    await db.outboxEvent.count({
+      where: { jobId, kind: 'EXECUTION_CONVERSATION_RELEASE' },
+    }),
+  ).toBe(1);
+}
+
+for (const source of ['GITHUB', 'FEISHU']) {
+  isolated(
+    `P2-PR-05 Z03 the ${source} queue preserves a Run bound before dispatch returns 503`,
+    async (f) => {
+      const jobId = await f.submit(
+        code,
+        crypto.randomUUID(),
+        source === 'FEISHU',
+      );
+      const { controller } = f.actions.adapter(code.id);
+      const dispatch = controller.dispatch;
+      const receipts: number[] = [];
+      controller.dispatch = async (input) => {
+        await dispatch(input);
+        const gateway = runnerGateway(f, input.inputs!.execution_id!);
+        receipts.push((await gateway.bootstrap()).status);
+        throw new GitHubRequestError('dispatch', 503, 'Synthetic outage');
+      };
+      const { jobs } = f.startQueues();
+      await eventually(
+        async () => (await jobs.getJob(`${jobId}-0`))?.isCompleted() ?? false,
+      );
+      expect((await f.stored(jobId)).invocation.source).toBe(source);
+      expect(receipts).toEqual([200]);
+      await completeOriginalCodeRun(f, jobId);
+      expect(await jobs.getJob(`${jobId}-2`)).toBeUndefined();
+    },
+  );
+}
+
+for (const point of ['normal', 'disconnect', 'during-settlement'] as const) {
+  isolated(
+    `P2-PR-05 Z01 preserve the original code bootstrap: ${point}`,
+    async (f) => {
+      const jobId = await f.submit(code);
+      const { controller } = f.actions.adapter(code.id);
+      const dispatch = controller.dispatch;
+      let executionId = '';
+      let receipt = 0;
+      controller.dispatch = async (input) => {
+        await dispatch(input);
+        executionId = input.inputs!.execution_id!;
+        if (point !== 'during-settlement') {
+          receipt = (await runnerGateway(f, executionId).bootstrap()).status;
+          if (point === 'normal') return;
+          throw new Error('Synthetic disconnect');
+        }
+        throw new GitHubRequestError('dispatch', 503, 'Synthetic outage');
+      };
+      // Bootstrap on a different connection after the failure transaction
+      // already read the unbound execution. A pre-check alone cannot pass.
+      const prisma = db.$extends({
+        query: {
+          execution: {
+            async findFirst({ args, query }) {
+              const row = await query(args);
+              if (
+                point === 'during-settlement' &&
+                executionId &&
+                args.where?.id === executionId &&
+                row &&
+                !receipt
+              )
+                receipt = (await runnerGateway(f, executionId).bootstrap())
+                  .status;
+              return row;
+            },
+          },
+        },
+      }) as unknown as PrismaClient;
+      const outcome = await executeQueuedGitHubActionsJob(
+        { jobId, workerId: crypto.randomUUID() },
+        { ...f.deps, prisma },
+      );
+      expect(receipt).toBe(200);
+      expect(outcome.status).toBe(
+        point === 'normal' ? 'dispatched' : 'skipped',
+      );
+      await completeOriginalCodeRun(f, jobId);
+    },
+  );
+}
+
+for (const cancelled of [false, true]) {
+  isolated(
+    `P2-PR-05 Z01 dispatch failure retires the unclaimed bootstrap, cancellation=${cancelled}`,
+    async (f) => {
+      const jobId = await f.submit(code);
+      const { controller } = f.actions.adapter(code.id);
+      const dispatch = controller.dispatch;
+      controller.dispatch = async (input) => {
+        await dispatch(input);
+        if (cancelled) await cancel(f, jobId);
+        throw new GitHubRequestError('dispatch', 503, 'Synthetic outage');
+      };
+      const result = await f.dispatch(jobId);
+      expect(result.status).toBe(cancelled ? 'failed' : 'retry_scheduled');
+      if (!result.executionId) throw new Error('Missing failed execution');
+      const late = runnerGateway(f, result.executionId);
+      expect((await late.bootstrap()).status).toBe(404);
+      const job = await f.stored(jobId);
+      expect(await f.owner(job.conversationKey)).toBeNull();
+      expect(job.attempts[0]?.execution?.externalRunId).toBeNull();
+      expect(job.attempts[0]?.execution?.callbackClaim?.usedAt).toBeInstanceOf(
+        Date,
+      );
+      expect(
+        await db.outboxEvent.findMany({
+          where: { jobId, kind: 'JOB_ENQUEUE' },
+          orderBy: { queueSequence: 'asc' },
+          select: { queueSequence: true },
+        }),
+      ).toEqual(
+        cancelled
+          ? [{ queueSequence: 0 }]
+          : [{ queueSequence: 0 }, { queueSequence: 2 }],
+      );
+    },
+  );
+}
+
 for (const row of [smoke, qa, office]) {
   isolated(
     `P2-F03 bootstrap deadline B is independent of the callback window: ${row.id}`,
@@ -1665,6 +2372,317 @@ for (const settleAt of [1, 2]) {
   );
 }
 
+type CancellationWindow = 'write-authorization' | 'final-read';
+
+// Exercise the production control path through the last HTTP boundary.
+// Leave the Gateway's own analysis identity reader independent of the probe.
+function cancellationTransport(
+  f: ExecutionFixture,
+  active: Awaited<ReturnType<typeof running>>,
+  row: typeof code | typeof analysis,
+  pause: (stage: CancellationWindow) => Promise<void>,
+  postStatus: number | 'lost' = 202,
+  onPost?: () => Promise<void>,
+) {
+  const repository = syntheticRepository(row);
+  const path = `/repos/${repository.repository}/actions/runs/${active.gateway.runId}`;
+  const operations: string[] = [];
+  const posts: { job: string; intent: string }[] = [];
+  let latestAttempt = 1;
+  let finalRead = false;
+  let rejectWrite = false;
+  const intent = async () =>
+    (
+      await db.executionCancellationRequest.findUniqueOrThrow({
+        where: { executionId: active.executionId },
+        select: { status: true },
+      })
+    ).status;
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const client = createGitHubAppWorkflowController(
+    {
+      appId: '1',
+      installationId: '2',
+      privateKey: privateKey
+        .export({ format: 'pem', type: 'pkcs8' })
+        .toString(),
+    },
+    {
+      fetch: async (url, init) => {
+        const target = new URL(String(url)).pathname;
+        if (target.endsWith('/access_tokens')) {
+          const { permissions } = JSON.parse(String(init?.body));
+          if (permissions.actions === 'write') {
+            operations.push('write-authorization');
+            await pause('write-authorization');
+            if (rejectWrite) return new Response(null, { status: 403 });
+            finalRead = true;
+          }
+          return Response.json({
+            token: crypto.randomUUID(),
+            expires_at: new Date(Date.now() + 600_000).toISOString(),
+          });
+        }
+        if (
+          target === path ||
+          target === `${path}/attempts/1` ||
+          (latestAttempt === 2 && target === `${path}/attempts/2`)
+        ) {
+          if (target !== path) operations.push('bound');
+          else if (finalRead) {
+            finalRead = false;
+            operations.push('final-read');
+            await pause('final-read');
+          } else operations.push('latest');
+          return Response.json({
+            id: active.gateway.runId,
+            run_attempt: target.endsWith('/attempts/1') ? 1 : latestAttempt,
+            display_title: `${row.title} ${active.executionId}`,
+            status: 'in_progress',
+            conclusion: null,
+            html_url: 'https://example.test/run',
+          });
+        }
+        if (target !== `${path}/cancel` || init?.method !== 'POST')
+          throw new Error('Unexpected synthetic control request');
+        operations.push('cancel');
+        posts.push({
+          job: (await f.stored(active.jobId)).status,
+          intent: await intent(),
+        });
+        await onPost?.();
+        if (postStatus === 'lost') throw new Error('Synthetic response lost');
+        return new Response(null, { status: postStatus });
+      },
+    },
+  );
+  const router = createWorkerExecutionRouter(repository, (profile) =>
+    profile.id === row.id ? client : f.actions.adapter(profile.id).controller,
+  );
+  return {
+    deps: { ...f.deps, router },
+    operations,
+    posts,
+    intent,
+    rerun() {
+      latestAttempt++;
+    },
+    denyWrite() {
+      rejectWrite = true;
+    },
+  };
+}
+
+const cancellationReads = [
+  'bound',
+  'latest',
+  'write-authorization',
+  'final-read',
+];
+
+for (const window of ['write-authorization', 'final-read'] as const) {
+  for (const successor of [false, true]) {
+    isolated(
+      `P2-PR-06 ${successor ? 'Z04' : 'Z02'} callback during ${window} prevents a stale POST`,
+      async (f) => {
+        const thread = crypto.randomUUID();
+        const active = await running(f, code, thread);
+        const job = await f.stored(active.jobId);
+        const next = successor
+          ? await f.submit(code, crypto.randomUUID(), false, thread)
+          : undefined;
+        const control = await cancel(f, job.id);
+        let receipt = 0;
+        let nextOwner: string | undefined;
+        let before = '';
+        const probe = cancellationTransport(f, active, code, async (stage) => {
+          if (window !== stage) return;
+          before = await probe.intent();
+          receipt = (
+            await active.gateway.request(
+              'callback',
+              codeResult(active.attemptId),
+            )
+          ).status;
+          if (!next) return;
+          const release = await db.outboxEvent.findFirstOrThrow({
+            where: { jobId: job.id, kind: 'EXECUTION_CONVERSATION_RELEASE' },
+            select: { id: true },
+          });
+          await processExecutionControl({ outboxEventId: release.id }, f.deps);
+          nextOwner = (await f.dispatch(next)).executionId;
+          await processExecutionControl({ outboxEventId: release.id }, f.deps);
+        });
+        expect(
+          (await processExecutionControl(control, probe.deps)).status,
+        ).toBe('skipped');
+        expect(before).toBe('DISPATCHED');
+        expect(receipt).toBe(202);
+        expect(await probe.intent()).toBe('SUPERSEDED');
+        const saved = await f.stored(job.id);
+        expect(saved.attempts).toHaveLength(1);
+        expect([
+          saved.status,
+          saved.attempts[0]?.status,
+          saved.attempts[0]?.execution?.status,
+        ]).toEqual(['COMPLETED', 'COMPLETED', 'COMPLETED']);
+        expect(
+          saved.attempts[0]?.execution?.callbackClaim?.usedAt,
+        ).toBeInstanceOf(Date);
+        expect(
+          (await processExecutionControl(control, probe.deps)).status,
+        ).toBe('skipped');
+        expect(probe.operations).toEqual(cancellationReads);
+        expect(probe.posts).toHaveLength(0);
+        expect(await f.stored(job.id)).toEqual(saved);
+        expect(
+          await db.outboxEvent.count({
+            where: { jobId: job.id, kind: 'EXECUTION_CONVERSATION_RELEASE' },
+          }),
+        ).toBe(1);
+        if (next) {
+          const nextJob = await f.stored(next);
+          expect(nextJob.conversationKey).toBe(job.conversationKey);
+          expect(nextJob.status).toBe('RUNNING');
+          expect(nextOwner).toBeTruthy();
+          expect(await f.owner(job.conversationKey)).toBe(nextOwner);
+        }
+      },
+    );
+  }
+
+  isolated(
+    `P2-PR-06 R08 analysis timeout during ${window} invalidates its cancellation`,
+    async (f) => {
+      const active = await running(f, analysis);
+      const { execution } = await claimed(f, active.jobId, analysis);
+      expect((await active.gateway.request('start')).status).toBe(200);
+      expect(
+        (await active.gateway.request('view', analysisView())).status,
+      ).toBe(202);
+      const control = await cancel(f, active.jobId);
+      // Unlike code, analysis declines results once cancellation is requested.
+      expect(
+        (await active.gateway.request('callback', reportResult())).status,
+      ).toBe(409);
+      let closed: string[] = [];
+      const probe = cancellationTransport(
+        f,
+        active,
+        analysis,
+        async (stage) => {
+          if (stage === window)
+            closed = await settleOverdueBoundExecutions(
+              f.prisma,
+              new Date(
+                execution.callbackClaim!.expiresAt.getTime() + 5 * 60_000,
+              ),
+            );
+        },
+      );
+      expect((await processExecutionControl(control, probe.deps)).status).toBe(
+        'skipped',
+      );
+      expect(closed).toEqual([active.executionId]);
+      expect(await probe.intent()).toBe('SUPERSEDED');
+      expect(probe.operations).toEqual(cancellationReads);
+      expect(probe.posts).toHaveLength(0);
+      const release = await expectSingleClosure(f, active.jobId, 'TIMED_OUT');
+      await processExecutionControl(release, f.deps);
+      expect(
+        await f.owner((await f.stored(active.jobId)).conversationKey),
+      ).toBeNull();
+      expect(
+        await db.repositoryAnalysis.findUniqueOrThrow({
+          where: { jobId: active.jobId },
+          select: { resultStatus: true, reportEncrypted: true },
+        }),
+      ).toEqual({ resultStatus: 'failed', reportEncrypted: null });
+    },
+  );
+}
+
+for (const changed of ['run-attempt', 'intent'] as const) {
+  isolated(
+    `P2-PR-06 R08 a changed local ${changed} blocks cancellation even while the Job is running`,
+    async (f) => {
+      const active = await running(f, code);
+      const control = await cancel(f, active.jobId);
+      const probe = cancellationTransport(f, active, code, async (stage) => {
+        if (stage !== 'final-read') return;
+        // The provider still reports the original, active attempt. Change
+        // just one local precondition without finishing the Job.
+        if (changed === 'run-attempt') {
+          await db.execution.update({
+            where: { id: active.executionId, externalRunAttempt: 1 },
+            data: { externalRunAttempt: 2 },
+          });
+        } else {
+          await db.executionCancellationRequest.update({
+            where: { executionId: active.executionId, status: 'DISPATCHED' },
+            data: { status: 'FAILED' },
+          });
+        }
+      });
+      expect((await processExecutionControl(control, probe.deps)).status).toBe(
+        'skipped',
+      );
+      expect(probe.operations).toEqual(cancellationReads);
+      expect(probe.posts).toHaveLength(0);
+      expect(await probe.intent()).toBe(
+        changed === 'intent' ? 'FAILED' : 'DISPATCHED',
+      );
+      const { execution } = await claimed(f, active.jobId, code);
+      expect(execution.externalRunId).toBe(BigInt(active.gateway.runId));
+      expect(execution.externalRunAttempt).toBe(
+        changed === 'run-attempt' ? 2 : 1,
+      );
+      expect(
+        await db.outboxEvent.count({
+          where: {
+            jobId: active.jobId,
+            kind: 'EXECUTION_CONVERSATION_RELEASE',
+          },
+        }),
+      ).toBe(0);
+    },
+  );
+}
+
+for (const row of [code, analysis]) {
+  for (const status of [202, 503]) {
+    isolated(
+      `P2-PR-06 Z02 ${row.id} sends one live cancellation even after a ${status} response`,
+      async (f) => {
+        const active = await running(f, row);
+        const control = await cancel(f, active.jobId);
+        const probe = cancellationTransport(
+          f,
+          active,
+          row,
+          async () => {},
+          status,
+        );
+        expect(
+          (await processExecutionControl(control, probe.deps)).status,
+        ).toBe('retry');
+        expect(await probe.intent()).toBe('DISPATCHED');
+        expect(probe.operations).toEqual([...cancellationReads, 'cancel']);
+        expect(
+          (await processExecutionControl(control, probe.deps)).status,
+        ).toBe('retry');
+        expect(probe.operations).toEqual([
+          ...cancellationReads,
+          'cancel',
+          'bound',
+        ]);
+        expect(probe.posts).toEqual([{ job: 'RUNNING', intent: 'DISPATCHED' }]);
+        await claimed(f, active.jobId, row);
+      },
+    );
+  }
+}
+
 isolated(
   'P2-F02/F07 concurrent controls share one provider cancellation after the final read',
   async (f) => {
@@ -1713,6 +2731,725 @@ isolated(
     );
     expect((await f.stored(current.jobId)).status).toBe('CANCELLED');
     expect(calls.cancelRun).toBe(1);
+  },
+);
+
+async function cancellationRecord(executionId: string) {
+  return db.executionCancellationRequest.findUniqueOrThrow({
+    where: { executionId },
+    select: {
+      status: true,
+      attemptCount: true,
+      dispatchPhase: true,
+      dispatchStallCount: true,
+    },
+  });
+}
+
+for (const row of [code, analysis]) {
+  for (const window of ['write-authorization', 'final-read'] as const) {
+    for (const scenario of ['single', 'reentry', 'rerun'] as const) {
+      isolated(
+        `P2-PR-07 V01 ${row.id} ${scenario} during ${window}`,
+        async (f) => {
+          const active = await running(f, row);
+          const control = await cancel(f, active.jobId);
+          const rerun = scenario === 'rerun';
+          let observed:
+            | Awaited<ReturnType<typeof cancellationRecord>>
+            | undefined;
+          let second: string | undefined;
+          const probe = cancellationTransport(f, active, row, async (stage) => {
+            if (stage !== window) return;
+            if (scenario !== 'single')
+              second = (await processExecutionControl(control, probe.deps))
+                .status;
+            observed = await cancellationRecord(active.executionId);
+            if (rerun) probe.rerun();
+          });
+          const result = await processExecutionControl(control, probe.deps);
+          expect(second).toBe(scenario === 'single' ? undefined : 'retry');
+          expect(observed).toEqual({
+            status: 'DISPATCHED',
+            attemptCount: scenario === 'single' ? 0 : 1,
+            dispatchPhase: 'RESERVED',
+            dispatchStallCount: null,
+          });
+          expect(
+            probe.operations.filter((op) => op === 'write-authorization'),
+          ).toHaveLength(1);
+          expect(probe.posts).toHaveLength(rerun ? 0 : 1);
+          if (!rerun) {
+            expect(result.status).toBe('retry');
+            expect(probe.posts).toEqual([
+              { job: 'RUNNING', intent: 'DISPATCHED' },
+            ]);
+            expect(await cancellationRecord(active.executionId)).toMatchObject({
+              status: 'DISPATCHED',
+              dispatchPhase: 'ACKNOWLEDGED',
+              attemptCount: scenario === 'single' ? 1 : 2,
+            });
+            for (let i = 0; i < 5; i++)
+              await processExecutionControl(control, probe.deps);
+            expect(await cancellationRecord(active.executionId)).toMatchObject({
+              status: 'FAILED',
+              attemptCount: 5,
+              dispatchPhase: 'ACKNOWLEDGED',
+            });
+            expect(
+              await db.auditEvent.count({
+                where: {
+                  jobId: active.jobId,
+                  action: 'execution_cancellation_reconciliation_exhausted',
+                },
+              }),
+            ).toBe(1);
+          } else {
+            expect(result.status).toBe('failed');
+            expect(await cancellationRecord(active.executionId)).toMatchObject({
+              status: 'FAILED',
+              dispatchPhase: 'ABORTED',
+              attemptCount: 2,
+            });
+            expect(
+              (await processExecutionControl(control, probe.deps)).status,
+            ).toBe('skipped');
+          }
+          expect(await cancel(f, active.jobId)).toEqual(control);
+          expect(
+            await db.outboxEvent.count({
+              where: { jobId: active.jobId, kind: 'EXECUTION_CANCEL' },
+            }),
+          ).toBe(1);
+          expect(probe.posts).toHaveLength(rerun ? 0 : 1);
+          await claimed(f, active.jobId, row);
+        },
+      );
+    }
+
+    isolated(
+      `P2-PR-07 V02 ${row.id} duplicate queue ID during ${window} cannot take over`,
+      async (f) => {
+        const active = await running(f, row);
+        const control = await cancel(f, active.jobId);
+        let resume!: () => void;
+        const waiting = new Promise<void>((resolve) => {
+          resume = resolve;
+        });
+        let paused = false;
+        const probe = cancellationTransport(f, active, row, async (stage) => {
+          if (stage !== window) return;
+          paused = true;
+          await waiting;
+        });
+        f.deps.router = probe.deps.router;
+        const { controls } = f.startQueues();
+        const id = `execution-control-${control.outboxEventId}`;
+        try {
+          await eventually(() => paused);
+          await controls.add('execution-control', control, { jobId: id });
+          expect(await controls.getActiveCount()).toBe(1);
+          expect(await controls.getWaitingCount()).toBe(0);
+          expect(await cancellationRecord(active.executionId)).toEqual({
+            status: 'DISPATCHED',
+            attemptCount: 0,
+            dispatchPhase: 'RESERVED',
+            dispatchStallCount: 0,
+          });
+          expect(probe.posts).toHaveLength(0);
+        } finally {
+          resume();
+        }
+        await eventually(
+          async () => (await controls.getJob(id))?.isDelayed() ?? false,
+        );
+        expect(probe.posts).toHaveLength(1);
+        expect(await cancellationRecord(active.executionId)).toMatchObject({
+          dispatchPhase: 'ACKNOWLEDGED',
+          dispatchStallCount: 0,
+          attemptCount: 1,
+        });
+        await claimed(f, active.jobId, row);
+      },
+    );
+  }
+}
+
+// Drive the production control path with the two lease generations seen on
+// either side of a stall. The independent V03 fixture also exercises BullMQ
+// expiry with unmodified worker defaults in separate processes.
+function controlLease(stalledCount: number, current = true) {
+  return {
+    queue: 'bull:synthetic-execution-control',
+    stalledCount,
+    isCurrent: async () => current,
+  };
+}
+
+for (const row of [code, analysis]) {
+  for (const oldLeaseLost of [true, false]) {
+    isolated(
+      `P2-PR-07 V03 ${row.id} resumed sender is fenced after takeover, lost lease=${oldLeaseLost}`,
+      async (f) => {
+        const thread = crypto.randomUUID();
+        const active = await running(f, row, thread);
+        const next = await f.submit(
+          code,
+          crypto.randomUUID(),
+          row === analysis,
+          thread,
+        );
+        const control = await cancel(f, active.jobId);
+        const replacement = cancellationTransport(
+          f,
+          active,
+          row,
+          async () => {},
+        );
+        let transferred = false;
+        let second = '';
+        const original = cancellationTransport(
+          f,
+          active,
+          row,
+          async (stage) => {
+            if (stage !== 'final-read') return;
+            transferred = true;
+            second = (
+              await processExecutionControl(control, {
+                ...replacement.deps,
+                controlLease: controlLease(1),
+              })
+            ).status;
+          },
+        );
+        const first = await processExecutionControl(control, {
+          ...original.deps,
+          controlLease: {
+            ...controlLease(0),
+            isCurrent: async () => !(transferred && oldLeaseLost),
+          },
+        });
+        expect([first.status, second]).toEqual(['skipped', 'retry']);
+        expect(original.operations).toEqual(cancellationReads);
+        expect(replacement.operations).toEqual([
+          ...cancellationReads,
+          'cancel',
+        ]);
+        expect(original.posts).toHaveLength(0);
+        expect(replacement.posts).toEqual([
+          { job: 'RUNNING', intent: 'DISPATCHED' },
+        ]);
+        expect(await cancellationRecord(active.executionId)).toEqual({
+          status: 'DISPATCHED',
+          attemptCount: 1,
+          dispatchPhase: 'ACKNOWLEDGED',
+          dispatchStallCount: 1,
+        });
+        await claimed(f, active.jobId, row);
+        active.run.cancelled = true;
+        const resumed = { ...f.deps, controlLease: controlLease(1) };
+        expect((await processExecutionControl(control, resumed)).status).toBe(
+          'completed',
+        );
+        const job = await f.stored(active.jobId);
+        expect([
+          job.status,
+          job.attempts[0]?.status,
+          job.attempts[0]?.execution?.status,
+        ]).toEqual(['CANCELLED', 'CANCELLED', 'CANCELLED']);
+        expect(
+          job.attempts[0]?.execution?.callbackClaim?.usedAt,
+        ).toBeInstanceOf(Date);
+        expect((await cancellationRecord(active.executionId)).status).toBe(
+          'COMPLETED',
+        );
+        const releases = await db.outboxEvent.findMany({
+          where: { jobId: job.id, kind: 'EXECUTION_CONVERSATION_RELEASE' },
+          select: { id: true },
+        });
+        expect(releases).toHaveLength(1);
+        const release = { outboxEventId: releases[0]!.id };
+        await processExecutionControl(release, f.deps);
+        expect(await f.owner(job.conversationKey)).toBeNull();
+        const successor = await f.dispatch(next);
+        expect(successor.status).toBe('dispatched');
+        expect((await processExecutionControl(control, resumed)).status).toBe(
+          'skipped',
+        );
+        await processExecutionControl(release, f.deps);
+        expect(await f.owner(job.conversationKey)).toBe(successor.executionId);
+        expect(await f.stored(job.id)).toEqual(job);
+        expect(replacement.posts).toHaveLength(1);
+        expect(
+          await db.outboxEvent.count({
+            where: { jobId: job.id, kind: 'EXECUTION_CONVERSATION_RELEASE' },
+          }),
+        ).toBe(1);
+      },
+    );
+  }
+
+  for (const response of ['lost', 503, 202] as const) {
+    isolated(
+      `P2-PR-07 ${row.id} a new lease cannot repeat a POST after ${response}`,
+      async (f) => {
+        const active = await running(f, row);
+        const control = await cancel(f, active.jobId);
+        const probe = cancellationTransport(
+          f,
+          active,
+          row,
+          async () => {},
+          response,
+        );
+        await processExecutionControl(control, {
+          ...probe.deps,
+          controlLease: controlLease(0),
+        });
+        expect(probe.posts).toHaveLength(1);
+        for (const n of [1, 2]) {
+          await processExecutionControl(control, {
+            ...probe.deps,
+            controlLease: controlLease(n),
+          });
+        }
+        expect(probe.posts).toHaveLength(1);
+        expect(
+          probe.operations.filter((op) => op === 'write-authorization'),
+        ).toHaveLength(1);
+        expect(await cancellationRecord(active.executionId)).toMatchObject({
+          dispatchPhase: response === 202 ? 'ACKNOWLEDGED' : 'SEND_STARTED',
+          dispatchStallCount: 0,
+        });
+        await claimed(f, active.jobId, row);
+      },
+    );
+  }
+}
+
+for (const row of [code, analysis]) {
+  isolated(
+    `P2-PR-07 ${row.id} a legacy DISPATCHED row is never proof of non-delivery`,
+    async (f) => {
+      const active = await running(f, row);
+      const control = await cancel(f, active.jobId);
+      const legacy = await db.executionCancellationRequest.update({
+        where: { executionId: active.executionId },
+        data: { status: 'DISPATCHED' },
+        select: { id: true },
+      });
+      expect(
+        await recordExecutionCancellationAttempt(db, {
+          cancellationRequestId: legacy.id,
+          executionId: active.executionId,
+          status: 'REQUESTED',
+        }),
+      ).toBe(false);
+      const probe = cancellationTransport(f, active, row, async () => {});
+      expect(
+        (
+          await processExecutionControl(control, {
+            ...probe.deps,
+            controlLease: controlLease(1),
+          })
+        ).status,
+      ).toBe('retry');
+      expect(probe.operations).toEqual(['bound']);
+      expect(probe.posts).toHaveLength(0);
+      expect(await cancellationRecord(active.executionId)).toEqual({
+        status: 'DISPATCHED',
+        attemptCount: 1,
+        dispatchPhase: null,
+        dispatchStallCount: null,
+      });
+      await claimed(f, active.jobId, row);
+    },
+  );
+
+  isolated(
+    `P2-PR-07 ${row.id} no transfer to an expired lease, another queue or a different binding`,
+    async (f) => {
+      const active = await running(f, row);
+      const control = await cancel(f, active.jobId);
+      let current = true;
+      const probe = cancellationTransport(f, active, row, async (stage) => {
+        if (stage === 'final-read') current = false;
+      });
+      expect(
+        (
+          await processExecutionControl(control, {
+            ...probe.deps,
+            controlLease: {
+              ...controlLease(0),
+              isCurrent: async () => current,
+            },
+          })
+        ).status,
+      ).toBe('skipped');
+      expect(probe.operations).toEqual(cancellationReads);
+      expect(probe.posts).toHaveLength(0);
+      const replacement = cancellationTransport(f, active, row, async () => {});
+      for (const lease of [
+        controlLease(0),
+        { ...controlLease(1), queue: 'bull:other-control' },
+        controlLease(1, false),
+      ]) {
+        await processExecutionControl(control, {
+          ...replacement.deps,
+          controlLease: lease,
+        });
+      }
+      // The new local and remote attempts agree with one another, but
+      // neither is the one for which the original write was reserved.
+      await db.execution.update({
+        where: { id: active.executionId },
+        data: { externalRunAttempt: 2 },
+      });
+      replacement.rerun();
+      await processExecutionControl(control, {
+        ...replacement.deps,
+        controlLease: controlLease(1),
+      });
+      expect(replacement.posts).toHaveLength(0);
+      // Only a live reader on the original queue and binding may observe.
+      expect(replacement.operations).toEqual(['bound']);
+      expect(await cancellationRecord(active.executionId)).toMatchObject({
+        status: 'DISPATCHED',
+        attemptCount: 1,
+        dispatchPhase: 'RESERVED',
+        dispatchStallCount: 0,
+      });
+      await claimed(f, active.jobId, row);
+    },
+  );
+
+  isolated(
+    `P2-PR-07 ${row.id} receipt pending during takeover permits only reads`,
+    async (f) => {
+      const active = await running(f, row);
+      const control = await cancel(f, active.jobId);
+      const replacement = cancellationTransport(f, active, row, async () => {});
+      let atSend: Awaited<ReturnType<typeof cancellationRecord>> | undefined;
+      const original = cancellationTransport(
+        f,
+        active,
+        row,
+        async () => {},
+        202,
+        async () => {
+          atSend = await cancellationRecord(active.executionId);
+          await processExecutionControl(control, {
+            ...replacement.deps,
+            controlLease: controlLease(1),
+          });
+        },
+      );
+      await processExecutionControl(control, {
+        ...original.deps,
+        controlLease: controlLease(0),
+      });
+      expect(atSend).toMatchObject({
+        status: 'DISPATCHED',
+        dispatchPhase: 'SEND_STARTED',
+      });
+      expect(original.posts).toHaveLength(1);
+      expect(replacement.operations).toEqual(['bound']);
+      expect(replacement.posts).toHaveLength(0);
+      expect(await cancellationRecord(active.executionId)).toEqual({
+        status: 'DISPATCHED',
+        attemptCount: 2,
+        dispatchPhase: 'ACKNOWLEDGED',
+        dispatchStallCount: 0,
+      });
+      await claimed(f, active.jobId, row);
+    },
+  );
+}
+
+isolated(
+  'P2-PR-07 read-only reentry cannot exhaust an active reservation before its first send',
+  async (f) => {
+    const active = await running(f, code);
+    const control = await cancel(f, active.jobId);
+    const readers: string[] = [];
+    const probe = cancellationTransport(f, active, code, async (stage) => {
+      if (stage !== 'final-read') return;
+      for (let i = 0; i < 6; i++) {
+        readers.push(
+          (await processExecutionControl(control, probe.deps)).status,
+        );
+      }
+    });
+    const result = await processExecutionControl(control, probe.deps);
+    expect(readers).toEqual([
+      'retry',
+      'retry',
+      'retry',
+      'retry',
+      'skipped',
+      'skipped',
+    ]);
+    expect(probe.posts).toHaveLength(1);
+    expect(result.status).toBe('failed');
+    expect(await cancellationRecord(active.executionId)).toMatchObject({
+      status: 'FAILED',
+      attemptCount: 5,
+      dispatchPhase: 'ACKNOWLEDGED',
+    });
+    expect(
+      await db.auditEvent.count({
+        where: {
+          jobId: active.jobId,
+          action: 'execution_cancellation_reconciliation_exhausted',
+        },
+      }),
+    ).toBe(1);
+    await claimed(f, active.jobId, code);
+  },
+);
+
+for (const row of [code, analysis]) {
+  for (const failure of ['denied', 'rerun', 'stale-denial'] as const) {
+    isolated(
+      `P2-PR-07 V03 ${row.id} enforces write and ownership checks after takeover: ${failure}`,
+      async (f) => {
+        const active = await running(f, row);
+        const control = await cancel(f, active.jobId);
+        const replacement = cancellationTransport(
+          f,
+          active,
+          row,
+          async (stage) => {
+            if (stage === 'write-authorization' && failure === 'denied')
+              replacement.denyWrite();
+            if (stage === 'final-read' && failure === 'rerun')
+              replacement.rerun();
+          },
+        );
+        let second = '';
+        const original = cancellationTransport(
+          f,
+          active,
+          row,
+          async (stage) => {
+            if (stage !== 'write-authorization') return;
+            second = (
+              await processExecutionControl(control, {
+                ...replacement.deps,
+                controlLease: controlLease(1),
+              })
+            ).status;
+            // Even when the old consumer believes its lease is still current,
+            // a delayed rejection must not fail the replacement's request.
+            if (failure === 'stale-denial') original.denyWrite();
+          },
+        );
+        const first = await processExecutionControl(control, {
+          ...original.deps,
+          controlLease: controlLease(0),
+        });
+        const sent = failure === 'stale-denial';
+        expect([first.status, second]).toEqual([
+          'skipped',
+          sent ? 'retry' : 'failed',
+        ]);
+        expect(original.posts).toHaveLength(0);
+        expect(replacement.operations).toEqual(
+          failure === 'denied'
+            ? cancellationReads.slice(0, 3)
+            : sent
+              ? [...cancellationReads, 'cancel']
+              : cancellationReads,
+        );
+        expect(await cancellationRecord(active.executionId)).toEqual({
+          status: sent ? 'DISPATCHED' : 'FAILED',
+          attemptCount: 1,
+          dispatchPhase: sent ? 'ACKNOWLEDGED' : 'ABORTED',
+          dispatchStallCount: 1,
+        });
+        await processExecutionControl(control, {
+          ...replacement.deps,
+          controlLease: controlLease(2),
+        });
+        expect(replacement.posts).toHaveLength(sent ? 1 : 0);
+        await claimed(f, active.jobId, row);
+      },
+    );
+  }
+}
+
+isolated(
+  'P2-PR-07 exhaustion while a POST is in flight is committed and audited only once',
+  async (f) => {
+    const active = await running(f, code);
+    const control = await cancel(f, active.jobId);
+    const reader = cancellationTransport(f, active, code, async () => {});
+    const results: string[] = [];
+    const sender = cancellationTransport(
+      f,
+      active,
+      code,
+      async () => {},
+      202,
+      async () => {
+        for (let i = 0; i < 6; i++) {
+          results.push(
+            (
+              await processExecutionControl(control, {
+                ...reader.deps,
+                controlLease: controlLease(1),
+              })
+            ).status,
+          );
+        }
+      },
+    );
+    const first = await processExecutionControl(control, {
+      ...sender.deps,
+      controlLease: controlLease(0),
+    });
+    expect(first.status).toBe('skipped');
+    expect(results).toEqual([
+      'retry',
+      'retry',
+      'retry',
+      'retry',
+      'failed',
+      'skipped',
+    ]);
+    expect(sender.posts).toHaveLength(1);
+    expect(reader.posts).toHaveLength(0);
+    expect(await cancellationRecord(active.executionId)).toEqual({
+      status: 'FAILED',
+      attemptCount: 5,
+      dispatchPhase: 'SEND_STARTED',
+      dispatchStallCount: 0,
+    });
+    expect(
+      await db.auditEvent.count({
+        where: {
+          jobId: active.jobId,
+          action: 'execution_cancellation_reconciliation_exhausted',
+        },
+      }),
+    ).toBe(1);
+    await claimed(f, active.jobId, code);
+  },
+);
+
+for (const row of [code, analysis]) {
+  isolated(
+    `P2-PR-07 ${row.id} a committed send boundary is final even without a receipt or POST`,
+    async (f) => {
+      const active = await running(f, row);
+      const control = await cancel(f, active.jobId);
+      const original = await getExecutionCancellationControl(
+        f.prisma,
+        control.outboxEventId,
+      );
+      if (!original) throw new Error('Missing original cancellation');
+      const lease = controlLease(0);
+      const reserved = await claimExecutionCancellationDispatch(
+        f.prisma,
+        original,
+        new Date(),
+        lease,
+      );
+      if (!reserved) throw new Error('Missing cancellation reservation');
+      expect(
+        await confirmExecutionCancellationDispatch(
+          f.prisma,
+          reserved,
+          controlLease(1),
+        ),
+      ).toBe(false);
+      expect(
+        await confirmExecutionCancellationDispatch(f.prisma, reserved, lease),
+      ).toBe(true);
+      expect(
+        await confirmExecutionCancellationDispatch(f.prisma, reserved, lease),
+      ).toBe(false);
+      // Simulate a process exit after commit. There is no transport receipt
+      // from which a future worker could infer whether GitHub got the POST.
+      const probe = cancellationTransport(f, active, row, async () => {});
+      expect(
+        (
+          await processExecutionControl(control, {
+            ...probe.deps,
+            controlLease: controlLease(1),
+          })
+        ).status,
+      ).toBe('retry');
+      expect(probe.operations).toEqual(['bound']);
+      expect(probe.posts).toHaveLength(0);
+      expect(await cancellationRecord(active.executionId)).toEqual({
+        status: 'DISPATCHED',
+        attemptCount: 1,
+        dispatchPhase: 'SEND_STARTED',
+        dispatchStallCount: 0,
+      });
+      await claimed(f, active.jobId, row);
+    },
+  );
+}
+
+isolated(
+  'P2-PR-07 the migration rejects partial or inconsistent reservation evidence',
+  async (f) => {
+    const active = await running(f, code);
+    await cancel(f, active.jobId);
+    const where = { executionId: active.executionId };
+    const before = await db.executionCancellationRequest.findUniqueOrThrow({
+      where,
+      select: {
+        status: true,
+        dispatchPhase: true,
+        dispatchBindingHash: true,
+        dispatchStallCount: true,
+      },
+    });
+    expect(before).toEqual({
+      status: 'REQUESTED',
+      dispatchPhase: null,
+      dispatchBindingHash: null,
+      dispatchStallCount: null,
+    });
+    const proof = {
+      dispatchPhase: 'RESERVED',
+      dispatchBindingHash: 'a'.repeat(64),
+    } as const;
+    for (const data of [
+      proof,
+      { status: 'DISPATCHED', dispatchPhase: 'RESERVED' },
+      { status: 'DISPATCHED', dispatchStallCount: 0 },
+      { status: 'DISPATCHED', ...proof, dispatchBindingHash: 'invalid' },
+      { status: 'DISPATCHED', ...proof, dispatchStallCount: -1 },
+    ] as const) {
+      let rejectedByCheck = false;
+      try {
+        await db.executionCancellationRequest.update({ where, data });
+      } catch (error) {
+        rejectedByCheck =
+          error instanceof Error &&
+          error.message.includes(
+            'ExecutionCancellationRequest_dispatch_proof_check',
+          );
+      }
+      expect(rejectedByCheck).toBe(true);
+    }
+    expect(
+      await db.executionCancellationRequest.findUniqueOrThrow({
+        where,
+        select: {
+          status: true,
+          dispatchPhase: true,
+          dispatchBindingHash: true,
+          dispatchStallCount: true,
+        },
+      }),
+    ).toEqual(before);
+    await claimed(f, active.jobId, code);
   },
 );
 

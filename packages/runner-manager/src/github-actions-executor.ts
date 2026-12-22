@@ -209,7 +209,7 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
     request: GitHubActionsExecutionRequest,
   ): Promise<ExecutorExecutionStatus> {
     const parsedRequest = githubActionsExecutionRequestSchema.parse(request);
-    const workflowRun = await this.readBoundRun(parsedRequest);
+    const workflowRun = await this.readBoundRun(parsedRequest, 'status');
     return {
       executionRef: executionRef(
         this.#configuration.repository,
@@ -224,12 +224,13 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
   async cancel(
     request: GitHubActionsExecutionRequest,
     beforeCancelRun?: () => Promise<boolean>,
+    assertCanSend?: () => Promise<void>,
   ): Promise<ExecutorExecutionStatus> {
     // GitHub cancellation targets the whole Run, including any newer attempt.
     if (questionRunAttempt(this.capabilityId)) return this.getStatus(request);
 
     const parsedRequest = githubActionsExecutionRequestSchema.parse(request);
-    const workflowRun = await this.readBoundRun(parsedRequest);
+    const workflowRun = await this.readBoundRun(parsedRequest, 'cancel');
     const state = executionStateForWorkflowRun(workflowRun, this.capabilityId);
     if (
       !workflowRun ||
@@ -247,10 +248,22 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
       };
     }
 
-    await this.controller.cancelRun({
-      repository: this.#configuration.repository,
-      runId: workflowRun.id,
-    });
+    if (parsedRequest.externalRunAttempt === undefined)
+      throw new Error('GitHub workflow run identity mismatch');
+    await this.controller.cancelRun(
+      {
+        repository: this.#configuration.repository,
+        runId: workflowRun.id,
+      },
+      {
+        runAttempt: parsedRequest.externalRunAttempt,
+        displayTitle: expectedRunTitle(
+          this.capabilityId,
+          parsedRequest.executionId,
+        ),
+      },
+      assertCanSend,
+    );
     return {
       executionRef: executionRef(
         this.#configuration.repository,
@@ -264,21 +277,30 @@ export class GitHubActionsExecutor implements ExecutorAdapter {
 
   private async readBoundRun(
     request: GitHubActionsExecutionRequest,
+    operation: 'status' | 'cancel',
   ): Promise<GitHubWorkflowRun | null> {
     if (request.externalRunId === undefined) return null;
     const runId = toGitHubRunId(request.externalRunId);
-    const runAttempt = questionRunAttempt(this.capabilityId);
+    const runAttempt =
+      questionRunAttempt(this.capabilityId) ?? request.externalRunAttempt;
+    if (
+      runAttempt === undefined ||
+      (request.externalRunAttempt !== undefined &&
+        request.externalRunAttempt !== runAttempt)
+    )
+      throw new Error('GitHub workflow run identity mismatch');
+    // A read can target the persisted attempt even after a rerun. The
+    // cancellation endpoint acts on the entire Run, so confirm its latest
+    // attempt is still the one we own before claiming the side effect.
     const run = await this.controller.getRun({
       repository: this.#configuration.repository,
       runId,
-      ...(runAttempt ? { runAttempt } : {}),
+      ...(operation === 'status' ? { runAttempt } : {}),
     });
     if (
       !run ||
       run.id !== runId ||
-      (runAttempt !== undefined && run.runAttempt !== runAttempt) ||
-      (request.externalRunAttempt !== undefined &&
-        run.runAttempt !== request.externalRunAttempt) ||
+      run.runAttempt !== runAttempt ||
       run.displayTitle !==
         expectedRunTitle(this.capabilityId, request.executionId)
     ) {

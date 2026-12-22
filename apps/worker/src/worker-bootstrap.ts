@@ -445,6 +445,12 @@ export function startWorkerRuntime(
   };
   const controller = createGitHubAppWorkflowController(githubAppCredentials);
   const codexOptions = { fetch: createCodexActionsFetch() };
+  // Bound token acquisition and both control reads. A stalled lookup must not
+  // block reconciliation of other runs. Keep the original dispatch policy.
+  const remoteController = {
+    ...createGitHubAppWorkflowController(githubAppCredentials, codexOptions),
+    dispatch: controller.dispatch,
+  };
   const router = createWorkerExecutionRouter(
     {
       repository: configuration.DEEPAUTO_GITHUB_REPOSITORY,
@@ -453,7 +459,7 @@ export function startWorkerRuntime(
     (profile) =>
       profile.repositorySource === 'fixed-codex'
         ? createGitHubAppWorkflowController(githubAppCredentials, codexOptions)
-        : controller,
+        : remoteController,
   );
   const workerId =
     dependencies.workerId ??

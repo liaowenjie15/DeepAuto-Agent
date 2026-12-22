@@ -109,8 +109,9 @@ function boundProfile(binding: ExecutionBinding): ExecutionProfile | null {
     (profile.repositorySource === 'fixed-codex' &&
       repositoryId !== codexSmokeRepositoryId) ||
     (profile.runAttempt === 1 && externalRunAttempt !== 1) ||
-    (externalRunAttempt !== null &&
-      (!Number.isSafeInteger(externalRunAttempt) || externalRunAttempt <= 0)) ||
+    externalRunAttempt === null ||
+    !Number.isSafeInteger(externalRunAttempt) ||
+    externalRunAttempt <= 0 ||
     (source === 'FEISHU' && invocation.anchor !== 'MESSAGE') ||
     (source !== 'FEISHU' && larkMessage) ||
     (profile.identity !== 'REPOSITORY_ANALYSIS' && repositoryAnalysis) ||

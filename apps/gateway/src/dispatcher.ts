@@ -14,6 +14,8 @@ import {
   createOrGetPrReviewExecution,
   type ExecutionControlResult,
   findPrReviewDelivery,
+  GitHubCommentIdentityConflict,
+  isGitHubCommentAuthorId,
   type PrismaClient,
 } from '@deepauto/db';
 import type {
@@ -70,15 +72,17 @@ export async function dispatchInboundInvocation(
 ): Promise<DispatchResult> {
   if (!invocation) return { status: 'ignored' };
 
+  const githubCommentAuthorId =
+    invocation.source === 'github' ? invocation.providerActorId : undefined;
   const capability = resolveExecutionCapability(defaultExecutionCapabilityId);
   validateExecutionCapabilityRegistry([capability]);
   if (
     !allowsExecutionCapabilitySource(capability, invocation.source) ||
     !invocation.repositoryId ||
     (invocation.source === 'github' &&
-      (invocation.anchor === 'pull-request' ||
-        invocation.anchor === 'comment') &&
-      !admission)
+      (!isGitHubCommentAuthorId(githubCommentAuthorId) ||
+        invocation.anchor === 'message' ||
+        !admission))
   ) {
     return { status: 'unauthorized' };
   }
@@ -140,21 +144,28 @@ export async function dispatchInboundInvocation(
     }
   }
 
-  const created = await createOrGetInvocationJob(prisma, {
-    ...authorized,
-    receivedAt: new Date(authorized.receivedAt),
-    idempotencyKey: invocation.idempotencyKey,
-    repositoryId: invocation.repositoryId,
-    capabilitySnapshot: createAdmittedSnapshot(
-      defaultExecutionCapabilityId,
-      invocation.source,
-    ),
-  });
-  return {
-    status: 'accepted',
-    jobId: created.job.id,
-    created: created.created,
-  };
+  try {
+    const created = await createOrGetInvocationJob(prisma, {
+      ...authorized,
+      githubCommentAuthorId,
+      receivedAt: new Date(authorized.receivedAt),
+      idempotencyKey: invocation.idempotencyKey,
+      repositoryId: invocation.repositoryId,
+      capabilitySnapshot: createAdmittedSnapshot(
+        defaultExecutionCapabilityId,
+        invocation.source,
+      ),
+    });
+    return {
+      status: 'accepted',
+      jobId: created.job.id,
+      created: created.created,
+    };
+  } catch (error) {
+    if (error instanceof GitHubCommentIdentityConflict)
+      return { status: 'unauthorized' };
+    throw error;
+  }
 }
 
 export async function dispatchExecutionControl(

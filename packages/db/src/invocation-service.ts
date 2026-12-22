@@ -9,6 +9,7 @@ import {
   isFeishuCodexCapability,
   resolveQueuedExecution,
 } from '@deepauto/contracts';
+import { lockGitHubCommentAuthority } from './authorization';
 import type {
   Invocation,
   Prisma,
@@ -19,6 +20,7 @@ export type CreateInvocationJobInput = {
   source: 'feishu' | 'github' | 'internal';
   workspaceId: string;
   actorId: string;
+  githubCommentAuthorId?: string;
   conversationKey: string;
   anchor: 'message' | 'issue' | 'pull-request' | 'comment';
   instruction: string;
@@ -39,6 +41,12 @@ export type InvocationJob = {
   };
   created: boolean;
 };
+
+export class GitHubCommentIdentityConflict extends Error {
+  constructor() {
+    super('GITHUB_COMMENT_IDENTITY_CONFLICT');
+  }
+}
 
 const sourceMap = {
   feishu: 'FEISHU',
@@ -124,8 +132,18 @@ export async function createOrGetInvocationJob(
       plan.profile.id !== codexSmokeCapabilityId)
   )
     throw new Error('Invalid invocation capability');
+  const githubCommentAuthorId =
+    input.source === 'github' ? input.githubCommentAuthorId : null;
+  if (input.source !== 'github' && input.githubCommentAuthorId !== undefined)
+    throw new GitHubCommentIdentityConflict();
   try {
     const invocation = await prisma.$transaction(async (transaction) => {
+      if (
+        input.source === 'github' &&
+        (input.anchor === 'message' ||
+          !(await lockGitHubCommentAuthority(transaction, input)))
+      )
+        throw new GitHubCommentIdentityConflict();
       if (input.source === 'internal') {
         const repository = await transaction.workspaceRepository.findFirst({
           where: {
@@ -144,6 +162,7 @@ export async function createOrGetInvocationJob(
           source: sourceMap[input.source],
           workspaceId: input.workspaceId,
           actorId: input.actorId,
+          githubCommentAuthorId,
           conversationKey: input.conversationKey,
           anchor: anchorMap[input.anchor],
           instruction: input.instruction,
@@ -185,6 +204,7 @@ export async function createOrGetInvocationJob(
       stored.source === sourceMap[input.source] &&
       stored.workspaceId === input.workspaceId &&
       stored.actorId === input.actorId &&
+      stored.githubCommentAuthorId === githubCommentAuthorId &&
       stored.anchor === anchorMap[input.anchor] &&
       stored.repositoryId === (input.repositoryId ?? null) &&
       stored.conversationKey === input.conversationKey &&
@@ -203,6 +223,8 @@ export async function createOrGetInvocationJob(
     if (invocation?.job && sameScope(invocation, invocation.job)) {
       return { invocation, job: invocation.job, created: false };
     }
+    if (invocation && input.source === 'github')
+      throw new GitHubCommentIdentityConflict();
     if (invocation || input.source === 'internal')
       throw new Error('INVOCATION_SCOPE_CONFLICT');
 
@@ -214,6 +236,8 @@ export async function createOrGetInvocationJob(
     if (job && sameScope(job.invocation, job)) {
       return { invocation: job.invocation, job, created: false };
     }
+    if (job && input.source === 'github')
+      throw new GitHubCommentIdentityConflict();
     if (job) throw new Error('INVOCATION_SCOPE_CONFLICT');
     throw error;
   }

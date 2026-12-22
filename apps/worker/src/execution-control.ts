@@ -1,14 +1,17 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
+  type CancellationQueuePosition,
+  cancellationDispatchMode,
   claimExecutionCancellationDispatch,
+  confirmExecutionCancellationDispatch,
   type ExecutionBinding,
+  type ExecutionCancellationControl,
   ExecutionStatus,
   failExecutionCancellation,
   getExecutionCancellationControl,
   getExecutionConversationReleaseControl,
   type PrismaClient,
-  recordExecutionCancellationAttempt,
-  recordExecutionCancellationReconciliationFailure,
+  recordCancellationObservation,
   recordExternalExecutionTerminalStatus,
 } from '@deepauto/db';
 import { isRetryableGitHubRequestError } from '@deepauto/github';
@@ -19,6 +22,8 @@ import type { ExecutionRouter } from './execution-router';
 
 const defaultMaximumReconciliationAttempts = 5;
 
+class CancellationSuperseded extends Error {}
+
 export type ExecutionCancellationControlInput = {
   outboxEventId: string;
   maximumReconciliationAttempts?: number;
@@ -28,6 +33,9 @@ export type ExecutionCancellationControlDependencies = {
   prisma: PrismaClient;
   redis: IORedis;
   router: Pick<ExecutionRouter, 'forControl'>;
+  controlLease?: CancellationQueuePosition & {
+    isCurrent: () => Promise<boolean>;
+  };
   now?: () => Date;
 };
 
@@ -98,68 +106,80 @@ async function processExecutionConversationReleaseControl(
   }
 }
 
-async function failAfterExhaustedReconciliation(
-  cancellationRequestId: string,
-  executionId: string,
+async function recordObservation(
+  control: ExecutionCancellationControl,
+  current: ExecutorExecutionStatus | undefined,
+  maximumReconciliationAttempts: number,
   dependencies: ExecutionCancellationControlDependencies,
   now: Date,
+  options: {
+    outcome?: 'ACKNOWLEDGED' | 'SEND_STARTED' | 'ABORTED';
+    error?:
+      | 'GITHUB_CONTROL_TEMPORARILY_UNAVAILABLE'
+      | 'GITHUB_CONTROL_REJECTED';
+  } = {},
 ): Promise<ExecutionCancellationControlResult> {
-  await recordExecutionCancellationReconciliationFailure(dependencies.prisma, {
-    cancellationRequestId,
-    executionId,
-    reason:
-      'GitHub Actions cancellation reconciliation exceeded its attempt limit',
+  const terminal =
+    !options.error && current
+      ? terminalStatusForExecutorState(current.state)
+      : undefined;
+  const result = await recordCancellationObservation(dependencies.prisma, {
+    cancellationRequestId: control.cancellationRequestId,
+    executionId: control.executionId,
+    expected: control,
+    status: control.status,
+    externalRunId: current?.externalRunId,
+    externalUrl: current?.externalUrl,
+    lastError: options.error ?? null,
+    outcome: options.outcome,
+    rejected: options.error === 'GITHUB_CONTROL_REJECTED',
+    maximumReconciliationAttempts: terminal
+      ? undefined
+      : maximumReconciliationAttempts,
     now,
   });
-  return { status: 'failed' };
+  if (result !== 'recorded') return { status: result };
+  if (terminal)
+    return finalizeExternalTerminalState(
+      control.binding,
+      terminal,
+      dependencies,
+      now,
+    );
+  return { status: 'retry' };
 }
 
 async function handleExecutionControlError(
-  control: NonNullable<
-    Awaited<ReturnType<typeof getExecutionCancellationControl>>
-  >,
+  control: ExecutionCancellationControl,
   current: ExecutorExecutionStatus | undefined,
   error: unknown,
   maximumReconciliationAttempts: number,
   dependencies: ExecutionCancellationControlDependencies,
   now: Date,
+  ownsDispatch = false,
 ): Promise<ExecutionCancellationControlResult> {
-  const reason = isRetryableGitHubRequestError(error)
-    ? 'GITHUB_CONTROL_TEMPORARILY_UNAVAILABLE'
-    : 'GITHUB_CONTROL_REJECTED';
-  const recorded = await recordExecutionCancellationAttempt(
-    dependencies.prisma,
+  if (
+    dependencies.controlLease &&
+    !(await dependencies.controlLease.isCurrent())
+  )
+    return { status: 'skipped' };
+  return recordObservation(
+    control,
+    current,
+    maximumReconciliationAttempts,
+    dependencies,
+    now,
     {
-      cancellationRequestId: control.cancellationRequestId,
-      executionId: control.executionId,
-      expected: control,
-      status: control.status,
-      externalRunId: current?.externalRunId,
-      externalUrl: current?.externalUrl,
-      lastError: reason,
-      now,
+      error: isRetryableGitHubRequestError(error)
+        ? 'GITHUB_CONTROL_TEMPORARILY_UNAVAILABLE'
+        : 'GITHUB_CONTROL_REJECTED',
+      outcome: ownsDispatch
+        ? control.dispatchPhase === 'SEND_STARTED'
+          ? 'SEND_STARTED'
+          : 'ABORTED'
+        : undefined,
     },
   );
-  if (!recorded) return { status: 'skipped' };
-
-  if (!isRetryableGitHubRequestError(error)) {
-    await failExecutionCancellation(dependencies.prisma, {
-      cancellationRequestId: control.cancellationRequestId,
-      executionId: control.executionId,
-      reason,
-      now,
-    });
-    return { status: 'failed' };
-  }
-  if (control.attemptCount + 1 >= maximumReconciliationAttempts) {
-    return failAfterExhaustedReconciliation(
-      control.cancellationRequestId,
-      control.executionId,
-      dependencies,
-      now,
-    );
-  }
-  return { status: 'retry' };
 }
 
 export async function processExecutionCancellationControl(
@@ -182,15 +202,22 @@ export async function processExecutionCancellationControl(
   // No Run is discoverable from an outbox ID. The cancellation intent blocks
   // bootstrap, and the independent unclaimed-execution sweep owns expiry.
   if (control.externalRunId === null) return { status: 'skipped' };
+  const { controlLease } = dependencies;
+  const mode = cancellationDispatchMode(control, controlLease);
+  if (mode === 'skip' || (controlLease && !(await controlLease.isCurrent())))
+    return { status: 'skipped' };
+  const observingReservation =
+    control.dispatchPhase === 'RESERVED' && mode === 'observe';
   const route = dependencies.router.forControl(control.binding);
   if (!route) {
-    await failExecutionCancellation(dependencies.prisma, {
-      cancellationRequestId: control.cancellationRequestId,
-      executionId: control.executionId,
-      reason: 'INVALID_EXECUTION_BINDING',
+    if (observingReservation) return { status: 'skipped' };
+    const failed = await failExecutionCancellation(
+      dependencies.prisma,
+      control,
+      'INVALID_EXECUTION_BINDING',
       now,
-    });
-    return { status: 'failed' };
+    );
+    return { status: failed ? 'failed' : 'skipped' };
   }
   const request = {
     executionId: control.executionId,
@@ -203,6 +230,8 @@ export async function processExecutionCancellationControl(
     if (current.externalRunId !== control.externalRunId)
       throw new Error('INVALID_RUN_IDENTITY');
   } catch (error) {
+    // A duplicate reader cannot fail the sender's in-flight reservation.
+    if (observingReservation) return { status: 'skipped' };
     return handleExecutionControlError(
       control,
       undefined,
@@ -213,57 +242,25 @@ export async function processExecutionCancellationControl(
     );
   }
 
-  const terminalStatus = terminalStatusForExecutorState(current.state);
-  if (terminalStatus) {
-    const recorded = await recordExecutionCancellationAttempt(
-      dependencies.prisma,
-      {
-        cancellationRequestId: control.cancellationRequestId,
-        executionId: control.executionId,
-        expected: control,
-        status: control.status,
-        externalRunId: current.externalRunId,
-        externalUrl: current.externalUrl,
-        lastError: null,
-        now,
-      },
-    );
-    if (!recorded) return { status: 'skipped' };
-    return finalizeExternalTerminalState(
-      control.binding,
-      terminalStatus,
+  if (
+    mode === 'observe' ||
+    (current.state !== 'queued' && current.state !== 'running')
+  ) {
+    // Leave the last slot to the active sender. An observer must not exhaust
+    // a live intent while the sender is waiting for authorization.
+    if (
+      observingReservation &&
+      !terminalStatusForExecutorState(current.state) &&
+      control.attemptCount + 1 >= maximumReconciliationAttempts
+    )
+      return { status: 'skipped' };
+    return recordObservation(
+      control,
+      current,
+      maximumReconciliationAttempts,
       dependencies,
       now,
     );
-  }
-
-  if (
-    control.status === 'DISPATCHED' ||
-    (current.state !== 'queued' && current.state !== 'running')
-  ) {
-    const recorded = await recordExecutionCancellationAttempt(
-      dependencies.prisma,
-      {
-        cancellationRequestId: control.cancellationRequestId,
-        executionId: control.executionId,
-        expected: control,
-        status: control.status,
-        externalRunId: current.externalRunId,
-        externalUrl: current.externalUrl,
-        lastError: null,
-        now,
-      },
-    );
-    if (!recorded) return { status: 'skipped' };
-    if (control.attemptCount + 1 >= maximumReconciliationAttempts) {
-      return failAfterExhaustedReconciliation(
-        control.cancellationRequestId,
-        control.executionId,
-        dependencies,
-        now,
-      );
-    }
-    return { status: 'retry' };
   }
 
   // A callback or a competing consumer may have settled this Attempt during
@@ -274,37 +271,63 @@ export async function processExecutionCancellationControl(
   );
   if (
     !active ||
-    active.status !== 'REQUESTED' ||
-    active.attemptCount !== control.attemptCount ||
+    active.status !== control.status ||
+    cancellationDispatchMode(active, controlLease) !== mode ||
+    (mode === 'claim' && active.attemptCount !== control.attemptCount) ||
     active.cancellationRequestId !== control.cancellationRequestId ||
+    active.requestedByActorId !== control.requestedByActorId ||
     !isDeepStrictEqual(active.binding, control.binding)
   )
     return { status: 'skipped' };
 
-  // The adapter rechecks the Run before it can cancel. Claim the side effect
-  // after that last read, with no transaction held during either HTTP call.
-  const expected = { ...control };
-  let claiming = false;
-  let superseded = false;
+  // Reserve a single sender after the adapter checks the latest Run. The
+  // controller must revalidate the reservation after write authorization
+  // and its own remote read, immediately before it sends the cancellation.
+  let expected = control;
+  let ownsDispatch = false;
+  let checkingOwnership = false;
   let cancellation: ExecutorExecutionStatus;
   try {
-    cancellation = await route.executor.cancel(request, async () => {
-      claiming = true;
-      const claimed = await claimExecutionCancellationDispatch(
-        dependencies.prisma,
-        control,
-        now,
-      );
-      claiming = false;
-      if (claimed) expected.status = 'DISPATCHED';
-      else superseded = true;
-      return claimed;
-    });
-    if (superseded) return { status: 'skipped' };
+    cancellation = await route.executor.cancel(
+      request,
+      async () => {
+        checkingOwnership = true;
+        if (controlLease && !(await controlLease.isCurrent()))
+          throw new CancellationSuperseded();
+        const claimed = await claimExecutionCancellationDispatch(
+          dependencies.prisma,
+          control,
+          now,
+          controlLease,
+        );
+        checkingOwnership = false;
+        if (!claimed) throw new CancellationSuperseded();
+        expected = claimed;
+        ownsDispatch = true;
+        return true;
+      },
+      async () => {
+        checkingOwnership = true;
+        if (
+          !ownsDispatch ||
+          (controlLease && !(await controlLease.isCurrent()))
+        )
+          throw new CancellationSuperseded();
+        const active = await confirmExecutionCancellationDispatch(
+          dependencies.prisma,
+          expected,
+          controlLease,
+        );
+        checkingOwnership = false;
+        if (!active) throw new CancellationSuperseded();
+        expected = { ...expected, dispatchPhase: 'SEND_STARTED' };
+      },
+    );
     if (cancellation.externalRunId !== control.externalRunId)
       throw new Error('INVALID_RUN_IDENTITY');
   } catch (error) {
-    if (claiming) throw error;
+    if (error instanceof CancellationSuperseded) return { status: 'skipped' };
+    if (checkingOwnership) throw error;
     return handleExecutionControlError(
       expected,
       current,
@@ -312,43 +335,21 @@ export async function processExecutionCancellationControl(
       maximumReconciliationAttempts,
       dependencies,
       now,
+      ownsDispatch,
     );
   }
 
-  const cancellationTerminalStatus = terminalStatusForExecutorState(
-    cancellation.state,
-  );
-  const recorded = await recordExecutionCancellationAttempt(
-    dependencies.prisma,
+  return recordObservation(
+    expected,
     {
-      cancellationRequestId: control.cancellationRequestId,
-      executionId: control.executionId,
-      expected,
-      status: cancellation.state === 'cancelling' ? 'DISPATCHED' : 'REQUESTED',
-      externalRunId: cancellation.externalRunId ?? current.externalRunId,
+      ...cancellation,
       externalUrl: cancellation.externalUrl ?? current.externalUrl,
-      lastError: null,
-      now,
     },
+    maximumReconciliationAttempts,
+    dependencies,
+    now,
+    { outcome: ownsDispatch ? 'ACKNOWLEDGED' : undefined },
   );
-  if (!recorded) return { status: 'skipped' };
-  if (cancellationTerminalStatus) {
-    return finalizeExternalTerminalState(
-      control.binding,
-      cancellationTerminalStatus,
-      dependencies,
-      now,
-    );
-  }
-  if (control.attemptCount + 1 >= maximumReconciliationAttempts) {
-    return failAfterExhaustedReconciliation(
-      control.cancellationRequestId,
-      control.executionId,
-      dependencies,
-      now,
-    );
-  }
-  return { status: 'retry' };
 }
 
 export async function processExecutionControl(

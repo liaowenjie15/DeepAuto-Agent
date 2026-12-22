@@ -52,6 +52,7 @@ function input(
     source: 'github' as const,
     workspaceId,
     actorId: `${testPrefix}-member`,
+    githubCommentAuthorId: '42',
     conversationKey: `${testPrefix}-conversation`,
     anchor: 'comment' as const,
     instruction: 'Run the controlled CLI task',

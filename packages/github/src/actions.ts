@@ -95,7 +95,11 @@ export type GitHubWorkflowDispatcher = {
 
 export type GitHubWorkflowController = GitHubWorkflowDispatcher & {
   getRun(input: GitHubWorkflowRunLookup): Promise<GitHubWorkflowRun>;
-  cancelRun(input: GitHubWorkflowRunCancellation): Promise<void>;
+  cancelRun(
+    input: GitHubWorkflowRunCancellation,
+    expected: { runAttempt: number; displayTitle: string },
+    assertCanSend?: () => Promise<void>,
+  ): Promise<void>;
 };
 
 export class GitHubRequestError extends Error {
@@ -316,13 +320,34 @@ export function createGitHubAppWorkflowController(
       );
       return getGitHubWorkflowRun(accessToken.token, input, options);
     },
-    async cancelRun(input) {
+    async cancelRun(input, expected, assertCanSend) {
+      if (
+        !expected ||
+        !Number.isSafeInteger(expected.runAttempt) ||
+        expected.runAttempt <= 0 ||
+        !expected.displayTitle
+      )
+        throw new Error('GitHub workflow run identity mismatch');
       const accessToken = await createGitHubInstallationAccessToken(
         credentials,
         input.repository,
         options,
         { actions: 'write' },
       );
+      // GitHub exposes only a whole-Run cancel. Check the latest attempt
+      // after taking the write token, then validate local ownership last.
+      const latest = await getGitHubWorkflowRun(
+        accessToken.token,
+        { repository: input.repository, runId: input.runId },
+        options,
+      );
+      if (
+        latest.runAttempt !== expected.runAttempt ||
+        latest.displayTitle !== expected.displayTitle ||
+        (latest.status !== 'queued' && latest.status !== 'in_progress')
+      )
+        throw new Error('GitHub workflow run identity mismatch');
+      if (assertCanSend) await assertCanSend();
       await cancelGitHubWorkflowRun(accessToken.token, input, options);
     },
   };

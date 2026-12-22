@@ -101,6 +101,13 @@ enum ExecutionCancellationRequestStatus {
   SUPERSEDED
 }
 
+enum ExecutionCancellationDispatchPhase {
+  RESERVED
+  SEND_STARTED
+  ACKNOWLEDGED
+  ABORTED
+}
+
 enum MemberRole {
   MEMBER
   OPERATOR
@@ -456,6 +463,8 @@ model Invocation {
   source          InvocationSource
   workspaceId     String
   actorId         String
+  /// Verified numeric comment author at admission. Never inferred from a later OAuth binding.
+  githubCommentAuthorId String?
   conversationKey String
   anchor          InvocationAnchor
   instruction     String
@@ -731,6 +740,9 @@ model ExecutionCancellationRequest {
   requestedAt        DateTime                           @default(now())
   requestedByActorId String
   status             ExecutionCancellationRequestStatus @default(REQUESTED)
+  dispatchPhase       ExecutionCancellationDispatchPhase?
+  dispatchBindingHash String?
+  dispatchStallCount  Int?
   attemptCount       Int                                @default(0)
   lastError          String?
   lastAttemptAt      DateTime?
