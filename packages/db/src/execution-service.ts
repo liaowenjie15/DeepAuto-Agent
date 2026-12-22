@@ -11,7 +11,6 @@ import {
   codexSmokeCapabilityId,
   codexSmokeExpectedAnswer,
   codexSmokeInstruction,
-  codexSmokeReconciliationGraceMilliseconds,
   codexSmokeReferenceFromSourceEvent,
   codexSmokeRepositoryId,
   codexSmokeRunAttempt,
@@ -19,9 +18,16 @@ import {
   type ExecutionEvent,
   type ExecutionResult,
   executionCapabilitySnapshotSchema,
+  executionReconciliationGraceMilliseconds,
   executionResultSchema,
   isFeishuCodexCapability,
 } from '@deepauto/contracts';
+import {
+  type ExecutionBinding,
+  executionBindingSelect,
+  observedExecutionWhere,
+  recordMissingExecutionResult,
+} from './execution-binding';
 import {
   AttemptStatus,
   ExecutionArtifactName,
@@ -36,6 +42,10 @@ import {
 } from './generated/prisma/client';
 import { beginJobAttemptInTransaction } from './job-lifecycle';
 import type { LarkTokenCipher } from './lark-token-cipher';
+import {
+  type QueuedExecutionPreflight,
+  verifyClaimedExecution,
+} from './queued-execution';
 
 export type StartExecutionInput = {
   attemptId: string;
@@ -68,8 +78,14 @@ type CallbackAcceptanceOptions = {
   externalRunAttempt?: number | null;
   capabilityWhere?: Prisma.ExecutionWhereInput;
   answerText?: string;
-  expiredClaimCutoff?: Date;
-  expiredBootstrap?: boolean;
+  expiredCallback?: {
+    binding: ExecutionBinding;
+    expiresAt: Date;
+    cutoff: Date;
+  };
+  bootstrapFailure?:
+    | { kind: 'expired' }
+    | { kind: 'dispatch'; capabilityHash: string };
   rejectCancellation?: boolean;
   officeDeliveryInvocationId?: string;
 };
@@ -77,6 +93,7 @@ type CallbackAcceptanceOptions = {
 export type ExecutionRunIdentity = {
   externalRunId: bigint;
   externalRunAttempt: number;
+  codeRepositoryId?: string;
   smokeWorkspaceId?: string;
   feishu?: FeishuExecutionScope;
 };
@@ -90,6 +107,8 @@ export type FeishuExecutionScope = {
 
 type BootstrapScope =
   | 'repository.analyze.v1'
+  | { analysisRepositoryId: string }
+  | { codeRepositoryId: string }
   | { smokeWorkspaceId: string }
   | { feishu: FeishuExecutionScope };
 
@@ -100,17 +119,25 @@ export const codeExecutionCapabilityWhere: Prisma.ExecutionWhereInput = {
         job: {
           OR: [
             { capabilityId: null },
-            {
-              capabilityId: {
-                notIn: [codexFeishuCapabilityId, codexFeishuOfficeCapabilityId],
-              },
-            },
+            { capabilityId: 'repository.change-pr.v1' },
           ],
+          repositoryAnalysis: { is: null },
+          invocation: {
+            source: { in: ['FEISHU', 'GITHUB'] },
+            githubAutomationRequest: { is: null },
+          },
           NOT: {
             invocation: {
               larkMessage: {
                 is: {
-                  kind: { in: ['CODEX_FEISHU_QA', 'CODEX_FEISHU_OFFICE'] },
+                  kind: {
+                    in: [
+                      'CODEX_FEISHU_QA',
+                      'CODEX_FEISHU_OFFICE',
+                      'REPOSITORY_ANALYSIS',
+                      'GITHUB_AUTOMATION',
+                    ],
+                  },
                 },
               },
             },
@@ -130,9 +157,83 @@ export const codeExecutionCapabilityWhere: Prisma.ExecutionWhereInput = {
   ],
 };
 
-function executionWorkflowScope(scope?: BootstrapScope) {
-  if (scope === 'repository.analyze.v1') return { capabilityId: scope };
+// Only historical code may reach the null-ID compatibility path. The router
+// additionally requires a current Attempt, code anchor, policy and Run binding.
+export const executionBindingWhere: Prisma.ExecutionWhereInput = {
+  OR: [{ capabilityId: { not: null } }, codeExecutionCapabilityWhere],
+};
+
+function executionWorkflowScope(
+  scope?: BootstrapScope,
+): Prisma.ExecutionWhereInput {
+  // An independent startExecution may also back a short-lived artifact
+  // transfer. Only the verified analysis route supplies the repository scope.
+  if (scope === 'repository.analyze.v1')
+    return {
+      capabilityId: scope,
+      attempt: {
+        job: { capabilityId: scope, invocation: { source: 'FEISHU' } },
+      },
+    };
   if (!scope) return codeExecutionCapabilityWhere;
+  if ('analysisRepositoryId' in scope)
+    return {
+      capabilityId: 'repository.analyze.v1',
+      attempt: {
+        job: {
+          capabilityId: 'repository.analyze.v1',
+          planConfirmation: { is: null },
+          repositoryAnalysis: {
+            is: { repositoryId: scope.analysisRepositoryId },
+          },
+          invocation: {
+            source: 'FEISHU',
+            anchor: 'MESSAGE',
+            repositoryId: scope.analysisRepositoryId,
+            larkMessage: { is: { kind: 'REPOSITORY_ANALYSIS' } },
+          },
+        },
+      },
+    };
+  if ('codeRepositoryId' in scope)
+    return {
+      AND: [
+        codeExecutionCapabilityWhere,
+        {
+          attempt: {
+            job: {
+              invocation: { repositoryId: scope.codeRepositoryId },
+              OR: [
+                {
+                  planConfirmation: { is: null },
+                  invocation: {
+                    source: 'GITHUB',
+                    anchor: { in: ['ISSUE', 'PULL_REQUEST', 'COMMENT'] },
+                    larkMessage: { is: null },
+                  },
+                },
+                {
+                  planConfirmation: { is: null },
+                  invocation: {
+                    source: 'FEISHU',
+                    anchor: 'MESSAGE',
+                    larkMessage: { is: { kind: 'CHAT' } },
+                  },
+                },
+                {
+                  planConfirmation: { isNot: null },
+                  invocation: {
+                    source: 'FEISHU',
+                    anchor: 'MESSAGE',
+                    larkMessage: { is: { kind: 'PLAN_EXECUTION' } },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      ],
+    };
   if ('feishu' in scope) {
     const office = scope.feishu.office;
     const capabilityId = office
@@ -144,6 +245,7 @@ function executionWorkflowScope(scope?: BootstrapScope) {
       attempt: {
         job: {
           capabilityId,
+          repositoryAnalysis: { is: null },
           planConfirmation: { is: null },
           invocation: {
             source: 'FEISHU',
@@ -175,6 +277,7 @@ function executionWorkflowScope(scope?: BootstrapScope) {
     attempt: {
       job: {
         capabilityId: codexSmokeCapabilityId,
+        repositoryAnalysis: { is: null },
         planConfirmation: { is: null },
         invocation: {
           source: 'INTERNAL' as const,
@@ -186,17 +289,22 @@ function executionWorkflowScope(scope?: BootstrapScope) {
   } satisfies Prisma.ExecutionWhereInput;
 }
 
-export function runWorkflowScope(run?: ExecutionRunIdentity) {
+export function runWorkflowScope(
+  run?: ExecutionRunIdentity,
+): Prisma.ExecutionWhereInput {
   return executionWorkflowScope(
     run?.feishu
       ? { feishu: run.feishu }
       : run?.smokeWorkspaceId !== undefined
         ? { smokeWorkspaceId: run.smokeWorkspaceId }
-        : undefined,
+        : run?.codeRepositoryId !== undefined
+          ? { codeRepositoryId: run.codeRepositoryId }
+          : undefined,
   );
 }
 
 export type ExpiredExecutionCallback = {
+  binding: ExecutionBinding;
   executionId: string;
   attemptId: string;
   externalRunId: bigint;
@@ -206,6 +314,7 @@ export type ExpiredExecutionCallback = {
 };
 
 export type ActiveBoundExecution = {
+  attemptNumber: number;
   executionId: string;
   conversationKey: string;
   jobId: string;
@@ -306,6 +415,9 @@ export async function consumeExecutionBootstrapCapability(
     const unclaimed = {
       id: executionId,
       ...activeClaim,
+      ...(!scope || (typeof scope === 'object' && 'codeRepositoryId' in scope)
+        ? { capabilityId: 'repository.change-pr.v1' }
+        : {}),
       externalRunId: null,
       bootstrapCapabilityHash: capabilityHash,
       bootstrapUsedAt: null,
@@ -468,10 +580,6 @@ function assertCallbackEvents(
   }
 }
 
-function shouldScheduleRetry(result: ExecutionResult, attemptNumber: number) {
-  return result.retryable && attemptNumber <= maximumAutomaticRetries;
-}
-
 function retryAvailableAt(attemptNumber: number, now: Date): Date {
   return new Date(
     now.getTime() + initialRetryBackoffMilliseconds * 2 ** (attemptNumber - 1),
@@ -574,13 +682,24 @@ function executionStartData(
 export async function startQueuedJobExecution(
   prisma: PrismaClient,
   jobId: string,
-  input: Omit<StartExecutionInput, 'attemptId'>,
+  input: QueuedExecutionPreflight & {
+    callbackExpiresAt: Date;
+    bootstrapCapabilityHash: string;
+    bootstrapExpiresAt: Date;
+  },
   now = new Date(),
 ) {
-  const data = executionStartData(input, now);
   return prisma.$transaction(async (transaction) => {
     const attempt = await beginJobAttemptInTransaction(transaction, jobId);
     if (!attempt) return null;
+    // A mismatch after the conditional update must roll the Attempt back too.
+    const capabilitySnapshot = await verifyClaimedExecution(
+      transaction,
+      jobId,
+      attempt.number,
+      input,
+    );
+    const data = executionStartData({ ...input, capabilitySnapshot }, now);
     return transaction.execution.create({
       data: { ...data, attemptId: attempt.id },
       include: { callbackClaim: true },
@@ -652,13 +771,18 @@ export async function getActiveExecutionBootstrap(
   now = new Date(),
   cipher?: LarkTokenCipher,
   run?: ExecutionRunIdentity,
+  codeRepositoryId?: string,
 ): Promise<ExecutionBootstrap | null> {
   if (run?.feishu && run.externalRunAttempt !== codexFeishuRunAttempt)
     return null;
   const execution = await prisma.execution.findFirst({
     where: {
       id: executionId,
-      AND: [runWorkflowScope(run)],
+      AND: [
+        !run && codeRepositoryId !== undefined
+          ? executionWorkflowScope({ codeRepositoryId })
+          : runWorkflowScope(run),
+      ],
       status: 'RUNNING',
       externalRunId: run?.externalRunId,
       externalRunAttempt: run?.externalRunAttempt,
@@ -754,6 +878,66 @@ export async function getActiveExecutionBootstrap(
 
 class ExecutionBootstrapClaimed extends Error {}
 
+// The dispatcher can only retire its own still-unclaimed bootstrap. Runner
+// results follow the separate callback path and may already own this attempt.
+export async function settleExecutionDispatchFailure(
+  prisma: PrismaClient,
+  input: {
+    executionId: string;
+    attemptId: string;
+    callbackClaimId: string;
+    bootstrapCapabilityHash: string;
+    failure: 'lease-lost' | 'transient' | 'rejected';
+    now: Date;
+  },
+): Promise<ExecutionCallbackResult> {
+  if (
+    !input.executionId ||
+    !input.attemptId ||
+    !input.callbackClaimId ||
+    !input.bootstrapCapabilityHash
+  )
+    return { accepted: false };
+  const retryable =
+    input.failure === 'lease-lost' || input.failure === 'transient';
+  try {
+    return await acceptExecutionCallbackWithOptions(
+      prisma,
+      {
+        attemptId: input.attemptId,
+        callbackClaimId: input.callbackClaimId,
+        result: {
+          status: 'FAILED',
+          failureCategory: retryable
+            ? 'INFRASTRUCTURE_FAILED'
+            : 'POLICY_REJECTED',
+          safeSummary:
+            input.failure === 'lease-lost'
+              ? 'Worker lost the conversation claim before GitHub Actions dispatch'
+              : retryable
+                ? 'The execution environment was unavailable and will retry.'
+                : 'GitHub Actions rejected the execution dispatch.',
+          retryable,
+          artifacts: [],
+          finishedAt: input.now.toISOString(),
+        },
+        events: [],
+        now: input.now,
+      },
+      {
+        executionId: input.executionId,
+        bootstrapFailure: {
+          kind: 'dispatch',
+          capabilityHash: input.bootstrapCapabilityHash,
+        },
+      },
+    );
+  } catch (error) {
+    if (error instanceof ExecutionBootstrapClaimed) return { accepted: false };
+    throw error;
+  }
+}
+
 export async function reconcileExpiredExecutionBootstraps(
   prisma: PrismaClient,
   now = new Date(),
@@ -798,7 +982,7 @@ export async function reconcileExpiredExecutionBootstraps(
           events: [],
           now,
         },
-        { executionId: execution.id, expiredBootstrap: true },
+        { executionId: execution.id, bootstrapFailure: { kind: 'expired' } },
       );
       if (result.accepted) reconciled.push(execution.id);
     } catch (error) {
@@ -811,7 +995,10 @@ export async function reconcileExpiredExecutionBootstraps(
 export async function acceptExecutionCallbackByExecutionId(
   prisma: PrismaClient,
   input: ExecutionCallbackByExecutionIdInput,
-  run?: Pick<ExecutionRunIdentity, 'externalRunId' | 'externalRunAttempt'>,
+  run?: Pick<
+    ExecutionRunIdentity,
+    'externalRunId' | 'externalRunAttempt' | 'codeRepositoryId'
+  >,
 ): Promise<ExecutionCallbackResult> {
   return acceptWorkflowCallback(
     prisma,
@@ -819,6 +1006,7 @@ export async function acceptExecutionCallbackByExecutionId(
     run && {
       externalRunId: run.externalRunId,
       externalRunAttempt: run.externalRunAttempt,
+      codeRepositoryId: run.codeRepositoryId,
     },
   );
 }
@@ -1066,16 +1254,28 @@ async function acceptExecutionCallbackWithOptions(
   const now = input.now ?? new Date();
   const result = executionResultSchema.parse(resultFromLegacyCallback(input));
   assertCallbackEvents(input.attemptId, result, input.events);
-  const claimExpiry = options.expiredBootstrap
-    ? undefined
-    : options.expiredClaimCutoff
-      ? { lte: options.expiredClaimCutoff }
-      : { gt: now };
-  const expiredBootstrapWhere = {
-    externalRunId: null,
-    bootstrapUsedAt: null,
-    bootstrapExpiresAt: { lte: now },
-  };
+  const { bootstrapFailure } = options;
+  const claimExpiry =
+    bootstrapFailure?.kind === 'expired'
+      ? undefined
+      : options.expiredCallback
+        ? {
+            equals: options.expiredCallback.expiresAt,
+            lte: options.expiredCallback.cutoff,
+          }
+        : { gt: now };
+  const unclaimedBootstrap = bootstrapFailure
+    ? {
+        externalRunId: null,
+        bootstrapUsedAt: null,
+        ...(bootstrapFailure.kind === 'expired'
+          ? { bootstrapExpiresAt: { lte: now } }
+          : {
+              externalRunAttempt: null,
+              bootstrapCapabilityHash: bootstrapFailure.capabilityHash,
+            }),
+      }
+    : undefined;
 
   return prisma.$transaction(async (transaction) => {
     const execution = await transaction.execution.findFirst({
@@ -1089,7 +1289,7 @@ async function acceptExecutionCallbackWithOptions(
         status: 'RUNNING',
         externalRunId: options.externalRunId,
         externalRunAttempt: options.externalRunAttempt,
-        ...(options.expiredBootstrap ? expiredBootstrapWhere : {}),
+        ...unclaimedBootstrap,
         callbackClaim: {
           id: input.callbackClaimId,
           usedAt: null,
@@ -1100,7 +1300,6 @@ async function acceptExecutionCallbackWithOptions(
         id: true,
         attemptId: true,
         externalRunId: true,
-        cancellationRequest: { select: { id: true } },
         capabilityId: true,
       },
     });
@@ -1111,20 +1310,35 @@ async function acceptExecutionCallbackWithOptions(
       where: { id: execution.attemptId },
       select: { jobId: true, number: true },
     });
-    if (options.rejectCancellation) {
+    // TIMEOUT is retryable in the wire schema. After a bound callback is
+    // lost, however, we cannot prove the first run had no side effects.
+    const retryable =
+      result.retryable &&
+      !options.expiredCallback &&
+      execution.capabilityId !== codexSmokeCapabilityId &&
+      !isFeishuCodexCapability(execution.capabilityId);
+    const mayRetry =
+      retryable &&
+      (execution.capabilityId === null ||
+        execution.capabilityId === 'repository.change-pr.v1') &&
+      attempt.number <= maximumAutomaticRetries;
+    let cancellationRequested = false;
+    if (options.rejectCancellation || mayRetry) {
       // Cancellation takes the Job row lock before writing its intent.
+      // A code failure eligible for retry must not use a pre-lock observation.
       const activeJobs = await transaction.$queryRaw<Array<{ id: string }>>`
         SELECT "id" FROM "Job" WHERE "id" = ${attempt.jobId}
           AND "status" = 'RUNNING' AND "currentAttemptNumber" = ${attempt.number}
         FOR UPDATE
       `;
-      if (
-        !activeJobs.length ||
-        (await transaction.executionCancellationRequest.findUnique({
+      if (!activeJobs.length) return { accepted: false };
+      cancellationRequested = Boolean(
+        await transaction.executionCancellationRequest.findUnique({
           where: { executionId: execution.id },
           select: { id: true },
-        }))
-      )
+        }),
+      );
+      if (options.rejectCancellation && cancellationRequested)
         return { accepted: false };
     }
     if (
@@ -1137,11 +1351,7 @@ async function acceptExecutionCallbackWithOptions(
       });
       if (runningWrite) return { accepted: false };
     }
-    const retryScheduled =
-      !execution.cancellationRequest &&
-      (execution.capabilityId === null ||
-        execution.capabilityId === 'repository.change-pr.v1') &&
-      shouldScheduleRetry(result, attempt.number);
+    const retryScheduled = mayRetry && !cancellationRequested;
     const jobStatus = retryScheduled
       ? JobStatus.QUEUED
       : jobStatusForExecution(result.status);
@@ -1173,16 +1383,20 @@ async function acceptExecutionCallbackWithOptions(
         throw new Error('Office delivery claim is unavailable');
     }
 
-    if (options.expiredBootstrap) {
-      const expired = await transaction.execution.updateMany({
+    if (unclaimedBootstrap) {
+      // Compete on the same Execution row as consumeExecutionBootstrapCapability.
+      // A concurrent bootstrap invalidates this predicate and rolls back the
+      // Job transition before the claim, retry or release can be committed.
+      const retired = await transaction.execution.updateMany({
         where: {
           id: execution.id,
+          attemptId: input.attemptId,
           status: 'RUNNING',
-          ...expiredBootstrapWhere,
+          ...unclaimedBootstrap,
         },
         data: { bootstrapCapabilityHash: null, bootstrapUsedAt: now },
       });
-      if (expired.count !== 1) throw new ExecutionBootstrapClaimed();
+      if (retired.count !== 1) throw new ExecutionBootstrapClaimed();
     }
 
     const consumedClaim = await transaction.executionCallbackClaim.updateMany({
@@ -1215,10 +1429,7 @@ async function acceptExecutionCallbackWithOptions(
         failureCategory: result.failureCategory
           ? failureCategories[result.failureCategory]
           : null,
-        retryable:
-          result.retryable &&
-          execution.capabilityId !== codexSmokeCapabilityId &&
-          !isFeishuCodexCapability(execution.capabilityId),
+        retryable,
         logProvider: result.logReference
           ? logProviders[result.logReference.provider]
           : null,
@@ -1235,6 +1446,14 @@ async function acceptExecutionCallbackWithOptions(
         finishedAt: now,
       },
     });
+    if (options.expiredCallback) {
+      await recordMissingExecutionResult(
+        transaction,
+        options.expiredCallback.binding,
+        result.status,
+        now,
+      );
+    }
     await transaction.executionCancellationRequest.updateMany({
       where: { executionId: execution.id },
       data: {
@@ -1294,11 +1513,19 @@ export async function getExpiredBoundExecutionCallbacks(
   now = new Date(),
   capabilityId?: Prisma.ExecutionWhereInput['capabilityId'],
 ): Promise<ExpiredExecutionCallback[]> {
+  return findExpiredBoundCallbacks(prisma, now, { capabilityId });
+}
+
+async function findExpiredBoundCallbacks(
+  prisma: PrismaClient,
+  now: Date,
+  scope: Prisma.ExecutionWhereInput,
+): Promise<ExpiredExecutionCallback[]> {
   const executions = await prisma.execution.findMany({
     where: {
       status: 'RUNNING',
       externalRunId: { not: null },
-      capabilityId,
+      AND: [executionBindingWhere, scope],
       callbackClaim: { usedAt: null, expiresAt: { lte: now } },
       attempt: {
         status: AttemptStatus.RUNNING,
@@ -1306,46 +1533,61 @@ export async function getExpiredBoundExecutionCallbacks(
       },
     },
     select: {
-      id: true,
-      attemptId: true,
-      externalRunId: true,
-      externalRunAttempt: true,
-      capabilityId: true,
+      ...executionBindingSelect,
       callbackClaim: { select: { expiresAt: true } },
     },
+    orderBy: [{ callbackClaim: { expiresAt: 'asc' } }, { id: 'asc' }],
     take: 100,
   });
-  return executions.flatMap((execution) =>
-    execution.externalRunId && execution.callbackClaim
-      ? [
-          {
-            executionId: execution.id,
-            attemptId: execution.attemptId,
-            externalRunId: execution.externalRunId,
-            externalRunAttempt: execution.externalRunAttempt,
-            capabilityId: execution.capabilityId,
-            callbackExpiresAt: execution.callbackClaim.expiresAt,
-          },
-        ]
-      : [],
-  );
+  return executions.flatMap(({ callbackClaim, ...binding }) => {
+    if (
+      !binding.externalRunId ||
+      !callbackClaim ||
+      binding.attempt.number !== binding.attempt.job.currentAttemptNumber
+    )
+      return [];
+    return [
+      {
+        binding,
+        executionId: binding.id,
+        attemptId: binding.attemptId,
+        externalRunId: binding.externalRunId,
+        externalRunAttempt: binding.externalRunAttempt,
+        capabilityId: binding.capabilityId,
+        callbackExpiresAt: callbackClaim.expiresAt,
+      },
+    ];
+  });
 }
 
 export async function getActiveBoundExecutions(
   prisma: PrismaClient,
+  now = new Date(),
 ): Promise<ActiveBoundExecution[]> {
   const executions = await prisma.execution.findMany({
     where: {
       status: ExecutionStatus.RUNNING,
       externalRunId: { not: null },
+      // Renew only while a callback or a read-only recovery is still possible.
+      // In particular, never renew an overdue run waiting for a later batch.
+      callbackClaim: {
+        usedAt: null,
+        expiresAt: { gt: reconciliationCutoff(now) },
+      },
+      attempt: {
+        status: 'RUNNING',
+        job: { status: 'RUNNING', cancelledAt: null },
+      },
     },
     select: {
       id: true,
       attempt: {
         select: {
           jobId: true,
+          number: true,
           job: {
             select: {
+              currentAttemptNumber: true,
               conversationKey: true,
               invocation: { select: { actorId: true } },
             },
@@ -1354,12 +1596,19 @@ export async function getActiveBoundExecutions(
       },
     },
   });
-  return executions.map((execution) => ({
-    executionId: execution.id,
-    conversationKey: execution.attempt.job.conversationKey,
-    jobId: execution.attempt.jobId,
-    actorId: execution.attempt.job.invocation.actorId,
-  }));
+  return executions.flatMap(({ id, attempt }) =>
+    attempt.number === attempt.job.currentAttemptNumber
+      ? [
+          {
+            executionId: id,
+            attemptNumber: attempt.number,
+            conversationKey: attempt.job.conversationKey,
+            jobId: attempt.jobId,
+            actorId: attempt.job.invocation.actorId,
+          },
+        ]
+      : [],
+  );
 }
 
 export async function acceptExpiredExecutionCallback(
@@ -1369,11 +1618,15 @@ export async function acceptExpiredExecutionCallback(
   now = new Date(),
   expiredClaimCutoff = now,
 ): Promise<ExecutionCallbackResult> {
+  if (result.status === 'COMPLETED') return { accepted: false };
   const callbackClaim = await prisma.executionCallbackClaim.findFirst({
     where: {
       executionId: execution.executionId,
       usedAt: null,
-      expiresAt: { lte: expiredClaimCutoff },
+      expiresAt: {
+        equals: execution.callbackExpiresAt,
+        lte: expiredClaimCutoff,
+      },
     },
     select: { id: true },
   });
@@ -1392,26 +1645,78 @@ export async function acceptExpiredExecutionCallback(
       executionId: execution.executionId,
       externalRunId: execution.externalRunId,
       externalRunAttempt: execution.externalRunAttempt,
-      capabilityWhere: { capabilityId: execution.capabilityId },
-      expiredClaimCutoff,
+      capabilityWhere: observedExecutionWhere(execution.binding),
+      expiredCallback: {
+        binding: execution.binding,
+        expiresAt: execution.callbackExpiresAt,
+        cutoff: expiredClaimCutoff,
+      },
     },
   );
 }
 
-export async function settleOverdueCodexQuestionExecutions(
-  prisma: PrismaClient,
-  now = new Date(),
-): Promise<string[]> {
-  const cutoff = new Date(
-    now.getTime() - codexSmokeReconciliationGraceMilliseconds,
-  );
-  const executions = await getExpiredBoundExecutionCallbacks(prisma, cutoff, {
+const questionScope: Prisma.ExecutionWhereInput = {
+  capabilityId: {
     in: [
       codexSmokeCapabilityId,
       codexFeishuCapabilityId,
       codexFeishuOfficeCapabilityId,
     ],
+  },
+};
+
+export function settleOverdueCodexQuestionExecutions(
+  prisma: PrismaClient,
+  now = new Date(),
+): Promise<string[]> {
+  return settleOverdueExecutions(prisma, now, questionScope);
+}
+
+export function settleOverdueBoundExecutions(
+  prisma: PrismaClient,
+  now = new Date(),
+): Promise<string[]> {
+  return settleOverdueExecutions(prisma, now, {
+    OR: [
+      questionScope,
+      codeExecutionCapabilityWhere,
+      {
+        capabilityId: 'repository.analyze.v1',
+        attempt: {
+          job: {
+            capabilityId: 'repository.analyze.v1',
+            planConfirmation: { is: null },
+            repositoryAnalysis: {
+              is: {
+                finishedAt: null,
+                resultStatus: null,
+                reportEncrypted: null,
+              },
+            },
+            invocation: {
+              source: 'FEISHU',
+              anchor: 'MESSAGE',
+              githubAutomationRequest: { is: null },
+              larkMessage: { is: { kind: 'REPOSITORY_ANALYSIS' } },
+            },
+          },
+        },
+      },
+    ],
   });
+}
+
+function reconciliationCutoff(now: Date): Date {
+  return new Date(now.getTime() - executionReconciliationGraceMilliseconds);
+}
+
+async function settleOverdueExecutions(
+  prisma: PrismaClient,
+  now: Date,
+  scope: Prisma.ExecutionWhereInput,
+): Promise<string[]> {
+  const cutoff = reconciliationCutoff(now);
+  const executions = await findExpiredBoundCallbacks(prisma, cutoff, scope);
   const settled: string[] = [];
   for (const execution of executions) {
     const result = await acceptExpiredExecutionCallback(
@@ -1423,7 +1728,11 @@ export async function settleOverdueCodexQuestionExecutions(
         safeSummary:
           execution.capabilityId === codexSmokeCapabilityId
             ? 'Codex smoke timed out locally without a callback or confirmed terminal GitHub status.'
-            : 'Feishu Codex timed out locally without a callback or confirmed terminal GitHub status.',
+            : isFeishuCodexCapability(execution.capabilityId)
+              ? 'Feishu Codex timed out locally without a callback or confirmed terminal GitHub status.'
+              : execution.capabilityId === 'repository.analyze.v1'
+                ? 'Repository analysis timed out locally without a callback or confirmed terminal GitHub status.'
+                : 'Code task timed out locally without a callback or confirmed terminal GitHub status.',
         retryable: true,
         artifacts: [],
         finishedAt: now.toISOString(),

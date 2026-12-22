@@ -16,6 +16,7 @@ export * from './codex-feishu';
 export * from './codex-gateway';
 export * from './codex-smoke';
 export * from './conversation-context';
+export * from './execution-profile';
 export * from './execution-progress';
 export { isSafeExecutionSummary } from './execution-summary-safety';
 export * from './pr-review';

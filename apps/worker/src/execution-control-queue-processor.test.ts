@@ -40,3 +40,44 @@ test('does not delay a terminal control result', async () => {
   await expect(processor(job as never)).resolves.toEqual(result);
   expect(moved).toBe(false);
 });
+
+test('P2-PR-07 only the live BullMQ delivery can attest a recovered lease', async () => {
+  const lease = crypto.randomUUID();
+  let held = true;
+  let renewals = 0;
+  const job = {
+    name: 'execution-control',
+    id: 'execution-control-event',
+    queueQualifiedName: 'bull:control',
+    stalledCounter: 1,
+    data: { outboxEventId: 'event', stalledCount: 99, queue: 'other' },
+    async extendLock(value: string, duration: number) {
+      renewals++;
+      expect(duration).toBe(30_000);
+      return held && value === lease ? 1 : 0;
+    },
+  };
+  const processor = createExecutionControlQueueProcessor(
+    {},
+    {} as never,
+    async (input, { controlLease }) => {
+      expect(input).toEqual({
+        outboxEventId: 'event',
+        maximumReconciliationAttempts: undefined,
+      });
+      expect(controlLease?.queue).toBe('bull:control');
+      expect(controlLease?.stalledCount).toBe(1);
+      return {
+        status: (await controlLease?.isCurrent()) ? 'completed' : 'skipped',
+      };
+    },
+  );
+  expect((await processor(job as never, lease)).status).toBe('completed');
+  held = false;
+  expect((await processor(job as never, lease)).status).toBe('skipped');
+  held = true;
+  expect((await processor(job as never)).status).toBe('skipped');
+  job.id = 'execution-control-other';
+  expect((await processor(job as never, lease)).status).toBe('skipped');
+  expect(renewals).toBe(2);
+});

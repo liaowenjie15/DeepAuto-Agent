@@ -46,6 +46,8 @@ import {
   type ExecutorExecutionState,
 } from '../../packages/runner-manager/dist/index.js';
 
+import { testExecutionRouter } from '../fixtures/execution-router';
+
 const environment = getTestEnvironment();
 const prisma = createPrismaClient(environment.databaseUrl);
 const redis = createRedisConnection(environment.redisUrl);
@@ -142,18 +144,19 @@ async function fixture(profile: Profile) {
         );
       return { executionRef: `fixture:${input.executionId}` };
     },
-    async getStatus() {
+    async getStatus(input: { externalRunId?: bigint }) {
       statusCalls++;
-      return { executionRef: 'fixture', state };
+      return { executionRef: 'fixture', externalRunId: input.externalRunId, state };
     },
   };
   const dependencies: ExecuteQueuedGitHubActionsJobDependencies = {
     prisma: client,
     redis,
     now: () => current,
-    githubActionsExecutor: executor,
-    smokeExecutor: executor,
-    feishuCodexExecutor: executor,
+    router: testExecutionRouter({
+      [profile === 'smoke' ? 'codex.smoke.v1' : 'codex.feishu-qa.v1']: executor,
+    }),
+    feishuCodexEnabled: true,
     smokeWorkspaceId: workspaceId,
     larkTrust: { ...scope, allowedGroupChatIds: [chatId] },
   };
@@ -632,14 +635,16 @@ function controlQueue(f: Fixture) {
       {
         prisma,
         redis: releaseConnection,
-        githubActionsExecutor: {
-          async getStatus() {
-            throw new Error('A release cannot look up a Run');
+        router: testExecutionRouter({
+          'repository.change-pr.v1': {
+            async getStatus() {
+              throw new Error('A release cannot look up a Run');
+            },
+            async cancel() {
+              throw new Error('A release cannot cancel a Run');
+            },
           },
-          async cancel() {
-            throw new Error('A release cannot cancel a Run');
-          },
-        },
+        }),
       },
     );
   }
@@ -903,14 +908,15 @@ for (const profile of ['smoke', 'feishu'] as const) {
             input.executionId === target.executionId &&
               input.externalRunId === run.externalRunId,
           );
-          return f.executor.getStatus();
+          return f.executor.getStatus(input);
         },
       };
       const reconcile = startGitHubActionsExecutionReconciler(
         {
           ...f.dependencies,
-          smokeExecutor: profile === 'smoke' ? executor : undefined,
-          feishuCodexExecutor: profile === 'feishu' ? executor : undefined,
+          router: testExecutionRouter({
+            [profile === 'smoke' ? 'codex.smoke.v1' : 'codex.feishu-qa.v1']: executor,
+          }),
         },
         60_000,
       );
@@ -968,22 +974,23 @@ for (const profile of ['smoke', 'feishu'] as const) {
     });
     const executor = {
       ...f.executor,
-      async getStatus() {
+      async getStatus({ externalRunId }: { externalRunId?: bigint }) {
         queries++;
         if (queries === 1) throw new Error('Synthetic lookup failure');
         if (queries === 2)
-          return { state: 'running' as const, executionRef: 'fixture' };
+          return { state: 'running' as const, executionRef: 'fixture', externalRunId };
         if (queries === 3)
-          return { state: 'unknown' as const, executionRef: 'fixture' };
+          return { state: 'unknown' as const, executionRef: 'fixture', externalRunId };
         await blocked;
-        return { state: 'completed' as const, executionRef: 'fixture' };
+        return { state: 'completed' as const, executionRef: 'fixture', externalRunId };
       },
     };
     const reconcile = startGitHubActionsExecutionReconciler(
       {
         ...f.dependencies,
-        smokeExecutor: executor,
-        feishuCodexExecutor: executor,
+        router: testExecutionRouter({
+          [profile === 'smoke' ? 'codex.smoke.v1' : 'codex.feishu-qa.v1']: executor,
+        }),
       },
       60_000,
     );

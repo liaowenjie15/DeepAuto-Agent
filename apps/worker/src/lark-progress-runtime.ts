@@ -1,19 +1,22 @@
 import {
   claimLarkNotification,
   createNextLarkNotification,
+  executionBindingSelect,
+  executionBindingWhere,
   finishLarkNotification,
   type LarkProgressScope,
   markStaleLarkNotificationsUnknown,
+  observedExecutionWhere,
   type PrismaClient,
 } from '@deepauto/db';
 import type { FeishuClient } from '@deepauto/lark';
-import type { GitHubActionsExecutor } from '@deepauto/runner-manager';
+import type { ExecutionRouter } from './execution-router';
 
 export function startLarkProgressRuntime(
   prisma: PrismaClient,
   scope: LarkProgressScope,
   client: FeishuClient,
-  executor: Pick<GitHubActionsExecutor, 'getStatus'>,
+  router: Pick<ExecutionRouter, 'forBoundExecution'>,
 ) {
   let stopped = false;
   let active: Promise<void> | undefined;
@@ -32,6 +35,7 @@ export function startLarkProgressRuntime(
         where: {
           status: 'RUNNING',
           externalRunId: { not: null },
+          AND: [executionBindingWhere],
           attempt: {
             job: {
               invocation: {
@@ -57,27 +61,27 @@ export function startLarkProgressRuntime(
           { id: 'asc' },
         ],
         take: 5,
-        select: { id: true, externalRunId: true },
+        select: executionBindingSelect,
       });
       for (const execution of executions) {
         let remoteActive = false;
         try {
-          const status = await executor.getStatus({
+          const route = router.forBoundExecution(execution);
+          if (!route || !execution.externalRunId)
+            throw new Error('INVALID_EXECUTION_BINDING');
+          const status = await route.executor.getStatus({
             executionId: execution.id,
-            externalRunId: execution.externalRunId!,
+            externalRunId: execution.externalRunId,
+            externalRunAttempt: execution.externalRunAttempt ?? undefined,
           });
-          remoteActive = ['queued', 'running', 'cancelling'].includes(
-            status.state,
-          );
+          remoteActive =
+            status.externalRunId === execution.externalRunId &&
+            ['queued', 'running', 'cancelling'].includes(status.state);
         } catch {
           /* No claim of activity when reconciliation fails. */
         }
         await prisma.execution.updateMany({
-          where: {
-            id: execution.id,
-            status: 'RUNNING',
-            externalRunId: execution.externalRunId,
-          },
+          where: observedExecutionWhere(execution),
           data: { remoteObservedAt: new Date(), remoteActive },
         });
       }

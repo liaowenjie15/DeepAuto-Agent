@@ -1,6 +1,7 @@
 import {
   type ExecutionProgressRequest,
   executionProgressRequestSchema,
+  expectedRunTitle,
 } from '@deepauto/contracts';
 import {
   acceptExecutionProgress,
@@ -26,6 +27,7 @@ import {
 } from '@deepauto/github';
 import type { Hono } from 'hono';
 import { z } from 'zod';
+import { matchesWorkflowTrustPolicy } from './execution-identity';
 
 export type AnalysisGatewayConfiguration = {
   enabled: boolean;
@@ -69,12 +71,7 @@ export function mountRepositoryAnalysisRoutes(
   config: AnalysisGatewayConfiguration,
 ) {
   const policy = config.oidcTrustPolicy;
-  if (
-    policy.workflowRef !==
-      `${policy.repository}/.github/workflows/deepauto-analyze.yml@refs/heads/main` ||
-    policy.ref !== 'refs/heads/main' ||
-    policy.eventName !== 'workflow_dispatch'
-  )
+  if (!matchesWorkflowTrustPolicy('repository.analyze.v1', policy))
     throw new Error('Analysis OIDC policy invalid');
   async function identity(
     request: Request,
@@ -88,14 +85,20 @@ export function mountRepositoryAnalysisRoutes(
         config.verifyOidcToken,
       );
       const runId = Number(claims.run_id);
-      if (!Number.isSafeInteger(runId) || runId < 1) return null;
+      if (
+        !/^[1-9]\d*$/.test(String(claims.run_id)) ||
+        !Number.isSafeInteger(runId)
+      )
+        return null;
       const run = await config.controller.getRun({
         repository: policy.repository,
         runId,
       });
       if (
         run.id !== runId ||
-        run.displayTitle !== `DeepAuto analysis ${executionId}` ||
+        run.runAttempt !== claims.run_attempt ||
+        run.displayTitle !==
+          expectedRunTitle('repository.analyze.v1', executionId) ||
         !['queued', 'in_progress'].includes(run.status)
       )
         return null;
@@ -149,7 +152,7 @@ export function mountRepositoryAnalysisRoutes(
         id.runId,
         id.runAttempt,
         new Date(),
-        'repository.analyze.v1',
+        { analysisRepositoryId: policy.repositoryId },
       ))
     )
       return c.json({ error: 'Analysis unavailable' }, 403);

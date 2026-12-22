@@ -34,6 +34,7 @@ export type JobCancellationRequestResult = {
 
 export type RejectQueuedJobForPolicyInput = {
   jobId: string;
+  expectedAttemptNumber?: number;
   reason: string;
   now?: Date;
 };
@@ -110,6 +111,7 @@ export async function rejectQueuedJobForPolicy(
       where: {
         id: input.jobId,
         status: JobStatus.QUEUED,
+        currentAttemptNumber: input.expectedAttemptNumber,
         cancelledAt: null,
       },
       select: {
@@ -123,6 +125,7 @@ export async function rejectQueuedJobForPolicy(
       where: {
         id: job.id,
         status: JobStatus.QUEUED,
+        currentAttemptNumber: input.expectedAttemptNumber,
         cancelledAt: null,
       },
       data: { status: JobStatus.FAILED, updatedAt: now },

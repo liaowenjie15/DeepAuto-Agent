@@ -62,6 +62,43 @@ export type GitHubRepositoryPermissionReader = {
   }): Promise<GitHubRepositoryPermission | null>;
 };
 
+// The login locates the collaborator. Only the immutable IDs checked by the
+// reader and a current write-capable permission authorize repository work.
+export async function hasGitHubCodePermission(
+  reader: GitHubRepositoryPermissionReader | undefined,
+  input: {
+    repository?: string;
+    repositoryId?: string;
+    githubUserId?: string;
+    githubLogin?: string | null;
+  },
+): Promise<boolean> {
+  const { repository, repositoryId, githubUserId, githubLogin } = input;
+  if (
+    !reader ||
+    !repository ||
+    !repositoryId ||
+    !githubUserId ||
+    !githubLogin?.trim()
+  )
+    return false;
+  try {
+    const permission = await reader.read({
+      repository,
+      repositoryId,
+      githubUserId,
+      githubLogin,
+    });
+    return (
+      permission === 'write' ||
+      permission === 'maintain' ||
+      permission === 'admin'
+    );
+  } catch {
+    return false;
+  }
+}
+
 function apiUrl(options: Pick<GitHubAppClientOptions, 'apiUrl'>): string {
   return (options.apiUrl ?? githubApiUrl).replace(/\/$/, '');
 }

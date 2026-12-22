@@ -377,3 +377,65 @@ test('C07 local trace is opt-in and only configured for synthetic smoke', () => 
     }),
   ).toThrow();
 });
+
+test('P2-B03 exact Feishu pilot text and array boundaries are enforced at startup', () => {
+  const pilot = {
+    ...localFeishu,
+    LARK_CODEX_PILOT_ENABLED: 'true',
+    LARK_CODEX_PILOT_MEMBER_ID: 'member',
+    LARK_CODEX_PILOT_CHAT_ID: 'authorized',
+  };
+  const texts = (entries: string) =>
+    parseGatewayConfiguration({
+      ...pilot,
+      LARK_CODEX_PILOT_TEXTS: entries,
+    }).lark?.codexPilot?.texts;
+  const longest = '问'.repeat(1_000);
+  const ten = Array.from({ length: 10 }, (_, index) => `合成问题${index}`);
+  for (const valid of [[longest], ten])
+    expect(texts(JSON.stringify(valid))).toEqual(valid);
+  for (const invalid of [
+    [],
+    [...ten, '超出数量'],
+    [`${longest}问`],
+    [''],
+    [' 问题'],
+    ['问题 '],
+    [null],
+    ['问题', 1],
+    { texts: ten },
+  ])
+    expect(() => texts(JSON.stringify(invalid))).toThrow(
+      'Gateway Feishu Codex configuration is invalid',
+    );
+  expect(() => texts('[')).toThrow(
+    'Gateway Feishu Codex configuration is invalid',
+  );
+});
+
+test('P2-E01/E02: an analysis or question workflow cannot occupy the code identity', () => {
+  const valid = {
+    ...baseEnvironment,
+    DEEPAUTO_ACTIONS_OIDC_AUDIENCE: 'deepauto-actions',
+    DEEPAUTO_ACTIONS_OIDC_REPOSITORY: 'example/synthetic',
+    DEEPAUTO_ACTIONS_OIDC_REPOSITORY_ID: '42',
+    DEEPAUTO_ACTIONS_OIDC_WORKFLOW_REF:
+      'example/synthetic/.github/workflows/deepauto-execute.yml@refs/heads/main',
+    DEEPAUTO_ACTIONS_OIDC_REF: 'refs/heads/main',
+    DEEPAUTO_ACTIONS_OIDC_EVENT_NAME: 'workflow_dispatch',
+  };
+  for (const changed of [
+    {
+      DEEPAUTO_ACTIONS_OIDC_WORKFLOW_REF:
+        'example/synthetic/.github/workflows/deepauto-analyze.yml@refs/heads/main',
+    },
+    { DEEPAUTO_ACTIONS_OIDC_AUDIENCE: 'deepauto-codex-feishu-v1' },
+    { DEEPAUTO_ACTIONS_OIDC_REPOSITORY_ID: 'not-a-number' },
+    { DEEPAUTO_ACTIONS_OIDC_REF: 'refs/heads/other' },
+    { DEEPAUTO_ACTIONS_OIDC_EVENT_NAME: 'push' },
+  ]) {
+    expect(() => parseGatewayConfiguration({ ...valid, ...changed })).toThrow(
+      'Gateway configuration is invalid',
+    );
+  }
+});

@@ -2,14 +2,11 @@ import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
 import {
   attachmentPolicySchema,
-  codexFeishuCapabilityId,
-  codexFeishuOfficeCapabilityId,
-  codexFeishuOfficeWorkflow,
-  codexFeishuWorkflow,
   codexGatewayOrigin,
-  codexSmokeCapabilityId,
   codexSmokeRepository,
   codexSmokeRepositoryId,
+  type ExecutionProfile,
+  executionProfiles,
   larkProgressPolicySchema,
 } from '@deepauto/contracts';
 import {
@@ -19,10 +16,12 @@ import {
   type PrismaClient,
 } from '@deepauto/db';
 import {
+  createGitHubAppRepositoryPermissionReader,
   createGitHubAppWorkflowController,
   createGitHubRepositoryBaseReader,
   createGitHubRepositoryLatestPullRequestReader,
   type GitHubFetch,
+  type GitHubWorkflowController,
 } from '@deepauto/github';
 import { createFeishuClient } from '@deepauto/lark';
 import {
@@ -37,6 +36,7 @@ import {
   type ExecutionControlWorkerRuntime,
   startExecutionControlWorkerRuntime,
 } from './execution-control-worker-runtime';
+import { createExecutionRouter } from './execution-router';
 import {
   type GitHubActionsWorkerRuntime,
   startGitHubActionsWorkerRuntime,
@@ -277,6 +277,39 @@ export function createCodexActionsFetch(
   };
 }
 
+// Used by the running Worker and offline controller fixtures alike. Business
+// switches gate only queued work, never the ability to close an existing Run.
+export function createWorkerExecutionRouter(
+  configured: { repository: string; repositoryId: string },
+  controllerFor: (profile: ExecutionProfile) => GitHubWorkflowController,
+) {
+  return createExecutionRouter(
+    executionProfiles.map((profile) => {
+      const {
+        id,
+        policy: { workflow, workflowRef },
+      } = profile;
+      const target =
+        profile.repositorySource === 'fixed-codex'
+          ? {
+              repository: codexSmokeRepository,
+              repositoryId: codexSmokeRepositoryId,
+            }
+          : configured;
+      const controller = controllerFor(profile);
+      const executor =
+        profile.identity === 'REPOSITORY_ANALYSIS'
+          ? new GitHubActionsAnalysisExecutor(target, controller)
+          : new GitHubActionsExecutor(
+              { ...target, workflow, workflowRef },
+              controller,
+              id,
+            );
+      return { id, workflow, executor };
+    }),
+  );
+}
+
 export function startWorkerRuntime(
   configuration: WorkerConfiguration,
   dependencies: {
@@ -411,52 +444,22 @@ export function startWorkerRuntime(
     privateKey: configuration.GITHUB_APP_PRIVATE_KEY,
   };
   const controller = createGitHubAppWorkflowController(githubAppCredentials);
-  const executor = new GitHubActionsExecutor(
-    {
-      repository: configuration.DEEPAUTO_GITHUB_REPOSITORY,
-      repositoryId: configuration.DEEPAUTO_GITHUB_REPOSITORY_ID,
-      workflow: 'deepauto-execute.yml',
-      workflowRef: 'main',
-    },
-    controller,
-  );
-  const analysisExecutor = new GitHubActionsAnalysisExecutor(
-    {
-      repository: configuration.DEEPAUTO_GITHUB_REPOSITORY,
-      repositoryId: configuration.DEEPAUTO_GITHUB_REPOSITORY_ID,
-    },
-    controller,
-  );
   const codexOptions = { fetch: createCodexActionsFetch() };
-  const smokeExecutor = new GitHubActionsExecutor(
+  // Bound token acquisition and both control reads. A stalled lookup must not
+  // block reconciliation of other runs. Keep the original dispatch policy.
+  const remoteController = {
+    ...createGitHubAppWorkflowController(githubAppCredentials, codexOptions),
+    dispatch: controller.dispatch,
+  };
+  const router = createWorkerExecutionRouter(
     {
-      repository: codexSmokeRepository,
-      repositoryId: codexSmokeRepositoryId,
-      workflow: 'codex.yml',
-      workflowRef: 'main',
+      repository: configuration.DEEPAUTO_GITHUB_REPOSITORY,
+      repositoryId: configuration.DEEPAUTO_GITHUB_REPOSITORY_ID,
     },
-    createGitHubAppWorkflowController(githubAppCredentials, codexOptions),
-    codexSmokeCapabilityId,
-  );
-  const feishuCodexExecutor = new GitHubActionsExecutor(
-    {
-      repository: codexSmokeRepository,
-      repositoryId: codexSmokeRepositoryId,
-      workflow: codexFeishuWorkflow,
-      workflowRef: 'main',
-    },
-    createGitHubAppWorkflowController(githubAppCredentials, codexOptions),
-    codexFeishuCapabilityId,
-  );
-  const feishuOfficeExecutor = new GitHubActionsExecutor(
-    {
-      repository: codexSmokeRepository,
-      repositoryId: codexSmokeRepositoryId,
-      workflow: codexFeishuOfficeWorkflow,
-      workflowRef: 'main',
-    },
-    createGitHubAppWorkflowController(githubAppCredentials, codexOptions),
-    codexFeishuOfficeCapabilityId,
+    (profile) =>
+      profile.repositorySource === 'fixed-codex'
+        ? createGitHubAppWorkflowController(githubAppCredentials, codexOptions)
+        : remoteController,
   );
   const workerId =
     dependencies.workerId ??
@@ -471,11 +474,14 @@ export function startWorkerRuntime(
     {
       prisma,
       redis,
-      githubActionsExecutor: executor,
-      analysisExecutor,
-      smokeExecutor,
-      feishuCodexExecutor,
-      feishuOfficeExecutor,
+      router,
+      feishuCodexEnabled: Boolean(
+        configuration.DEEPAUTO_CODEX_FEISHU_GATEWAY_URL,
+      ),
+      analysisCipher: larkBaseConfiguration?.cipher,
+      codePermissionReader:
+        createGitHubAppRepositoryPermissionReader(githubAppCredentials),
+      configuredRepository: configuration.DEEPAUTO_GITHUB_REPOSITORY,
       smokeWorkspaceId: configuration.DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID,
       analysisEnabled:
         configuration.LARK_REPOSITORY_ANALYSIS_ENABLED === 'true',
@@ -489,40 +495,12 @@ export function startWorkerRuntime(
         : undefined,
     },
   );
-  const selectControlExecutor = async (executionId: string) => {
-    const execution = await prisma.execution.findUnique({
-      where: { id: executionId },
-      select: { capabilityId: true },
-    });
-    if (!execution) throw new Error('Execution unavailable');
-    switch (execution.capabilityId) {
-      case 'repository.analyze.v1':
-        return analysisExecutor;
-      case codexSmokeCapabilityId:
-        return smokeExecutor;
-      case codexFeishuOfficeCapabilityId:
-        return feishuOfficeExecutor;
-      case codexFeishuCapabilityId:
-        return feishuCodexExecutor;
-      case null:
-      case 'repository.change-pr.v1':
-        return executor;
-      default:
-        throw new Error('Execution capability unavailable');
-    }
-  };
-  const controlExecutor = {
-    getStatus: async (request: Parameters<typeof executor.getStatus>[0]) =>
-      (await selectControlExecutor(request.executionId)).getStatus(request),
-    cancel: async (request: Parameters<typeof executor.cancel>[0]) =>
-      (await selectControlExecutor(request.executionId)).cancel(request),
-  };
   const controlRuntime = startExecutionControlWorkerRuntime(
     {
       queueName: configuration.DEEPAUTO_EXECUTION_CONTROL_QUEUE_NAME,
       connection: redis,
     },
-    { prisma, redis, githubActionsExecutor: controlExecutor },
+    { prisma, redis, router },
   );
   const reviewRuntime = startPrReviewRuntime(
     prisma,
@@ -588,7 +566,7 @@ export function startWorkerRuntime(
             }),
           },
           larkClient,
-          controlExecutor,
+          router,
         )
       : undefined;
 

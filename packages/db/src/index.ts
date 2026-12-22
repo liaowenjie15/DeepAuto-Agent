@@ -6,6 +6,7 @@ export * from './conversation-context';
 export * from './conversation-plan';
 export * from './conversation-receipt';
 export * from './credential-claim';
+export * from './execution-binding';
 export * from './execution-control';
 export * from './execution-progress';
 export * from './execution-service';
@@ -30,6 +31,7 @@ export * from './lark-write-confirmation';
 export * from './pr-review-dispatch';
 export * from './pr-review-execution';
 export * from './pr-review-publication';
+export * from './queued-execution';
 export * from './test-environment';
 
 export function createPrismaClient(databaseUrl: string): PrismaClient {

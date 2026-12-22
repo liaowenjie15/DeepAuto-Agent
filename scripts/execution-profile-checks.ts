@@ -1,0 +1,288 @@
+import { YAML } from 'bun';
+import {
+  larkOfficeCliVersion,
+  larkOfficeSkillCount,
+} from '../packages/contracts/src/codex-feishu-office';
+import { codexSmokeRepository } from '../packages/contracts/src/codex-smoke';
+import {
+  type ExecutionProfile,
+  expectedRunTitle,
+} from '../packages/contracts/src/execution-profile';
+
+type FileReader = (relativePath: string) => string;
+type Fields = Record<string, unknown>;
+
+function fields(value: unknown): Fields {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new Error('Invalid workflow structure');
+  return value as Fields;
+}
+
+function keys(value: Fields, expected: string[]) {
+  return (
+    Object.keys(value).length === expected.length &&
+    expected.every((key) => Object.hasOwn(value, key))
+  );
+}
+
+function permissionsMatch(value: unknown, expected: Fields) {
+  const actual = fields(value);
+  return (
+    keys(actual, Object.keys(expected)) &&
+    Object.entries(expected).every(
+      ([key, permission]) => actual[key] === permission,
+    )
+  );
+}
+
+function executable(source: string) {
+  return source
+    .split('\n')
+    .filter((line) => !/^\s*(?:#|\/\/)/.test(line))
+    .join('\n');
+}
+
+const jobForCallback = {
+  'codex-smoke-result.v1': 'smoke',
+  'codex-feishu-result.v1': 'feishu-qa',
+  'codex-feishu-office-result.v1': 'office',
+  'repository-analysis-result.v1': 'analyze',
+  'execution-result.v1': 'execute',
+} satisfies Record<ExecutionProfile['policy']['callbackSchema'], string>;
+
+const officeRunner = '.github/scripts/lark-office-runner.mjs';
+const analysisRunner = '.github/scripts/repository-analysis-runner.mjs';
+const analysisFailure = '.github/scripts/repository-analysis-failure.mjs';
+const analysisModel = '.github/scripts/repository-analysis-model.mjs';
+const analysisImage = '.github/scripts/repository-analysis-model.Dockerfile';
+
+function checksForAdapter(
+  profile: ExecutionProfile,
+  job: Fields,
+  steps: Fields[],
+  read: FileReader,
+): string[] {
+  const { policy, audience, identity } = profile;
+  const errors: string[] = [];
+  const runs = steps.map((step) =>
+    typeof step.run === 'string' ? executable(step.run) : '',
+  );
+  let cli = runs.join('\n');
+  const office = identity === 'CODEX_FEISHU_OFFICE';
+  const analysis = identity === 'REPOSITORY_ANALYSIS';
+  if (profile.repositorySource === 'fixed-codex') {
+    const officeGuard = office ? ' && github.sha == github.workflow_sha' : '';
+    const guard = `github.repository == '${codexSmokeRepository}' && github.ref == 'refs/heads/${policy.workflowRef}' && github.run_attempt == '1'${officeGuard}`;
+    if (job.if !== `\${{ ${guard} }}`) errors.push('fixed workflow guard');
+    const step = steps.at(-1);
+    const env = fields(step?.env);
+    const variable =
+      identity === 'smoke'
+        ? 'DEEPAUTO_CODEX_SMOKE_GATEWAY_URL'
+        : 'DEEPAUTO_CODEX_FEISHU_GATEWAY_URL';
+    if (
+      env.EXECUTION_ID !== '${{ inputs.execution_id }}' ||
+      env[variable] !== `\${{ vars.${variable} }}`
+    )
+      errors.push('fixed execution inputs');
+    cli = runs.at(-1) ?? '';
+    if (office) {
+      if (cli.trim() !== `node ${officeRunner}`)
+        errors.push('office runner path');
+      cli = executable(read(officeRunner));
+      if (
+        !cli.includes(`const audience = '${audience}';`) ||
+        !cli.includes("searchParams.set('audience', audience)") ||
+        !cli.includes(`const larkVersion = '${larkOfficeCliVersion}';`) ||
+        !cli.includes(`const skillCount = ${larkOfficeSkillCount};`) ||
+        !cli.includes('/codex/proxy/v1/lark-office/tool') ||
+        !cli.includes('bootstrap.expectsAnswer') ||
+        !/post\(gateway, executionId, 'callback', \{\s*attemptId: bootstrap\.attemptId,\s*result,?\s*\}\)/.test(
+          cli,
+        ) ||
+        !cli.includes("callback.executionStatus !== 'COMPLETED'")
+      )
+        errors.push('office callback or tool adapter');
+    } else {
+      if (
+        !cli.includes(`searchParams.set('audience', '${audience}')`) ||
+        !cli.includes(
+          "post('callback', { attemptId: bootstrap.attemptId, result })",
+        ) ||
+        !cli.includes("result = { status: 'COMPLETED', answerText }") ||
+        cli.includes('/lark-office/tool') ||
+        (identity === 'smoke'
+          ? !cli.includes('answerText !== `42 | ${bootstrap.smokeReference}`')
+          : !cli.includes('bootstrap.instruction.length > 1_000') ||
+            !cli.includes('answerText.length > 3_500'))
+      )
+        errors.push('question callback or audience');
+    }
+    if (
+      !cli.includes('event.inputs?.bootstrap_capability') ||
+      !cli.includes('/github/actions/executions/${executionId}/${endpoint}') ||
+      !cli.includes("'/codex/proxy/v1'") ||
+      !cli.includes("'codex/session'") ||
+      !cli.includes("'bootstrap'")
+    )
+      errors.push('question session boundary');
+  } else {
+    const env = fields(job.env);
+    if (
+      env.DEEPAUTO_GATEWAY_URL !== '${{ vars.DEEPAUTO_GATEWAY_URL }}' ||
+      env[analysis ? 'DEEPAUTO_ANALYSIS_EXECUTION_ID' : 'EXECUTION_ID'] !==
+        '${{ inputs.execution_id }}'
+    )
+      errors.push('remote execution inputs');
+    if (analysis) {
+      const bootstrap = steps.findIndex(
+        (step) =>
+          typeof step.run === 'string' &&
+          step.run.includes(
+            '/github/actions/analyses/${encodeURIComponent(process.env.DEEPAUTO_ANALYSIS_EXECUTION_ID)}/bootstrap',
+          ),
+      );
+      const runner = executable(read(analysisRunner));
+      const failure = executable(read(analysisFailure));
+      const image = executable(read(analysisImage));
+      if (
+        bootstrap < 0 ||
+        fields(steps[bootstrap]?.env).DEEPAUTO_BOOTSTRAP_CAPABILITY !==
+          '${{ inputs.bootstrap_capability }}' ||
+        !runs[bootstrap]?.includes(`&audience=${audience}`) ||
+        !runs.includes(`node ${analysisRunner}`) ||
+        !runs.includes(`node ${analysisFailure}`) ||
+        !runs.some((run) =>
+          run.includes(
+            `--file ${analysisImage} --tag deepauto-analysis-model:local`,
+          ),
+        ) ||
+        !image.includes(
+          'COPY repository-analysis-model.mjs /opt/deepauto/model.mjs',
+        ) ||
+        !image.includes('ENTRYPOINT ["node", "/opt/deepauto/model.mjs"]') ||
+        !runner.includes("'--network', 'none', '--read-only'") ||
+        !runner.includes('/codex/analysis-proxy/v1/responses') ||
+        !runner.includes('/github/actions/analyses/${executionId}/${path}') ||
+        !runner.includes(
+          `post('callback', { ...result, version: '${policy.callbackSchema}'`,
+        ) ||
+        !failure.includes('/github/actions/analyses/${execution}/callback') ||
+        !failure.includes(`version: '${policy.callbackSchema}'`) ||
+        ![runner, failure].every((source) =>
+          source.includes(`&audience=${audience}`),
+        )
+      )
+        errors.push('analysis runner or callback adapter');
+      cli = executable(read(analysisModel));
+    } else {
+      const start = runs.find((run) =>
+        run.includes('/github/actions/executions/${EXECUTION_ID}/bootstrap'),
+      );
+      const callback = runs.find((run) =>
+        run.includes('/github/actions/executions/${EXECUTION_ID}/callback'),
+      );
+      if (
+        env.DEEPAUTO_BOOTSTRAP_CAPABILITY !==
+          '${{ inputs.bootstrap_capability }}' ||
+        !start?.includes(`&audience=${audience}`) ||
+        !callback?.includes(`&audience=${audience}`) ||
+        !start.includes(
+          '/github/actions/executions/${EXECUTION_ID}/codex/session',
+        ) ||
+        !callback.includes('const body = { attemptId, result, events }') ||
+        !callback.includes('gh pr create')
+      )
+        errors.push('PR-only adapter or callback');
+    }
+  }
+  const expectedSandbox =
+    policy.sandbox === 'workspace-write'
+      ? 'codex exec --ephemeral --sandbox workspace-write'
+      : "'exec', '--ephemeral', '--sandbox', 'read-only'";
+  if (
+    !cli.replace(/\s+/g, ' ').includes(expectedSandbox) ||
+    cli.match(/--sandbox\b/g)?.length !== 1 ||
+    /--(?:add-dir|dangerously-bypass-approvals-and-sandbox)\b/.test(cli)
+  )
+    errors.push('CLI sandbox');
+  return errors;
+}
+
+// The reader is passed by the offline verifier or an in-memory mutation fixture.
+// Parse the YAML tree before looking at scripts so another job or a description
+// cannot supply the required timeout, permissions or callback.
+export function checkExecutionWorkflow(
+  profile: ExecutionProfile,
+  read: FileReader,
+): string[] {
+  const { policy } = profile;
+  const errors: string[] = [];
+  try {
+    if (
+      profile.id !== policy.id ||
+      policy.workflowPath !== `.github/workflows/${policy.workflow}`
+    )
+      errors.push('workflow path');
+    const workflow = fields(YAML.parse(read(policy.workflowPath)));
+    if (
+      workflow['run-name'] !==
+      expectedRunTitle(profile.id, '${{ inputs.execution_id }}')
+    )
+      errors.push('execution run-name');
+    const on = fields(workflow.on);
+    const trigger = fields(on.workflow_dispatch);
+    const inputs = fields(trigger.inputs);
+    if (
+      !keys(on, ['workflow_dispatch']) ||
+      !keys(trigger, ['inputs']) ||
+      !keys(inputs, ['execution_id', 'bootstrap_capability']) ||
+      !Object.values(inputs).every((value) => {
+        const input = fields(value);
+        return (
+          input.required === true &&
+          input.type === 'string' &&
+          Object.keys(input).every((key) =>
+            ['description', 'type', 'required'].includes(key),
+          )
+        );
+      })
+    )
+      errors.push('dispatch trigger or inputs');
+    const jobs = fields(workflow.jobs);
+    const name = jobForCallback[policy.callbackSchema];
+    const job = fields(jobs[name]);
+    const code = name === 'execute';
+    if (
+      !keys(jobs, code ? ['verify-executor-image', name] : [name]) ||
+      (code &&
+        (job.needs !== 'verify-executor-image' ||
+          !permissionsMatch(
+            fields(jobs['verify-executor-image']).permissions ?? {},
+            {},
+          )))
+    )
+      errors.push('unexpected workflow jobs or image job permissions');
+    if (job['timeout-minutes'] !== policy.maximumDurationMinutes)
+      errors.push('execution job timeout');
+    const expectedPermissions = {
+      'id-token': 'write',
+      ...(code
+        ? { contents: 'write', 'pull-requests': 'write', packages: 'read' }
+        : name === 'analyze'
+          ? { contents: 'read' }
+          : {}),
+    };
+    if (
+      !permissionsMatch(workflow.permissions, {}) ||
+      !permissionsMatch(job.permissions, expectedPermissions)
+    )
+      errors.push('execution permissions');
+    if (!Array.isArray(job.steps) || !job.steps.length)
+      return [...errors, 'missing execution steps'];
+    errors.push(...checksForAdapter(profile, job, job.steps.map(fields), read));
+  } catch {
+    errors.push('invalid workflow structure or missing adapter');
+  }
+  return errors;
+}

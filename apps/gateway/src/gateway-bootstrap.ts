@@ -1,14 +1,11 @@
 import { existsSync } from 'node:fs';
 import {
-  codexFeishuAudience,
-  codexFeishuOfficeAudience,
-  codexFeishuOfficeWorkflow,
+  codexFeishuCapabilityId,
+  codexFeishuOfficeCapabilityId,
   codexFeishuPilotTextSchema,
-  codexFeishuWorkflow,
   codexGatewayOrigin,
-  codexSmokeAudience,
-  codexSmokeRepository,
-  codexSmokeRepositoryId,
+  codexSmokeCapabilityId,
+  defaultExecutionCapabilityId,
   larkOfficePilotSchema,
 } from '@deepauto/contracts';
 import {
@@ -39,6 +36,10 @@ import {
   createGatewayApp,
   type GatewayConfiguration,
 } from './app';
+import {
+  matchesWorkflowTrustPolicy,
+  workflowTrustPolicy,
+} from './execution-identity';
 import {
   createLarkIngress,
   type LarkIngressConfiguration,
@@ -232,6 +233,11 @@ function parseActionsConfiguration(environment: ParsedGatewayEnvironment) {
     ref: environment.DEEPAUTO_ACTIONS_OIDC_REF,
     eventName: environment.DEEPAUTO_ACTIONS_OIDC_EVENT_NAME,
   });
+  if (
+    policy &&
+    !matchesWorkflowTrustPolicy(defaultExecutionCapabilityId, policy)
+  )
+    throw new Error('Gateway configuration is invalid');
   return policy ? { oidcTrustPolicy: policy } : undefined;
 }
 
@@ -271,14 +277,7 @@ function parseCodexSmokeConfiguration(
       environment.DEEPAUTO_ACTIONS_TRACE_ENABLED === 'true'
         ? (event) => console.info(JSON.stringify(event))
         : undefined,
-    oidcTrustPolicy: {
-      audience: codexSmokeAudience,
-      repository: codexSmokeRepository,
-      repositoryId: codexSmokeRepositoryId,
-      workflowRef: `${codexSmokeRepository}/.github/workflows/codex.yml@refs/heads/main`,
-      ref: 'refs/heads/main',
-      eventName: 'workflow_dispatch',
-    },
+    oidcTrustPolicy: workflowTrustPolicy(codexSmokeCapabilityId),
     proxy: { ...proxy, sessionTtlMilliseconds: 10 * 60_000 },
   };
 }
@@ -303,14 +302,7 @@ function parseCodexFeishuConfiguration(
       appId: scope.appId,
       tenantKey: scope.tenantKey,
     },
-    oidcTrustPolicy: {
-      audience: codexFeishuAudience,
-      repository: codexSmokeRepository,
-      repositoryId: codexSmokeRepositoryId,
-      workflowRef: `${codexSmokeRepository}/.github/workflows/${codexFeishuWorkflow}@refs/heads/main`,
-      ref: 'refs/heads/main',
-      eventName: 'workflow_dispatch',
-    },
+    oidcTrustPolicy: workflowTrustPolicy(codexFeishuCapabilityId),
     proxy: { ...proxy, sessionTtlMilliseconds: 10 * 60_000 },
   };
 }
@@ -454,11 +446,7 @@ function parseLarkOffice(
         ...feishu.scope,
         office: { memberId: pilot.memberId, groupChatId: pilot.groupChatId },
       },
-      oidcTrustPolicy: {
-        ...feishu.oidcTrustPolicy,
-        audience: codexFeishuOfficeAudience,
-        workflowRef: `${codexSmokeRepository}/.github/workflows/${codexFeishuOfficeWorkflow}@refs/heads/main`,
-      },
+      oidcTrustPolicy: workflowTrustPolicy(codexFeishuOfficeCapabilityId),
       service: {
         pilot,
         botOpenId: lark.botOpenId,
@@ -762,6 +750,9 @@ export function parseGatewayConfiguration(
         githubPullRequestInspector: githubAppCredentials
           ? createGitHubAppPullRequestInspector(githubAppCredentials)
           : undefined,
+        githubCodePermissionReader: githubAppCredentials
+          ? createGitHubAppRepositoryPermissionReader(githubAppCredentials)
+          : undefined,
         githubPullRequestReviewReader: githubAppCredentials
           ? createGitHubAppPullRequestReviewReader(githubAppCredentials)
           : undefined,
@@ -773,14 +764,10 @@ export function parseGatewayConfiguration(
                 enabled:
                   parsed.data.LARK_REPOSITORY_ANALYSIS_ENABLED === 'true',
                 cipher: createLarkTokenCipher(lark.encryptionKey),
-                oidcTrustPolicy: {
-                  ...githubActions.oidcTrustPolicy,
-                  workflowRef:
-                    githubActions.oidcTrustPolicy.workflowRef.replace(
-                      '/deepauto-execute.yml@',
-                      '/deepauto-analyze.yml@',
-                    ),
-                },
+                oidcTrustPolicy: workflowTrustPolicy(
+                  'repository.analyze.v1',
+                  githubActions.oidcTrustPolicy,
+                ),
                 controller:
                   createGitHubAppWorkflowController(githubAppCredentials),
                 issueReadToken: () =>

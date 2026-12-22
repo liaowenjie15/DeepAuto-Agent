@@ -61,6 +61,7 @@ test('notification timeouts persist UNKNOWN without consuming finalReply or repe
     close: mock(),
   };
   const executor = { getStatus: mock() };
+  const router = { forBoundExecution: mock(() => ({ executor })) };
   const runtime = startLarkProgressRuntime(
     prisma as never,
     {
@@ -71,7 +72,7 @@ test('notification timeouts persist UNKNOWN without consuming finalReply or repe
       enabled: false,
     },
     client as never,
-    executor as never,
+    router as never,
   );
   await runtime.close();
   expect(client.reply).toHaveBeenCalledTimes(1);
@@ -81,5 +82,6 @@ test('notification timeouts persist UNKNOWN without consuming finalReply or repe
     }),
   );
   expect(client.close).not.toHaveBeenCalled();
+  expect(router.forBoundExecution).not.toHaveBeenCalled();
   expect(executor.getStatus).not.toHaveBeenCalled();
 });

@@ -9,6 +9,8 @@ import {
   larkOfficeCliVersion,
   larkOfficeSkillCount,
 } from '../packages/contracts/src/codex-feishu-office';
+import { executionProfiles } from '../packages/contracts/src/execution-profile';
+import { checkExecutionWorkflow } from './execution-profile-checks';
 
 const root = process.cwd();
 const errors: string[] = [];
@@ -19,7 +21,8 @@ const packageScripts = JSON.parse(
   readFileSync(join(root, 'package.json'), 'utf8'),
 ) as { scripts?: Record<string, string> };
 
-for (const capability of capabilities) {
+for (const profile of executionProfiles) {
+  const { policy: capability } = profile;
   const workflowPath = join(root, capability.workflowPath);
   if (!existsSync(workflowPath)) {
     errors.push(
@@ -29,20 +32,10 @@ for (const capability of capabilities) {
   }
 
   const workflow = readFileSync(workflowPath, 'utf8');
-  if (!workflow.includes('workflow_dispatch:')) {
-    errors.push(`${capability.id}: workflow is not dispatchable`);
-  }
-  if (
-    !workflow
-      .split('\n')
-      .some(
-        (line) =>
-          line.trim() ===
-          `timeout-minutes: ${capability.maximumDurationMinutes}`,
-      )
-  ) {
-    errors.push(`${capability.id}: workflow timeout does not match registry`);
-  }
+  for (const error of checkExecutionWorkflow(profile, (path) =>
+    readFileSync(join(root, path), 'utf8'),
+  ))
+    errors.push(`${capability.id}: ${error}`);
   const analysisAdapter =
     capability.id === 'repository.analyze.v1'
       ? readFileSync(

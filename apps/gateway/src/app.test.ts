@@ -652,6 +652,8 @@ function questionFixture(profile: 'smoke' | 'feishu') {
   };
 }
 
+const safeProxyErrorBody = '{"error":"Codex upstream is unavailable"}';
+
 for (const profile of ['smoke', 'feishu'] as const) {
   test(`D05 ${profile} rechecks expiration and active execution after bounded body reading`, async () => {
     const invalidations = ['expiry', 'terminal'];
@@ -803,7 +805,7 @@ for (const profile of ['smoke', 'feishu'] as const) {
     expect(scoped.calls).toHaveLength(0);
   });
 
-  test(`B06 and C07 ${profile} preserves upstream failures with safe, optional local diagnostics`, async () => {
+  test(`B06 and C07 ${profile} preserves failure status without exposing upstream details (P2-E09)`, async () => {
     for (const tracing of [false, true]) {
       const fixture = questionFixture(profile);
       if (tracing) {
@@ -823,8 +825,9 @@ for (const profile of ['smoke', 'feishu'] as const) {
           };
         }
       }
+      const marker = `fixture-body-${profile}-${tracing}`;
       fixture.change({
-        upstream: new Response('fixture-body', {
+        upstream: new Response(JSON.stringify({ detail: marker }), {
           status: 429,
           headers: { 'content-type': 'application/problem+json' },
         }),
@@ -843,7 +846,9 @@ for (const profile of ['smoke', 'feishu'] as const) {
         'application/problem+json',
       );
       expect(response.headers.get('cache-control')).toBe('no-store');
-      expect(await response.text()).toBe('fixture-body');
+      const errorBody = await response.text();
+      expect(errorBody.includes(marker)).toBe(false);
+      expect(errorBody).toBe(safeProxyErrorBody);
       expect(fixture.events).toHaveLength(
         tracing && profile === 'smoke' ? 1 : 0,
       );
@@ -871,11 +876,81 @@ for (const profile of ['smoke', 'feishu'] as const) {
       fixture.change({ upstream: new Error('fixture-sensitive-upstream') });
       const failed = await request();
       expect(failed.status).toBe(502);
-      expect(await failed.text()).not.toContain('fixture-sensitive-upstream');
+      expect(failed.headers.get('cache-control')).toBe('no-store');
+      expect(failed.headers.get('content-type')).toBe('application/json');
+      const failedBody = await failed.text();
+      expect(failedBody).not.toContain('fixture-sensitive-upstream');
+      expect(failedBody).toBe(safeProxyErrorBody);
       expect(fixture.calls).toHaveLength(2);
       expect(fixture.events).toHaveLength(
         tracing && profile === 'smoke' ? 1 : 0,
       );
+    }
+  });
+
+  test(`P2-E09 ${profile} discards an open error stream and untrusted response metadata`, async () => {
+    const fixture = questionFixture(profile);
+    let cancellations = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('fixture-body'));
+      },
+      cancel() {
+        cancellations++;
+      },
+    });
+    fixture.change({
+      upstream: new Response(stream, {
+        status: 503,
+        statusText: 'fixture-status',
+        headers: {
+          'content-type': 'text/event-stream; detail=fixture-detail',
+          'x-upstream-note': 'fixture-header',
+        },
+      }),
+    });
+    const app = createGatewayApp(fixture.configuration);
+    const access = await fixture.token();
+    const request = () =>
+      app.request('/codex/proxy/v1/responses', {
+        method: 'POST',
+        body: '{}',
+        headers: { authorization: `Bearer ${access}` },
+      });
+    const response = await request();
+    expect(cancellations).toBe(1);
+    expect(response.status).toBe(503);
+    expect(response.statusText).not.toContain('fixture-status');
+    expect(response.headers.has('x-upstream-note')).toBe(false);
+    expect(response.headers.get('content-type')).toBe('application/json');
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(await response.text()).toBe(safeProxyErrorBody);
+
+    fixture.change({
+      upstream: new Response(null, {
+        status: 307,
+        headers: {
+          location: 'https://example.test/fixture-redirect',
+          'content-type': 'application/problem+json; detail=fixture-detail',
+        },
+      }),
+    });
+    const redirect = await request();
+    expect(redirect.status).toBe(307);
+    expect(redirect.headers.has('location')).toBe(false);
+    expect(redirect.headers.get('content-type')).toBe(
+      'application/problem+json',
+    );
+    expect(await redirect.text()).toBe(safeProxyErrorBody);
+
+    for (const upstream of [
+      Response.error(),
+      new Response(null, { status: 304 }),
+    ]) {
+      fixture.change({ upstream });
+      const failed = await request();
+      expect(failed.status).toBe(502);
+      expect(await failed.text()).toBe(safeProxyErrorBody);
     }
   });
 }
@@ -937,5 +1012,53 @@ test('D07 smoke reads a fresh callback time after a delayed request body', async
   );
   expect(checkedAt).toEqual(deadline);
   expect(response.status).toBe(409);
+  expect(fixture.calls).toHaveLength(0);
+});
+
+test('P2-E01/E02: matching audience alone cannot authorize a different workflow', async () => {
+  const fixture = questionFixture('feishu');
+  const qa = fixture.configuration.codexFeishu;
+  if (!qa) throw new Error('Missing Feishu fixture');
+  const analysis = `${qa.oidcTrustPolicy.repository}/.github/workflows/deepauto-analyze.yml@refs/heads/main`;
+  const code = {
+    oidcTrustPolicy: {
+      ...qa.oidcTrustPolicy,
+      audience: 'deepauto-actions',
+      workflowRef: analysis.replace('deepauto-analyze', 'deepauto-execute'),
+    },
+    verifyOidcToken: async () => ({
+      ...fixture.claims,
+      workflow_ref: analysis,
+    }),
+  };
+  expect(() =>
+    createGatewayApp({
+      ...fixture.configuration,
+      githubActions: {
+        ...code,
+        oidcTrustPolicy: { ...code.oidcTrustPolicy, workflowRef: analysis },
+      },
+    }),
+  ).toThrow('code workflow OIDC policy');
+  const gateway = createGatewayApp({
+    ...fixture.configuration,
+    githubActions: code,
+  });
+  fixture.claims.workflow_ref = analysis;
+  for (const suffix of ['bootstrap', 'codex/session', 'callback']) {
+    const response = await gateway.fetch(
+      new Request(
+        `http://localhost/github/actions/executions/synthetic/${suffix}`,
+        {
+          method: 'POST',
+          headers: { authorization: 'Bearer synthetic' },
+          body: '{}',
+        },
+      ),
+    );
+    expect(response.status).toBe(401);
+  }
+  expect(fixture.counts()).toEqual({ consumes: 0, callbacks: 0 });
+  expect(fixture.checks).toHaveLength(0);
   expect(fixture.calls).toHaveLength(0);
 });

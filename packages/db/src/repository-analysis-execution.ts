@@ -85,6 +85,10 @@ export async function getActiveRepositoryAnalysis(
     execution.attempt.number !== execution.attempt.job.currentAttemptNumber ||
     (!closing && !isCurrentRepositoryAnalysisBudget(row.budget)) ||
     snapshot.data.id !== 'repository.analyze.v1' ||
+    execution.attempt.job.capabilityId !== execution.capabilityId ||
+    execution.attempt.job.capabilityPolicyHash !==
+      execution.capabilityPolicyHash ||
+    message.kind !== 'REPOSITORY_ANALYSIS' ||
     row.repositoryId !== repositoryId ||
     (!closing && row.policyVersion !== analysisPolicyVersion) ||
     row.budgetHash !== analysisHash(row.budget) ||

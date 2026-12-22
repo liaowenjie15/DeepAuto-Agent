@@ -16,6 +16,10 @@ const prisma = createPrismaClient(environment.databaseUrl);
 const testPrefix = `gateway-integration-${crypto.randomUUID()}`;
 const workspaceId = `${testPrefix}-workspace`;
 const webhookSecret = 'test-webhook-secret';
+const codePermissionReader = {
+  read: async (identity: { githubUserId: string; repositoryId: string }) =>
+    identity.githubUserId === '8' && identity.repositoryId === '42' ? 'write' as const : null,
+};
 const trustedPullRequestInspector = {
   inspect: async () => ({ isFork: false }),
 };
@@ -68,7 +72,7 @@ afterAll(async () => {
 test('accepts an authorized signed GitHub command and deduplicates its delivery', async () => {
   await prisma.workspace.create({ data: { id: workspaceId } });
   const member = await prisma.workspaceMember.create({
-    data: { workspaceId, githubUserId: '8' },
+    data: { workspaceId, githubUserId: '8', githubLogin: 'synthetic' },
   });
   await prisma.workspaceRepository.create({
     data: { workspaceId, providerRepositoryId: '42' },
@@ -79,6 +83,7 @@ test('accepts an authorized signed GitHub command and deduplicates its delivery'
     githubWorkspaceId: workspaceId,
     githubBotMention: '@deepauto',
     githubPullRequestInspector: trustedPullRequestInspector,
+    githubCodePermissionReader: codePermissionReader,
     pilotAdmission: {
       enabled: true,
       allowedWorkspaceIds: [workspaceId],
@@ -108,6 +113,65 @@ test('accepts an authorized signed GitHub command and deduplicates its delivery'
   expect(
     await prisma.job.count({ where: { invocation: { workspaceId } } }),
   ).toBe(1);
+});
+
+test('P2-PR R01/R04 issue and inline comments require a verified numeric author and current permission', async () => {
+  await prisma.workspace.create({ data: { id: workspaceId } });
+  await prisma.workspaceMember.create({
+    data: { workspaceId, githubUserId: '8', githubLogin: 'synthetic' },
+  });
+  await prisma.workspaceRepository.create({
+    data: { workspaceId, providerRepositoryId: '42' },
+  });
+  let allowed = false;
+  let inspected = 0;
+  let checked = 0;
+  const app = createGatewayApp({
+    prisma,
+    githubWebhookSecret: webhookSecret,
+    githubWorkspaceId: workspaceId,
+    githubBotMention: '@deepauto',
+    githubPullRequestInspector: {
+      inspect: async () => {
+        inspected++;
+        return { isFork: false };
+      },
+    },
+    githubCodePermissionReader: {
+      read: async (identity) => {
+        checked++;
+        return allowed && identity.githubUserId === '8'
+          ? ('write' as const)
+          : null;
+      },
+    },
+  });
+  const issue = payload({ issue: { number: 7 } });
+  expect(
+    (await app.fetch(signedRequest(issue, crypto.randomUUID()))).status,
+  ).toBe(403);
+  allowed = true;
+  expect(
+    (await app.fetch(signedRequest(issue, crypto.randomUUID()))).status,
+  ).toBe(202);
+  expect(inspected).toBe(0);
+  const commit = 'a'.repeat(40);
+  const inline = signedRequest(
+    payload({
+      pull_request: { number: 7, head: { sha: commit } },
+      comment: { ...payload().comment, path: 'src/task.ts', commit_id: commit },
+    }),
+    crypto.randomUUID(),
+  );
+  inline.headers.set('x-github-event', 'pull_request_review_comment');
+  expect((await app.fetch(inline)).status).toBe(202);
+  expect(inspected).toBe(1);
+  expect(checked).toBe(3);
+  expect(
+    await prisma.invocation.count({
+      where: { workspaceId, githubCommentAuthorId: '8', job: { isNot: null } },
+    }),
+  ).toBe(2);
 });
 
 test('rejects pull-request comments when fork inspection is unavailable', async () => {
@@ -198,7 +262,7 @@ test('rejects fork pull-request comments before creating a Job', async () => {
 test('pauses approved GitHub commands before creating a Job, then resumes without restarting', async () => {
   await prisma.workspace.create({ data: { id: workspaceId } });
   const member = await prisma.workspaceMember.create({
-    data: { workspaceId, githubUserId: '8' },
+    data: { workspaceId, githubUserId: '8', githubLogin: 'synthetic' },
   });
   await prisma.workspaceRepository.create({
     data: { workspaceId, providerRepositoryId: '42' },
@@ -210,6 +274,7 @@ test('pauses approved GitHub commands before creating a Job, then resumes withou
     githubWorkspaceId: workspaceId,
     githubBotMention: '@deepauto',
     githubPullRequestInspector: trustedPullRequestInspector,
+    githubCodePermissionReader: codePermissionReader,
     pilotAdmission: () => pilotAdmission,
   });
 
@@ -336,6 +401,8 @@ test('reports and cancels only the caller-owned queued conversation Job', async 
     source: 'github',
     workspaceId,
     actorId: member.id,
+    githubCommentAuthorId: '8',
+    repositoryId: '42',
     conversationKey: 'github:42:7',
     anchor: 'pull-request',
     instruction: 'Fix the failing test',
@@ -413,6 +480,8 @@ test('allows an operator to request cancellation of another member current execu
     source: 'github',
     workspaceId,
     actorId: owner.id,
+    githubCommentAuthorId: '9',
+    repositoryId: '42',
     conversationKey: 'github:42:7',
     anchor: 'pull-request',
     instruction: 'Fix the failing test',
@@ -490,6 +559,8 @@ test('does not let a member use the operator command or treat a bare Job ID as a
     source: 'github',
     workspaceId,
     actorId: owner.id,
+    githubCommentAuthorId: '9',
+    repositoryId: '42',
     conversationKey: 'github:42:7',
     anchor: 'pull-request',
     instruction: 'Fix the failing test',

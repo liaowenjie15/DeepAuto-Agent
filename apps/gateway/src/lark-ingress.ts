@@ -13,6 +13,7 @@ import type {
   GitHubRepositoryPermissionReader,
 } from '@deepauto/github';
 import { type FeishuClient, parseLarkSdkMessage } from '@deepauto/lark';
+import { admitFeishuCodex } from './admit-feishu-codex';
 import {
   type GitHubAutomationTargetParseResult,
   isGitHubAutomationRequest,
@@ -403,16 +404,20 @@ export function createLarkIngress(
           }
           if (isLarkRepositoryAnalysisInstruction(authorized.instruction))
             return;
-          await dependencies.createOrGetLarkMessage(prisma, {
-            authorized,
-            anchor: message.anchor,
-            senderOpenId: message.senderOpenId,
-            chatType: message.chatType,
-            codexFeishu: {
+          await admitFeishuCodex(
+            prisma,
+            {
+              kind: 'office',
+              authorized,
+              anchor: message.anchor,
+              senderOpenId: message.senderOpenId,
+              chatType: message.chatType,
               idempotencyKey: message.invocation.idempotencyKey,
+              officePilot: office.pilot,
               officePolicyHash: officePolicyHash(office.pilot, officeRequest),
             },
-          });
+            dependencies.createOrGetLarkMessage,
+          );
         }
       } catch {
         reportRejected('office_operation_unavailable');
@@ -441,13 +446,23 @@ export function createLarkIngress(
       authorized.instruction === plainText &&
       pilot.texts.includes(plainText)
     ) {
-      await dependencies.createOrGetLarkMessage(prisma, {
-        authorized,
-        anchor: message.anchor,
-        senderOpenId: message.senderOpenId,
-        chatType: message.chatType,
-        codexFeishu: { idempotencyKey: message.invocation.idempotencyKey },
-      });
+      if (!canAccept()) return;
+      try {
+        await admitFeishuCodex(
+          prisma,
+          {
+            kind: 'qa',
+            authorized,
+            anchor: message.anchor,
+            senderOpenId: message.senderOpenId,
+            chatType: message.chatType,
+            idempotencyKey: message.invocation.idempotencyKey,
+          },
+          dependencies.createOrGetLarkMessage,
+        );
+      } catch {
+        reportRejected('feishu_codex_admission_failed');
+      }
       return;
     }
     if (configuration.taskControlEnabled === false && command) return;

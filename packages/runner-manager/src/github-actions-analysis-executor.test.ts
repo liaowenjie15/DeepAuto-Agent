@@ -11,6 +11,7 @@ test('dispatches only the analysis workflow and denies cancellation of a run wit
       cancelRun,
       getRun: async () => ({
         id: 99,
+        runAttempt: 1,
         status: 'in_progress',
         conclusion: null,
         displayTitle: 'DeepAuto analysis different-execution',
@@ -32,7 +33,11 @@ test('dispatches only the analysis workflow and denies cancellation of a run wit
     },
   });
   await expect(
-    executor.cancel({ executionId: 'analysis-1', externalRunId: 99n }),
+    executor.cancel({
+      executionId: 'analysis-1',
+      externalRunId: 99n,
+      externalRunAttempt: 1,
+    }),
   ).rejects.toThrow('identity mismatch');
   expect(cancelRun).not.toHaveBeenCalled();
 });

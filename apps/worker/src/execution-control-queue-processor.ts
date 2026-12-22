@@ -7,6 +7,8 @@ import {
 } from './execution-control';
 
 const defaultReconciliationDelayMilliseconds = 5_000;
+// Same lease as the default BullMQ Worker used by the control runtime.
+const controlLeaseMilliseconds = 30_000;
 
 type ProcessExecutionControl = typeof processExecutionControl;
 
@@ -41,12 +43,27 @@ export function createExecutionControlQueueProcessor(
   const now = options.now ?? Date.now;
 
   return async (job, token) => {
+    const { outboxEventId } = job.data;
     const result = await process(
       {
-        outboxEventId: job.data.outboxEventId,
+        outboxEventId,
         maximumReconciliationAttempts: options.maximumReconciliationAttempts,
       },
-      dependencies,
+      {
+        ...dependencies,
+        // Only the worker may attest a stall recovery. Never accept owner
+        // information from the payload or persist the queue's lock token.
+        controlLease: {
+          queue: job.queueQualifiedName,
+          stalledCount: job.stalledCounter,
+          isCurrent: async () =>
+            !!token &&
+            token !== '0' &&
+            job.id === `execution-control-${outboxEventId}` &&
+            job.name === 'execution-control' &&
+            (await job.extendLock(token, controlLeaseMilliseconds)) === 1,
+        },
+      },
     );
     if (result.status !== 'retry') return result;
 

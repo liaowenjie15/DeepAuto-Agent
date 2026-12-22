@@ -1,0 +1,124 @@
+# 统一 Agent 执行基础
+
+第二阶段将已授权 Job 的派发、进度查询、对账和取消接到同一个 Worker 执行器目录。准入仍由各业务入口决定。队列只传递标识，执行依据来自数据库。本文描述代码和切换条件，验收结果由独立报告记录。
+
+## 五类执行约定
+
+策略唯一来源为 `packages/contracts/src/capability-registry.ts` 的 `registeredExecutionCapabilities`。同目录 `execution-profile.ts` 只补充运行时绑定。每个 Run 的完整标题必须等于表中前缀、一个 ASCII 空格和完整 executionId 的拼接。工作流时限取实际执行 Job。
+
+| 能力 | 来源及依据 | 工作流与时限 | Run 标题前缀 | 权限、结果协议与交付 |
+| --- | --- | --- | --- | --- |
+| `codex.smoke.v1` | INTERNAL，专用工作区和合成编号 | `codex.yml`，10 分钟 | `DeepAuto Codex smoke` | 只读、无工具，`codex-smoke-result.v1` 严格核对本轮 `42 \| <reference>` |
+| `codex.feishu-qa.v1` | FEISHU，`CODEX_FEISHU_QA` | `deepauto-feishu-codex.yml`，10 分钟 | `DeepAuto Feishu Codex` | 只读、无工具，`codex-feishu-result.v1` 受理后由 Worker 回原消息 |
+| `codex.feishu-office.v1` | FEISHU，`CODEX_FEISHU_OFFICE` 和独立办公策略 | `deepauto-feishu-office.yml`，10 分钟 | `DeepAuto Feishu Office` | Runner 只读，`gateway-feishu-office`，`codex-feishu-office-result.v1` 按收据或专用回复交付 |
+| `repository.analyze.v1` | FEISHU，`REPOSITORY_ANALYSIS`、固定提交和预算 | `deepauto-analyze.yml`，35 分钟 | `DeepAuto analysis` | 只读，专用代理校验预算与证据，`repository-analysis-result.v1` 按分析协议保存报告 |
+| `repository.change-pr.v1` | GITHUB 或 FEISHU，授权仓库、主体及适用的确认计划 | `deepauto-execute.yml`，45 分钟 | `DeepAuto execution` | `workspace-write`，`execution-result.v1`，代码仅通过 PR 交付 |
+
+前三类固定仓库 `liaowenjie15/DeepAuto-Agent`、数字 ID `1423344804`、`refs/heads/main`、`workflow_dispatch`、首次 `run_attempt=1`。各自 audience 依次为 `deepauto-codex-smoke-v1`、`deepauto-codex-feishu-v1`、`deepauto-codex-feishu-office-v1`。分析和代码沿用服务端仓库配置与 `deepauto-actions`，完整 workflow_ref 和协议各自校验。独立 PR Review 使用 `PrReviewExecution` 和 `deepauto-review.yml`，GitHub Automation 继续使用原授权快照与专用执行链路。
+
+## 生产调用图
+
+以下文件名分别相对 `apps/gateway/src`、`apps/worker/src` 和各包的 `src`。
+
+```text
+内部 enqueueCodexSmoke / Gateway 现有 SDK 与 Webhook 入口
+  ├─ lark-ingress → admitFeishuCodex → createOrGetLarkMessage
+  ├─ createLarkRepositoryAnalysis / createAuthorizedLarkJob
+  └─ dispatcher → createOrGetInvocationJob
+       ↓ 各自在原准入事务中使用 invocationJobData + enqueueInvocationJob
+PostgreSQL → JOB_ENQUEUE（首次 queueSequence=0）→ BullMQ { jobId }
+       ↓ github-actions-worker-runtime → github-actions-queue-processor
+executeQueuedGitHubActionsJob → getQueuedExecutionJob → queuedScopeFailure
+       ↓ tryClaimConversation → isJobAtConversationHead
+resolveQueuedExecution → router.forQueuedJob → 仓库、任务关联及实时授权复核
+       ↓ startQueuedJobExecution → 抢占 Job → verifyClaimedExecution
+JobAttempt + Execution + callback claim 同一事务提交
+       ↓ transferConversationClaim → 选定的 executor.start 一次
+Actions → Gateway 工作流身份验证 → 领取、会话、专用回调
+       ↓ 原协议结算 Execution / JobAttempt / Job
+释放 Outbox → 按所有者释放会话 → 对应能力的结果交付
+
+worker-bootstrap.startWorkerRuntime → createWorkerExecutionRouter → createExecutionRouter
+  ├─ execute-job → forQueuedJob
+  ├─ github-actions-execution-reconciler / lark-progress-runtime → forBoundExecution
+  └─ execution-control → forControl → 复用 forBoundExecution
+```
+
+- 目录启动时检查能力集合、重复项、工作流和适配器。前三类保留独立的受限 GitHub 请求控制器。代码和分析的查询、取消也使用相同的请求限制，每请求最长 15 秒，拒绝重定向并保留更早的取消信号。分析使用专用适配器。业务开关只限制适用的新任务。
+- `packages/db/src/queued-execution.ts` 让预检和抢占后的事务重读使用同一投影。按原 Job、轮次、会话、Invocation、仓库、来源、策略和身份关联比对。事务内复核启用仓库、成员与适用的 OAuth 绑定。冲突抛出 `QueuedExecutionConflict` 回滚，仅对仍可领取的原轮次拒绝。数据库故障保留基础设施错误语义。网络请求在事务外进行。
+- 普通 GitHub 评论从已验签的 `comment.user.id` 取得原作者数字 ID。Gateway 核实成员、仓库与当前 write、maintain 或 admin 权限，PR 评论还须通过同仓检查。准入事务将数字 ID 写入 `Invocation.githubCommentAuthorId`，数据库禁止修改或事后补填。按投递或评论去重时必须匹配原作者。登录名只用于定位协作者，权限响应必须匹配原数字 ID。
+- Worker 预检要求活跃成员当前仍对应原作者，再用原 ID 查询实时仓库权限。抢占事务重读原 Invocation，对匹配的成员和启用仓库加共享行锁至提交。已重绑、已失权或缺失证据时拒绝派发。事务内冲突会回滚 Attempt，再按原 Job 和原轮次记录拒绝。飞书代码任务仍须校验 OAuth 绑定、角色和相应的 chat 或计划依据。独立 Automation 使用自身授权快照。
+- 同一会话非队首或锁被占用时延后。移交失败走 `settleExecutionDispatchFailure`，不对外派发。锁按本次临时所有者或原 executionId 释放。`executeQueuedJob` 仍只服务独立的本地 Harness。
+
+## 第三阶段问答录入接口
+
+`apps/gateway/src/admit-feishu-codex.ts` 导出内部 `admitFeishuCodex(prisma, input)`。真实调用见 `lark-ingress.ts` 的试点问答与办公分支。调用方先通过 SDK 事件解析、领导租约、app、租户、工作区、活跃成员、发送者、允许群与群 @ 或私聊范围核对。保留开关、试点成员、精确纯文本白名单、附件、控制命令、分析和办公保留文本的优先级。普通未命中消息仍走原路径。
+
+```ts
+const { created, kind, jobId } = await admitFeishuCodex(prisma, {
+  kind: 'qa',
+  authorized,
+  anchor,
+  senderOpenId,
+  chatType,
+  idempotencyKey: message.invocation.idempotencyKey,
+})
+```
+
+这些参数由受信入口产生。服务端选择 `kind`，外部消息不能传入能力、workflow、仓库或权限。问答禁止携带办公字段。办公传入 `kind: 'office'`、`officePilot` 和 `officePolicyHash`，按具体请求与目标重新核对。该 hash 和 Job 的 `capabilityPolicyHash` 各有用途。
+
+返回值取自持久化的首次路由。`created` 表示是否新建，`kind` 与 `jobId` 指向原记录，首次路由没有 Job 时不得补建。重复消息须通过原身份核对。拒绝参数返回固定异常 `INVALID_FEISHU_CODEX_ADMISSION`，落库异常为 `FEISHU_CODEX_ADMISSION_FAILED`。已选云端的消息遇错即结束本次处理，禁止改走旧直答。下一阶段若需超过 1000 字符、其他内容类型或工具，先重新评估入参版本、无工具约束与数据范围。
+
+## 旧任务与可信绑定
+
+- 新 Job 只从明确的已登记 ID 和允许来源生成 v1 快照。无 ID、未知能力、来源不符、hash 或内容不符均拒绝。运行时绑定不进入持久化策略，原规范化与 hash 算法保持不变。
+- 排队的飞书问答、办公和分析要求策略与当前登记值一致。smoke 和代码只允许经校验的同版 owner 元数据差异。Execution 继承事务内匹配的原快照。合法旧任务不会被重写为新策略。
+- 历史普通 GitHub 评论若缺少原作者数字 ID，排队或重试时按 `EXECUTION_AUTHORITY_DENIED` 拒绝，不从当前账号、登录名或飞书绑定回填。已启动的任务按原记录收尾，不重新执行试点准入。`packages/db/src/execution-binding.ts` 核对原 Execution、Job、当前 Attempt、来源、仓库、策略和业务关联。缺失或错误绑定停止外部控制。
+- 历史空能力仅供原代码执行查询和收尾。必须符合 `codeExecutionCapabilityWhere` 及目录内的来源、锚点、Job、仓库和关联证据。空策略不能夹带残余 hash 或策略内容。内部、问答、办公、分析、独立 Review、Automation 和未知非空能力不能使用此兼容路径。
+
+## Gateway 与会话
+
+`execution-identity.ts` 从受信配置和执行规则生成校验条件。`gateway-bootstrap.ts`、`app.ts` 与 `repository-analysis-routes.ts` 保留签名、issuer、audience、仓库与数字 ID、workflow_ref、ref、事件、Run 和 attempt 核对。领取、会话及回调仍须匹配数据库中的原任务。分析和通用回调各自使用原 schema。
+
+第一阶段的受限监听器仍按 `actions-ingress.ts` 的方法与路径白名单工作。smoke 和问答使用 `/github/actions/executions/:executionId/...` 与 `/codex/proxy/v1/responses`。保留读体后复核、SSE、取消、上游状态和 120 秒空闲窗口。办公工具只在原办公配置完整启用时使用同一 Gateway runtime 的 230 秒路径。分析使用 `/github/actions/analyses/:executionId/...` 和 `/codex/analysis-proxy/v1/responses`。分析与代码仍走原主入口，两个专用地址与 `DEEPAUTO_GATEWAY_URL` 含义不变。
+
+问答由 `acceptCodexFeishuCallback` 受理后交付。办公保留工具操作去重、写入收据、未知状态和 Gateway 专用回复。私聊受保护内容仅在原成员、当前用户 OAuth、唯一指定资源、范围、大小与审计均通过时供本次回复在内存使用。禁止机器人兜底、截短后提交、记录正文或重复交付。
+
+## 失败与恢复
+
+| 观察点 | 处置 |
+| --- | --- |
+| `UNKNOWN_CAPABILITY`、`INVALID_SNAPSHOT`、`SOURCE_DENIED`、`INCOMPATIBLE_POLICY`、`UNAVAILABLE_CAPABILITY` | 核对登记表、来源、冻结策略和该能力配置。拒绝新执行，不新增 Attempt |
+| 派发响应不明 | smoke、分析保留原执行等待领取或过期。问答与办公只将已知 HTTP 400、401、403、404、422 视作明确拒绝。代码派发失败只有在未领取时才能结算，已分类的临时基础设施错误按原上限最多自动重试两次，已提交取消意图时禁止重试。禁止手工补发 |
+| 未绑定 Run | `retry-outbox-publisher.ts` 扫描未领取过期。保留取消意图，无权从列表、标题片段或时间推测 Run |
+| 已绑定 Run | 只读查询指定已保存的 Run 和轮次，校验完整标题、Run ID 和轮次。前三类只允许第一轮。GitHub 成功仍需有效业务回调，过期后确认原轮次成功但无回调时按 `FAILED / CALLBACK_REJECTED` 处理 |
+| 取消与释放 | 控制队列消息只取 `outboxEventId`。前三类取消只读状态。代码和分析先读原轮次，确认最新轮次仍为原绑定且可取消后，原子占用 `DISPATCHED / RESERVED`。取得写授权后再查最新轮次、完整标题和可取消状态，最后复核本地取消权 |
+| 取消控制重入 | 发送资格与只读对账次数分开。普通重入只查原轮次。仅同队列、同任务发生停顿恢复且能证明尚未进入发送阶段时，接管者才可重新核验并竞争发送资格 |
+| 取消结果不明 | 一旦进入 `SEND_STARTED` 就禁止补发。受理响应只表示请求获受理，业务终态仍须通过原回调或原轮次对账确认。历史 `DISPATCHED` 缺少发送阶段，保留原值，只读对账 |
+
+`settleExecutionDispatchFailure` 在原事务中按 Execution、Attempt、回调资格和原领取凭证摘要复核。派发失败和首次领取对同一条 Execution 做条件更新。领取先提交时，即使已经读到未绑定状态，派发失败也必须回滚。延迟的 503 或断连不能消费回调、追加重试或提前释放会话。Worker 仅在派发失败结算提交后主动释放已移交的锁。失败先提交时原领取凭证失效，旧 Run 无法再领取。
+
+### 取消的发送与对账
+
+1. 首次占用按原请求、请求人、运行中的执行绑定、未消费回调和初读计数做条件更新。`dispatchBindingHash` 绑定控制事件、请求、原请求人、队列和执行快照。`dispatchStallCount` 记录占用时 BullMQ 已检出的停顿次数。两者均不包含队列锁令牌。普通重入可以递增 `attemptCount`，在 `RESERVED` 期间为发送者保留最后一次机会。
+2. 生产消费者从 BullMQ 任务取得队列名、稳定任务编号和停顿次数，用本次处理的令牌确认仍持有租约。只有相同绑定、相同队列、停顿次数严格增加且仍为 `RESERVED` 才可接管。接管者必须重新执行原轮次和最新轮次查询、条件占用、写授权、最后远端查询及本地终检。普通重复入队、延后对账、失效租约或没有队列证明的占用都不能触发接管。
+3. `confirmExecutionCancellationDispatch` 在最后一次远端查询后锁定原 Job，核对当前 Attempt、运行中的 Execution、Run 绑定、未消费的回调资格、原取消意图和占用记录。终检使用当前占用的停顿次数，独立于只读对账计数。只有成功把 `RESERVED` 改为 `SEND_STARTED` 并提交事务的消费者才可发送一次 POST。代码的合法完成回调可先将意图置为 `SUPERSEDED`，分析保留独立的回调规则。
+4. 收到受理响应记为 `ACKNOWLEDGED`。发送后丢响应或收到错误时保留 `SEND_STARTED`。已占用但写授权或最后远端检查明确失败时记为 `ABORTED`。这些阶段都不能再申请发送。后续只对原轮次做有限对账。非终态对账默认上限 5 次，耗尽时计数、控制请求的 `FAILED` 和耗尽审计在同一事务提交。控制失败不消费业务回调，不释放会话，也不创建新 Attempt。
+
+数据库事务内没有外部 HTTP。若进程在提交 `SEND_STARTED` 后、发送前退出，请求可能未送达，仍按结果不明处理。GitHub 仅提供整次 Run 的取消接口，最终检查与外部请求之间没有跨系统原子保证。
+
+### 执行截止与会话释放
+
+以创建执行的 T0 为起点，领取截止为 5 分钟。前三类回调和对账分别截止于第 17 和第 22 分钟。分析与代码保留 62 分钟远程租约和回调期限，另给 5 分钟只读对账时间。截止点由持久化的回调到期时间加 5 分钟计算，续锁、重跑和重启均不推迟截止点。
+
+本地扫描独立于远端请求。到达对账截止点后停止续锁。原轮次仍在运行、状态未知、反复出错或查询挂起时，首次成功扫描会将该 Execution 记为 `TIMED_OUT / TIMEOUT`，Attempt 和 Job 记为 `FAILED`。该状态只表示本地等待超时，不能证明远端已停止。事务只消费一次回调凭证，记录 `execution.closed_without_callback` 和释放 Outbox。禁止自动重派。释放时只删除原 executionId 持有的锁。分析任务记录结束时间，不生成报告或新检查点，沿用原消息的未交付或取消回执。迟到回调与重复事件不得覆盖终态。
+
+排障时在获准范围内按 Job → 当前 Attempt → Execution → Run 与 attempt → claim 是否消费 → 释放 Outbox 与交付状态核对。只记录脱敏关联编号、类别、状态和时间。不得输出原始请求、认证材料、消息内容、资源正文或完整策略。遇到错派或未知外部结果先停止新增试验，保存脱敏证据。
+
+## 切换与回滚
+
+1. 在独立隔离副本运行约定的基线、工作流、单元与集成验收。对比冻结的第一阶段完整快照。用五个独立模拟控制器核对目录。保留独立的 `check:workflow-boundary` 和 `verify:capabilities`，后者通过 `scripts/execution-profile-checks.ts` 检查实际执行 Job、脚本及权限。
+2. 联调使用同一版本的 Gateway 和 Worker，保留原配置、地址、队列与数据。先只读核对在途记录，在隔离环境观察原 QUEUED、RUNNING、取消与完成样本，再创建新样本。每个 Worker 只启用一条外部派发路径。真实维护窗口和每项外部动作需另行授权。
+3. 回滚时停止新增试验，确认没有重复消费者，切回包含第一阶段全部源文件及对应配置的可恢复应用构建。保留数据卷、原 Execution、Run、Outbox、领取与交付记录。切换后先只读核对旧记录。禁止清库、改状态、重置锁、重放派发或回调。
+4. P2-PR-02 新增迁移 `20261221090000_github_comment_author`。在获准的隔离环境中按新 schema 生成 Prisma 客户端，应用迁移后再启动同版 Gateway 和 Worker。旧记录保留空值。切换时避免旧消费者领取新任务，回滚保留新增列和不可变约束，旧版本不具备原作者复核能力。未新增工作流、队列、模型配置或全量准入开关。补充复验覆盖 R01～R08，准备 PR 前按仓库协议完成两层审查。
+5. P2-PR-07 新增迁移 `20261222010000_cancellation_dispatch_phase`。在获准的隔离副本按新 schema 生成客户端，按迁移顺序新增枚举、三列和一致性约束。用新库及带历史取消请求的库分别核对。切换前停止旧控制消费者，确认旧进程不再发送，再启用同版消费者。保持控制队列名、前缀和稳定任务编号不变。回滚保留列、约束、在途状态和原始证据。旧版不识别新阶段，禁止新旧消费者并发、清空发送阶段、补填历史占用或人工重放取消。

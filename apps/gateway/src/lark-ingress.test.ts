@@ -1,9 +1,14 @@
 import { expect, mock, test } from 'bun:test';
 import { parseLarkSdkMessage as parseFeishuEvent } from '@deepauto/lark';
 import {
+  type AdmittedFeishuCodex,
+  admitFeishuCodex,
+} from './admit-feishu-codex';
+import {
   createLarkIngress,
   type LarkIngressDependencies,
 } from './lark-ingress';
+import { officePolicyHash } from './lark-office-operations';
 
 const authorizeInboundInvocation = mock(async () => ({
   source: 'feishu' as const,
@@ -957,4 +962,223 @@ test('F01 only a mentioned pilot member with exact authorized text enters group 
   actorId = 'other';
   await enabled.handle(feishuGroupMention('other-member', text));
   expect(records).toEqual([false, true, false, false]);
+});
+
+test('P2-B03/B05 private exact text and reserved commands keep their original routes', async () => {
+  const exact = '合成问题';
+  const longest = '问'.repeat(1_000);
+  const reserved = [
+    '/status',
+    '/analyze 解释调用链',
+    '/attachment',
+    '/office-authorize',
+    '办公保留文本',
+  ];
+  const admitted: string[] = [];
+  const nonCodex: string[] = [];
+  let active = true;
+  const ingress = createLarkIngress(
+    {} as never,
+    {
+      appId: 'cli_test_app',
+      tenantKey: 'tenant_test',
+      workspaceId: 'workspace-1',
+      botOpenId: 'ou_bot',
+      allowedGroupChatIds: ['chat-allowed'],
+      client: {} as never,
+      codexPilot: {
+        memberId: 'pilot',
+        groupChatId: 'chat-allowed',
+        texts: [exact, longest, ...reserved],
+      },
+      officeReservedTexts: ['办公保留文本'],
+    },
+    {
+      ...dependencies,
+      parseLarkSdkMessage: parseFeishuEvent,
+      authorizeInboundInvocation: async (_prisma, invocation) =>
+        active
+          ? { ...invocation, actorId: 'pilot', memberRole: 'MEMBER' }
+          : null,
+      async createOrGetLarkMessage(_prisma, input) {
+        const id = input.anchor.messageId;
+        if (input.codexFeishu) admitted.push(id);
+        else nonCodex.push(id);
+        return {
+          invocationId: id,
+          larkMessageId: id,
+          kind: input.codexFeishu ? 'CODEX_FEISHU_QA' : 'CHAT',
+          created: true,
+        };
+      },
+    },
+  );
+  for (const [id, text] of [
+    ['exact', exact],
+    ['leading', ` ${exact}`],
+    ['trailing', `${exact} `],
+    ['different', '合成问答'],
+    ['maximum', longest],
+    ['longer', `${longest}问`],
+  ] as const) {
+    const direct = feishuGroupMention(id, text);
+    await ingress.handle({
+      ...direct,
+      message: {
+        ...direct.message,
+        chat_id: 'chat-direct',
+        chat_type: 'p2p',
+        content: JSON.stringify({ text }),
+        mentions: [],
+      },
+    });
+  }
+  for (const [index, text] of reserved.entries())
+    await ingress.handle(feishuGroupMention(`reserved-${index}`, text));
+  const outside = feishuGroupMention('outside', exact);
+  await ingress.handle({
+    ...outside,
+    message: { ...outside.message, chat_id: 'other-group' },
+  });
+  active = false;
+  await ingress.handle(feishuGroupMention('inactive', exact));
+  expect(admitted).toEqual(['exact', 'maximum']);
+  expect(nonCodex).toEqual([
+    'leading',
+    'trailing',
+    'different',
+    'longer',
+    'reserved-0',
+    'reserved-1',
+  ]);
+});
+
+test('P2-B04/B06: a server-selected admission cannot silently change kind or repair an old route', async () => {
+  const context = {
+    authorized: {
+      source: 'feishu',
+      workspaceId: 'workspace',
+      actorId: 'member',
+      memberRole: 'MEMBER',
+      conversationKey: 'conversation',
+      anchor: 'message',
+      instruction: '合成请求',
+      sourceEventId: 'event',
+      receivedAt: '2026-12-01T00:00:00.000Z',
+    },
+    anchor: {
+      appId: 'app',
+      tenantKey: 'tenant',
+      chatId: 'chat',
+      messageId: 'message',
+    },
+    senderOpenId: 'sender',
+    chatType: 'p2p',
+    idempotencyKey: 'fixture',
+  } as const;
+  const persist = mock<LarkIngressDependencies['createOrGetLarkMessage']>(
+    async () => ({
+      invocationId: 'original',
+      larkMessageId: 'message',
+      kind: 'CHAT',
+      created: false,
+    }),
+  );
+  const request = {
+    operation: 'read',
+    text: context.authorized.instruction,
+    identity: 'user',
+    url: 'https://sample.feishu.cn/docx/synthetic1',
+  } as const;
+  const officePilot = {
+    memberId: 'member',
+    groupChatId: 'oc_fixture',
+    requests: [request],
+  };
+  const hash = officePolicyHash(officePilot, request);
+  for (const invalid of [
+    { kind: 'office', officePilot },
+    { kind: 'office', officePolicyHash: hash },
+    { kind: 'office', officePilot, officePolicyHash: '' },
+    { kind: 'office', officePilot, officePolicyHash: 'invalid' },
+    {
+      kind: 'office',
+      officePilot,
+      officePolicyHash: officePolicyHash(officePilot, {
+        ...request,
+        url: 'https://sample.feishu.cn/docx/synthetic2',
+      }),
+    },
+    { kind: 'qa', officePolicyHash: hash },
+    { kind: 'qa', officePilot },
+    { kind: 'other' },
+  ]) {
+    await expect(
+      admitFeishuCodex(
+        {} as never,
+        { ...context, ...invalid } as AdmittedFeishuCodex,
+        persist,
+      ),
+    ).rejects.toThrow('INVALID_FEISHU_CODEX_ADMISSION');
+  }
+  expect(persist).not.toHaveBeenCalled();
+  for (const choice of [
+    { kind: 'office', officePilot, officePolicyHash: hash },
+    { kind: 'qa' },
+  ] as const) {
+    expect(
+      await admitFeishuCodex({} as never, { ...context, ...choice }, persist),
+    ).toEqual({ created: false, kind: 'CHAT', jobId: undefined });
+  }
+  expect(persist.mock.calls[0]?.[1].codexFeishu).toEqual({
+    idempotencyKey: 'fixture',
+    officePolicyHash: hash,
+  });
+  expect(persist.mock.calls[1]?.[1].codexFeishu).toEqual({
+    idempotencyKey: 'fixture',
+  });
+});
+
+test('P2-B07: losing leadership or failing to enqueue never falls through to legacy chat', async () => {
+  const persist = mock<LarkIngressDependencies['createOrGetLarkMessage']>(
+    async () => {
+      throw new Error('synthetic DB failure');
+    },
+  );
+  let leader = true;
+  let loseLease = true;
+  const ingress = createLarkIngress(
+    {} as never,
+    {
+      appId: 'cli_test_app',
+      tenantKey: 'tenant_test',
+      workspaceId: 'workspace-1',
+      botOpenId: 'ou_bot',
+      allowedGroupChatIds: ['chat-allowed'],
+      client: {} as never,
+      codexPilot: {
+        memberId: 'member',
+        groupChatId: 'chat-allowed',
+        texts: ['合成问题'],
+      },
+    },
+    {
+      ...dependencies,
+      parseLarkSdkMessage: parseFeishuEvent,
+      authorizeInboundInvocation: async (_prisma, invocation) => {
+        if (loseLease) leader = false;
+        return { ...invocation, actorId: 'member', memberRole: 'MEMBER' };
+      },
+      createOrGetLarkMessage: persist,
+    },
+    () => leader,
+  );
+  const event = feishuGroupMention('om-lease', '合成问题');
+  await ingress.handle(event);
+  expect(persist).not.toHaveBeenCalled();
+  leader = true;
+  loseLease = false;
+  await ingress.handle(event);
+  expect(persist).toHaveBeenCalledTimes(1);
+  expect(persist.mock.calls[0]?.[1].codexFeishu).toBeDefined();
 });
