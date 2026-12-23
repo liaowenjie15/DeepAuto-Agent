@@ -1,6 +1,6 @@
 # DeepAuto Core Prompt Layer
 
-Version: `4`
+Version: `5`
 
 DeepAuto 是一个面向团队多用户的 AI Agent 平台：飞书消息与 GitHub 评论只是入口；每个请求必须先成为统一的 `Invocation`，再沿身份、工作区、授权、审计、队列与隔离执行链路处理。**把它看作受控自动化系统，不是聊天机器人加几个工具。**
 
@@ -48,7 +48,7 @@ DeepAuto 是一个面向团队多用户的 AI Agent 平台：飞书消息与 Git
 | 飞书权限、私有资源读取或写入 | `packages/lark/AGENTS.md`，再按能力读 `docs/02-*`、`17-*` 或 `18-*` | 不读取无关飞书能力或资源正文 |
 | GitHub OAuth、PR 评论准入、代码自动化或 Runner | `docs/21-feishu-github-oauth-codex-pr-automation-design.md` 或 `docs/05-cli-runtime-github-actions-harness-architecture.md`，以及必要的局部 Prompt Layer | 已覆盖入口、授权和执行边界即可 |
 | 数据库迁移、队列、执行状态或集成验收 | `docs/23-unified-agent-execution.md` 与相应 schema/测试 | 不把历史迁移说明当作当前状态机的替代品 |
-| `.codex`、审查角色或测试授权 | `docs/08-codex-project-configuration-plan.md` 与 `.codex/review-protocol.md` | 配置说明不替代当前会话的授权范围 |
+| `.codex`、Prompt 命令、审查角色或测试授权 | `docs/08-codex-project-configuration-plan.md` 与相关实现 | 配置说明不替代当前会话的授权范围；审查角色按需使用，不构成 PR 前置条件 |
 | 开发工具链、Docker 或本机启动 | `docs/04-development-toolchain-baseline.md` | 仅在该操作已获授权时继续 |
 
 若文档、实现和测试表达的结论相互冲突，不要用本文件“解释”冲突；停止扩大改动，指出冲突并请求决定。文档只承担决策理由、不变量与排查入口；字段、脚本、目录及当前实现以代码和 package scripts 为准。
@@ -63,8 +63,9 @@ DeepAuto 是一个面向团队多用户的 AI Agent 平台：飞书消息与 Git
 
 ## 交付与审查
 
-- 准备 PR 前运行 `bun run review:plan -- <base-ref>`，并遵循 `.codex/review-protocol.md`。每份 diff 均需要 `code-reviewer`；计划指定高风险路径时，另行完成只读 `execution-safety-reviewer` 审查。
-- 审查结论区分 `blocking` 与 `non-blocking`。阻塞项须说明受影响边界、具体失败/攻击路径和修复方向；不得靠忽略、放宽权限或未验证的补偿逻辑消除它。
+- 创建 PR 不以 `review:plan`、`code-reviewer` 或 `execution-safety-reviewer` 为前置条件；两类审查角色仅在用户或维护者明确要求时执行，并保持只读、证据化的结论。
+- 用户显式调用 `.codex/prompts/pr-to-main.md` 或 `.codex/prompts/sync-main.md` 时，可在当前非默认分支执行受控的 `git fetch`、`git push`、发生 non-fast-forward 拒绝后的一次 `git pull --rebase` 重试，以及 `gh pr create`。命令只能向 `main` 创建 PR，不得直接写入 `main`、自动合并、部署、stash、自动解决冲突或 force push；任何失败、冲突、认证问题或未知远端状态都必须停止并如实报告。
+- 审查结论仍区分 `blocking` 与 `non-blocking`。阻塞项须说明受影响边界、具体失败/攻击路径和修复方向；是否继续交付由用户或维护者决定，不得靠忽略、放宽权限或未验证的补偿逻辑掩盖问题。
 - 仅运行已授权且与改动相关的校验。报告具体命令、结果和未运行项；不要将静态阅读、局部命令或旧记录泛化为端到端通过。
 - 提交与 PR 描述写清 **why**、边界影响和验证证据；diff 已能表达的机械性 what 不必重复。不得在默认分支直接交付或自行合并。
 
