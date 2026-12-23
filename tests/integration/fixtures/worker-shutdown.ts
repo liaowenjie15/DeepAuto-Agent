@@ -5,7 +5,7 @@ import {
   getTestEnvironment,
   type PrismaClient,
 } from '../../../packages/db/src';
-import { observeOfflineWebSocket } from '../../../packages/lark/test/offline-websocket';
+import { observeOfflineWebSocket } from '../../../packages/lark/tests/helpers/offline-websocket';
 
 // Only the synthetic terminal Job's release is eligible. No dispatch,
 // reconciliation of unrelated executions or review publication is permitted.

@@ -17,7 +17,7 @@ function fixture(
     build: 'tsc -p tsconfig.build.json',
     lint: 'biome check .',
     typecheck: 'tsc --noEmit',
-    'test:unit': 'bun test src',
+    'test:unit': 'bun test tests/unit',
   },
 ): { root: string; packageDirectory: string } {
   const root = mkdtempSync(join(tmpdir(), 'deepauto-validation-'));
@@ -32,8 +32,9 @@ function fixture(
     join(packageDirectory, 'src', 'index.ts'),
     'export const value = 1;',
   );
+  mkdirSync(join(packageDirectory, 'tests', 'unit'), { recursive: true });
   writeFileSync(
-    join(packageDirectory, 'src', 'index.test.ts'),
+    join(packageDirectory, 'tests', 'unit', 'index.test.ts'),
     "import { test } from 'bun:test'; test('value', () => {});",
   );
   return { root, packageDirectory };
@@ -59,7 +60,7 @@ it('rejects a missing typecheck script', () => {
   const { root } = fixture({
     build: 'tsc -p tsconfig.build.json',
     lint: 'biome check .',
-    'test:unit': 'bun test src',
+    'test:unit': 'bun test tests/unit',
   });
   expect(inspectValidationTargets(root).errors).toContain(
     'packages/contracts: missing typecheck script',
@@ -68,9 +69,20 @@ it('rejects a missing typecheck script', () => {
 
 it('rejects source code with no test', () => {
   const { root, packageDirectory } = fixture();
-  rmSync(join(packageDirectory, 'src', 'index.test.ts'));
+  rmSync(join(packageDirectory, 'tests', 'unit', 'index.test.ts'));
   expect(inspectValidationTargets(root).errors).toContain(
-    'packages/contracts: source exists but no unit or integration test',
+    'packages/contracts: source exists but no test in tests directory',
+  );
+});
+
+it('rejects tests that are colocated with production source', () => {
+  const { root, packageDirectory } = fixture();
+  writeFileSync(
+    join(packageDirectory, 'src', 'legacy.test.ts'),
+    "import { test } from 'bun:test'; test('legacy', () => {});",
+  );
+  expect(inspectValidationTargets(root).errors).toContain(
+    'packages/contracts: test files must live under tests',
   );
 });
 
@@ -85,6 +97,6 @@ it('requires validation scripts when a scaffold workspace gains source', () => {
   expect(result.activePackages).toContain('apps/gateway');
   expect(result.errors).toContain('apps/gateway: missing build script');
   expect(result.errors).toContain(
-    'apps/gateway: source exists but no unit or integration test',
+    'apps/gateway: source exists but no test in tests directory',
   );
 });

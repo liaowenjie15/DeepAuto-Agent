@@ -62,8 +62,10 @@ DeepAuto 目前有测试、类型检查、构建和 Lint 的根命令，但 work
 scripts/
   check-validation-targets.ts       # 活跃模块和测试入口防空跑检查
   check-validation-targets.test.ts  # 用缺脚本、漏 suite 等反例测试门禁本身
-apps/<name>/src/**/*.test.ts        # Gateway / Worker 纯逻辑单测
-packages/<name>/src/**/*.test.ts    # 领域契约、Provider、策略、Runner 纯逻辑单测
+apps/<name>/tests/unit/**/*.test.ts        # Gateway / Worker 纯逻辑单测
+apps/<name>/tests/{helpers,fixtures}/       # 仅由该 app 测试使用的子进程与测试数据
+packages/<name>/tests/unit/**/*.test.ts    # 领域契约、Provider、策略、Runner 纯逻辑单测
+packages/<name>/tests/{helpers,fixtures}/  # 仅由该 package 测试使用的辅助代码与测试数据
 tests/integration/                  # 真实 DB/Redis 的跨模块场景
 tests/fixtures/                     # 脱敏的飞书/GitHub 事件及 CLI 事件流
 tests/smoke/                        # 受控外部环境冒烟脚本

@@ -13,9 +13,9 @@
   },
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
-    "lint": "biome check src package.json tsconfig.json tsconfig.build.json",
+    "lint": "biome check src tests package.json tsconfig.json tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test:unit": "bun test src"
+    "test:unit": "bun test tests/unit"
   },
   "dependencies": {
     "zod": "4.4.3"
