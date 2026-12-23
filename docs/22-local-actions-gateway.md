@@ -255,15 +255,15 @@ docker compose -p "$COMPOSE_PROJECT_NAME" -f compose.test.yaml stop
 
 | 待复验编号 | 主要用例文件及观察项 |
 | --- | --- |
-| A01–A06 | `apps/gateway/src/gateway-bootstrap.test.ts`、`scripts/actions-doctor.test.ts`，另查两份 Compose 的回环发布和专用实例归属 |
-| B01–B07 | `apps/gateway/src/actions-ingress.test.ts`、`app.test.ts`，双监听、错误回收、路径、首段流和取消 |
+| A01–A06 | `apps/gateway/tests/unit/gateway-bootstrap.test.ts`、`scripts/actions-doctor.test.ts`，另查两份 Compose 的回环发布和专用实例归属 |
+| B01–B07 | `apps/gateway/tests/unit/actions-ingress.test.ts`、`app.test.ts`，双监听、错误回收、路径、首段流和取消 |
 | C01–C08 | `scripts/actions-doctor.test.ts`、Gateway 配置及代理用例，检查访问范围、超时、脱敏、退出码 |
-| D01–D08 | `packages/github/src/{actions-oidc,execution-proxy-token}.test.ts`、Gateway 代理测试、`tests/integration/{persistence,local-actions-recovery}.test.ts`，身份与一次性领取回调 |
-| E01–E08 | `apps/worker/src/{worker-bootstrap,github-actions-execution-reconciler}.test.ts`、`packages/github/src/actions.test.ts`、`packages/runner-manager/src/github-actions-executor.test.ts`、`tests/integration/{worker,local-actions-recovery}.test.ts`，检查 B、C、D 边界、重启和释放 |
-| F01–F07 | `apps/gateway/src/lark-ingress.test.ts`、`apps/worker/src/lark-chat-runtime.test.ts`、既有办公测试与新增恢复测试，检查首收、FIFO、单次交付和权限 |
+| D01–D08 | `packages/github/tests/unit/{actions-oidc,execution-proxy-token}.test.ts`、Gateway 代理测试、`tests/integration/{persistence,local-actions-recovery}.test.ts`，身份与一次性领取回调 |
+| E01–E08 | `apps/worker/tests/unit/{worker-bootstrap,github-actions-execution-reconciler}.test.ts`、`packages/github/tests/unit/actions.test.ts`、`packages/runner-manager/tests/unit/github-actions-executor.test.ts`、`tests/integration/{worker,local-actions-recovery}.test.ts`，检查 B、C、D 边界、重启和释放 |
+| F01–F07 | `apps/gateway/tests/unit/lark-ingress.test.ts`、`apps/worker/tests/unit/lark-chat-runtime.test.ts`、既有办公测试与新增恢复测试，检查首收、FIFO、单次交付和权限 |
 | G01–G04、H01–H03 | 分级授权后按第三节及独立测试验收方案逐次记录。不能用本地模拟替代真实结果 |
 
-可在已构建隔离副本单独定位 `bun test ./scripts/actions-doctor.test.ts`、`bun test ./apps/gateway/src/actions-ingress.test.ts`、`bun test ./apps/gateway/src/app.test.ts`。持久化用例统一由受保护的集成脚本运行。基础检查和 A 至 F 通过后才进入真实验证。出现授权、重复执行、泄露或覆盖终态问题即停止相关外部动作，按编号提供脱敏证据。
+可在已构建隔离副本单独定位 `bun test ./scripts/actions-doctor.test.ts`、`bun test ./apps/gateway/tests/unit/actions-ingress.test.ts`、`bun test ./apps/gateway/tests/unit/app.test.ts`。持久化用例统一由受保护的集成脚本运行。基础检查和 A 至 F 通过后才进入真实验证。出现授权、重复执行、泄露或覆盖终态问题即停止相关外部动作，按编号提供脱敏证据。
 
 ### 独立复验记录
 

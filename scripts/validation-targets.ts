@@ -38,9 +38,11 @@ export function inspectValidationTargets(root: string): {
 
       const packageDirectory = join(directory, entry.name);
       const manifestPath = join(packageDirectory, 'package.json');
-      const sourceFiles = filesUnder(join(packageDirectory, 'src')).filter(
+      const sourceDirectory = join(packageDirectory, 'src');
+      const sourceFiles = filesUnder(sourceDirectory).filter(
         (path) => isTypeScript(path) && !isTest(path),
       );
+      const colocatedTests = filesUnder(sourceDirectory).filter(isTest);
       const name = `${workspaceRoot}/${entry.name}`;
 
       if (!existsSync(manifestPath)) {
@@ -60,12 +62,13 @@ export function inspectValidationTargets(root: string): {
         }
       }
 
-      const tests = [
-        ...filesUnder(join(packageDirectory, 'src')),
-        ...filesUnder(join(packageDirectory, 'tests')),
-      ].filter(isTest);
+      if (colocatedTests.length > 0) {
+        errors.push(`${name}: test files must live under tests`);
+      }
+
+      const tests = filesUnder(join(packageDirectory, 'tests')).filter(isTest);
       if (tests.length === 0) {
-        errors.push(`${name}: source exists but no unit or integration test`);
+        errors.push(`${name}: source exists but no test in tests directory`);
       }
     }
   }

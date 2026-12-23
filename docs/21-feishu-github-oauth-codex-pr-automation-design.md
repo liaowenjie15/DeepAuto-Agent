@@ -345,7 +345,7 @@ apps/gateway/AGENTS.md
 packages/github/AGENTS.md
 .env.example
 apps/gateway/src/gateway-bootstrap.ts
-apps/gateway/src/gateway-bootstrap.test.ts
+apps/gateway/tests/unit/gateway-bootstrap.test.ts
 ```
 
 配置在启用时 fail closed：必须是 `liaowenjie15/DeepAuto-Agent`（repository ID `1423344804`）、完整 GitHub App/Bot/OAuth 配置，且 callback 默认为无 query/fragment/credential 的公开 HTTPS `/github/oauth/callback` URL。仅当 `DEEPAUTO_GITHUB_OAUTH_LOOPBACK_ENABLED=true` 时，才接受固定的 `http://127.0.0.1:<DEEPAUTO_GATEWAY_PORT>/github/oauth/callback` 本机回调；不接受 `localhost`、HTTPS loopback、其他端口、路径、query、fragment 或凭据。未写入任何 secret，未启用飞书自然语言入口、GitHub 写操作或 workflow 写入能力；它们属于后续阶段。
@@ -356,12 +356,12 @@ apps/gateway/src/gateway-bootstrap.test.ts
 
 ```text
 packages/github/src/oauth.ts
-packages/github/src/oauth.test.ts
+packages/github/tests/unit/oauth.test.ts
 packages/github/src/index.ts
 packages/db/prisma/schema.prisma
 packages/db/prisma/migrations/20261210010000_github_oauth_identity_binding/migration.sql
 packages/db/src/github-oauth.ts
-packages/db/src/github-oauth.test.ts
+packages/db/tests/unit/github-oauth.test.ts
 packages/db/src/index.ts
 packages/db/package.json
 apps/gateway/src/github-oauth.ts
@@ -388,17 +388,17 @@ apps/gateway/src/gateway-bootstrap.ts
 
 ```text
 apps/gateway/src/lark-ingress.ts
-apps/gateway/src/lark-ingress.test.ts
+apps/gateway/tests/unit/lark-ingress.test.ts
 apps/gateway/src/github-automation-target.ts
-apps/gateway/src/github-automation-target.test.ts
+apps/gateway/tests/unit/github-automation-target.test.ts
 apps/gateway/src/github-automation-ingress.ts
-apps/gateway/src/github-automation-ingress.test.ts
+apps/gateway/tests/unit/github-automation-ingress.test.ts
 apps/gateway/src/app.ts
 apps/gateway/src/gateway-bootstrap.ts
-apps/gateway/src/gateway-bootstrap.test.ts
+apps/gateway/tests/unit/gateway-bootstrap.test.ts
 packages/lark/src/client.ts
 packages/db/src/github-automation.ts
-packages/db/src/github-automation.test.ts
+packages/db/tests/unit/github-automation.test.ts
 packages/db/prisma/schema.prisma
 packages/db/prisma/migrations/20261210020000_github_automation_ingress/migration.sql
 ```

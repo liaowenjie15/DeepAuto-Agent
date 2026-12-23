@@ -14,9 +14,9 @@
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/attachment-inspector.py dist/attachment-inspector.py",
     "start": "bun dist/main.js",
-    "lint": "biome check src package.json tsconfig.json tsconfig.build.json",
+    "lint": "biome check src tests package.json tsconfig.json tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test:unit": "bun test src"
+    "test:unit": "bun test tests/unit"
   },
   "dependencies": {
     "@ai-sdk/openai": "^4.0.109",
