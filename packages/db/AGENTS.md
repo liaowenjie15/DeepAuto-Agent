@@ -1,7 +1,21 @@
 # DeepAuto Database Prompt Layer
 
-Version: `1`
+Version: `2`
 
-- Every read and write must remain scoped by the authorized workspace and relevant provider identity.
-- Use transactions and uniqueness constraints for idempotency, cancellation intent, and execution state transitions; do not replace them with in-memory checks.
-- Store audit facts required for accountability, but never persist credentials, raw webhook bodies, or unnecessary user content.
+PostgreSQL 是授权事实、执行状态、幂等键与审计事实的可信来源。数据库层必须保存可复核的事实，不能以进程内状态、队列消息或 UI 显示替代。
+
+## 作用域与可信事实
+
+- 每次读写都必须以已授权的 workspace 和适用的 Provider identity 为作用域；调用方给出的内部 ID 不能绕过 ownership 检查或扩大查询范围。
+- 对并发敏感的创建、取消、状态迁移和外部副作用回执，使用事务、唯一约束与既有幂等机制；不得以非原子的“先查后写”或内存检查替代。
+- 保存问责所需的最小审计事实，但绝不持久化凭据、token、私钥、连接串、原始 webhook/callback 正文或非必要用户内容。
+
+## Schema 与迁移边界
+
+- 修改 schema、迁移或持久化实现前，先追溯调用方、受影响契约与已有数据；schema、实现、架构文档和测试语义冲突时停止并请求决定。
+- 不得通过删除约束、放宽查询作用域、吞掉持久化错误或无依据默认值让一次请求或测试“看起来通过”。
+- 迁移、数据回填、真实数据库连接、容器启动和 Prisma 生成均须获得当前会话明确授权；未获授权不得执行。
+
+## 变更与报告
+
+报告数据兼容性、授权与状态边界影响及剩余风险。仅运行当前会话明确授权的检查；生成、迁移、测试或集成验证未运行时写为 `NOT RUN`。

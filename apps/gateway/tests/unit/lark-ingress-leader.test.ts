@@ -1,4 +1,4 @@
-import { expect, mock, test } from 'bun:test';
+import { expect, mock, test, vi } from 'bun:test';
 import {
   type LarkIngressLeaseStore,
   startLarkIngressLeader,
@@ -70,6 +70,43 @@ test('stops accepting messages immediately after losing the lease', async () => 
   expect(ingress.close).toHaveBeenCalledTimes(1);
   expect(canAccept?.()).toBe(false);
   await leader.close();
+});
+
+test('续租悬挂时到期停收，迟到的成功和重新持租都不能恢复旧入口', async () => {
+  vi.useFakeTimers();
+  const renewal = Promise.withResolvers<number>();
+  const gates: (() => boolean)[] = [];
+  const close = mock();
+  const evaluate = mock(async () => 1)
+    .mockResolvedValueOnce(1)
+    .mockReturnValueOnce(renewal.promise);
+  try {
+    const leader = await startLarkIngressLeader({
+      ...scope,
+      store: { ...createStore(['OK', 'OK']), eval: evaluate },
+      createIngress(accept) {
+        gates.push(accept);
+        return { start: async () => {}, close };
+      },
+    });
+    const pending = leader.refresh();
+    expect(evaluate).toHaveBeenCalledTimes(2);
+    expect(gates.map((accept) => accept())).toEqual([true]);
+
+    vi.advanceTimersByTime(scope.ttlMilliseconds);
+    expect(gates.map((accept) => accept())).toEqual([false]);
+    expect(close).toHaveBeenCalledTimes(1);
+    renewal.resolve(1);
+    await pending;
+    expect(gates.map((accept) => accept())).toEqual([false]);
+
+    await leader.refresh();
+    expect(gates.map((accept) => accept())).toEqual([false, true]);
+    await leader.close();
+    expect(close).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test('keeps a standby gateway from creating a Feishu ingress', async () => {

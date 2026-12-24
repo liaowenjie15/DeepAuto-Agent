@@ -67,87 +67,89 @@ export async function startLarkIngressLeader(input: {
   let ingress: LarkIngressRuntime | undefined;
   let refreshInFlight: Promise<void> | undefined;
   let disabled = false;
-  let holdsLease = false;
+  let expiresAt = 0;
+  let expiryTimer: ReturnType<typeof setTimeout> | undefined;
 
-  async function releaseLease(): Promise<void> {
-    await input.store.eval(releaseLeaseScript, 1, key, ownerId);
+  function ownsLease(candidate: LarkIngressRuntime): boolean {
+    return !closed && ingress === candidate && performance.now() < expiresAt;
   }
 
-  async function deactivate(release: boolean): Promise<void> {
+  function stopIngress(): void {
+    clearTimeout(expiryTimer);
     accepting = false;
     const activeIngress = ingress;
     ingress = undefined;
     activeIngress?.close();
-    if (release && holdsLease) {
-      holdsLease = false;
-      try {
-        await releaseLease();
-      } catch {
-        // The lease expires; it must not be released by an unverified owner.
-      }
+  }
+
+  // 从发出请求时保守计时。即使 Redis 一直不返回，也必须按期停收。
+  function setDeadline(deadline: number): void {
+    expiresAt = deadline;
+    clearTimeout(expiryTimer);
+    expiryTimer = setTimeout(
+      stopIngress,
+      Math.ceil(deadline - performance.now()),
+    );
+  }
+
+  async function releaseLease(): Promise<void> {
+    if (!ingress) return;
+    stopIngress();
+    try {
+      await input.store.eval(releaseLeaseScript, 1, key, ownerId);
+    } catch {
+      // 无法确认释放结果时等待 Redis 自然过期，不能删除其他实例的租约。
     }
   }
 
   async function refreshInternal(failOnStart: boolean): Promise<void> {
     if (closed || disabled) return;
-    if (ingress) {
+    const starting = !ingress;
+    if (!ingress) {
+      const deadline = performance.now() + ttlMilliseconds;
       try {
-        const renewed = await input.store.eval(
-          renewLeaseScript,
-          1,
+        const acquired = await input.store.set(
           key,
           ownerId,
-          String(ttlMilliseconds),
+          'PX',
+          ttlMilliseconds,
+          'NX',
         );
-        if (renewed === 1) return;
+        if (acquired !== 'OK' || closed || performance.now() >= deadline)
+          return;
       } catch {
-        // Losing contact with Redis is equivalent to losing leadership.
-      }
-      await deactivate(false);
-      holdsLease = false;
-      return;
-    }
-
-    let acquired = false;
-    try {
-      acquired =
-        (await input.store.set(key, ownerId, 'PX', ttlMilliseconds, 'NX')) ===
-        'OK';
-    } catch {
-      if (failOnStart) throw new Error('Lark ingress lease is unavailable');
-      return;
-    }
-    if (!acquired || closed) return;
-    holdsLease = true;
-
-    const candidate = input.createIngress(() => accepting && !closed);
-    try {
-      await candidate.start();
-      if (closed) {
-        candidate.close();
-        await releaseLease();
-        holdsLease = false;
+        if (failOnStart) throw new Error('Lark ingress lease is unavailable');
         return;
       }
-      const confirmed = await input.store.eval(
+
+      // 旧连接中尚未完成的回调不能借下一次持租恢复准入。
+      const candidate: LarkIngressRuntime = input.createIngress(
+        () => accepting && ownsLease(candidate),
+      );
+      ingress = candidate;
+      setDeadline(deadline);
+    }
+
+    const active = ingress;
+    try {
+      if (starting) await active.start();
+      if (!ownsLease(active)) return stopIngress();
+      const deadline = performance.now() + ttlMilliseconds;
+      const renewed = await input.store.eval(
         renewLeaseScript,
         1,
         key,
         ownerId,
         String(ttlMilliseconds),
       );
-      if (confirmed !== 1) {
-        candidate.close();
-        holdsLease = false;
-        return;
-      }
-      ingress = candidate;
+      if (renewed !== 1 || !ownsLease(active)) return stopIngress();
+      setDeadline(deadline);
       accepting = true;
     } catch (error) {
-      candidate.close();
+      if (ingress !== active) return;
+      if (!starting) return stopIngress();
       disabled = true;
-      await releaseLease().catch(() => undefined);
-      holdsLease = false;
+      await releaseLease();
       if (failOnStart) throw error;
     }
   }
@@ -171,8 +173,7 @@ export async function startLarkIngressLeader(input: {
       if (closed) return;
       closed = true;
       clearInterval(timer);
-      await refreshInFlight;
-      await deactivate(true);
+      await releaseLease();
     },
   };
 }
