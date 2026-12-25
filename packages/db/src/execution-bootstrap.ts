@@ -7,8 +7,8 @@ import {
 } from '@deepauto/contracts';
 import {
   type ExecutionRunIdentity,
-  type FeishuExecutionScope,
   executionWorkflowScope,
+  type FeishuExecutionScope,
   runWorkflowScope,
 } from './execution-scope';
 import {

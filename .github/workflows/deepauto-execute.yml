@@ -361,9 +361,11 @@ jobs:
                   callback_reason="Existing pull request update was not confirmed"
                   append_event "$attempt_id" failed "$callback_reason"
                 fi
-              # shellcheck disable=SC2016
-              elif git -c credential.helper='!f() { echo username=x-access-token; echo password="$GH_TOKEN"; }; f' \
-                push origin "HEAD:refs/heads/$branch_name"; then
+              elif
+                # shellcheck disable=SC2016
+                git -c credential.helper='!f() { echo username=x-access-token; echo password="$GH_TOKEN"; }; f' \
+                  push origin "HEAD:refs/heads/$branch_name"
+              then
                 append_event "$attempt_id" artifact "$(printf 'commit_sha\t%s' "$commit_sha")"
                 pr_body_file="$DEEPAUTO_STATE_DIR/pr-body.md"
                 if node "$DEEPAUTO_STATE_DIR/code-task-pr-body.mjs" \

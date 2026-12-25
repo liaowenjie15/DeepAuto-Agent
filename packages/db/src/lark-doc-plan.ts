@@ -18,7 +18,7 @@ import {
 } from './conversation-context';
 import type { Prisma, PrismaClient } from './generated/prisma/client';
 import { enqueueInvocationJob, invocationJobData } from './invocation-service';
-import { collaborationScope, type CommentTask } from './lark-doc-comment';
+import { type CommentTask, collaborationScope } from './lark-doc-comment';
 import type { LarkTokenCipher } from './lark-token-cipher';
 
 export type CommentCodeTarget = {

@@ -1,8 +1,8 @@
 import {
-  claimDocComment,
-  collaborationScope,
   type CommentCodeTarget,
   type CommentTask,
+  claimDocComment,
+  collaborationScope,
   commentTokenContext,
   conversationHash,
   createGitHubAuthorizationSnapshot,
@@ -10,11 +10,11 @@ import {
   enqueueCommentPlan,
   getLarkUserAccessToken,
   getRetainedLarkOAuthScopes,
+  type LarkTokenCipher,
   larkCommentReadScope,
   larkDocumentPermissionScope,
-  type LarkTokenCipher,
-  prepareCommentPlan,
   type PrismaClient,
+  prepareCommentPlan,
 } from '@deepauto/db';
 import type {
   GitHubMergeProvider,

@@ -28,11 +28,11 @@ import {
 import { canAccessFeishuExecution } from './execution-bootstrap';
 import {
   type BootstrapScope,
-  type ExecutionRunIdentity,
-  type FeishuExecutionScope,
   codeExecutionCapabilityWhere,
+  type ExecutionRunIdentity,
   executionBindingWhere,
   executionWorkflowScope,
+  type FeishuExecutionScope,
   runWorkflowScope,
 } from './execution-scope';
 import {
@@ -58,10 +58,10 @@ export {
   getActiveExecutionBootstrap,
 } from './execution-bootstrap';
 export {
-  type ExecutionRunIdentity,
-  type FeishuExecutionScope,
   codeExecutionCapabilityWhere,
+  type ExecutionRunIdentity,
   executionBindingWhere,
+  type FeishuExecutionScope,
   runWorkflowScope,
 } from './execution-scope';
 
