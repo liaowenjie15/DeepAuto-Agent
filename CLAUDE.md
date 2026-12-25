@@ -1,6 +1,6 @@
 # DeepAuto Core Prompt Layer
 
-Version: `5`
+Version: `6`
 
 DeepAuto 是一个面向团队多用户的 AI Agent 平台：飞书消息与 GitHub 评论只是入口；每个请求必须先成为统一的 `Invocation`，再沿身份、工作区、授权、审计、队列与隔离执行链路处理。**把它看作受控自动化系统，不是聊天机器人加几个工具。**
 
@@ -24,6 +24,8 @@ DeepAuto 是一个面向团队多用户的 AI Agent 平台：飞书消息与 Git
 - Never expose credentials, tokens, private keys, connection strings, user data, or raw webhook payloads in prompts, code, logs, events, or review output.
 - A current Feishu private-message resource result may be passed in memory to the configured model only for the current reply when the active workspace member, sender open ID, current user OAuth token, and exactly one message-named Docx, Wiki-resolved Docx, or Base table all match. Never use a bot fallback, expand the resource scope, persist or log the resource body, or truncate it into a prompt; reject missing authorization, ambiguity, audit failure, or an oversize result.
 - Code delivery is PR-only: do not write the default branch, merge a PR, deploy production, or change repository security settings.
+- 开发 Agent、模型、Runner 和工作流仍不得合并 PR。唯一的产品例外是已验证的飞书真人点击原评审卡片后，由独立 Worker 复核该点击者、仓库、评审版本和分支规则，按批准的 head SHA 做一次 Squash 合并。仅在确认本次合并成功且能原子匹配同仓安全源分支时尝试清理。结果未知只读对账。
+- 飞书评论只允许在当前作者授权下读取明确 @ 本应用的当前条目和必要引用，原文只用于本次内存内处理。私聊确认的派生代码方案可加密保存。原评论区只回复固定安全结论。
 - An immutable, authorized automation snapshot may grant a bounded execution attempt shell, `git`, and authenticated `gh` access for its one repository and target. That attempt may create a PR, post Markdown or inline review comments, submit an `APPROVE`, `REQUEST_CHANGES`, or `COMMENT` review, and commit/push only its authorized PR head. A force push is limited to that same head and must use `--force-with-lease`; it must never widen to another branch, repository, or snapshot.
 - A signed GitHub PR comment may start an invocation only after the actor has current `write`, `maintain`, or `admin` permission on the allowed repository. A Feishu request additionally requires its verified GitHub OAuth identity binding. OAuth and Bot credentials remain execution-only and must not be exposed to the model prompt or any output.
 - Keep all writes scoped to the authorized workspace, repository, conversation, execution, and attempt. Do not accept caller-supplied internal IDs as authority.

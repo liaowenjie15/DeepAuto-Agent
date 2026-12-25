@@ -18,6 +18,7 @@ const appCredentialsSchema = z.object({
 const installationPermissionsSchema = z
   .object({
     actions: z.enum(['read', 'write']),
+    administration: z.literal('read'),
     contents: z.enum(['read', 'write']),
     issues: z.enum(['read', 'write']),
     checks: z.enum(['read', 'write']),

@@ -2,6 +2,7 @@ import type { LarkOfficePilot } from '@deepauto/contracts';
 import type { PrismaClient } from '@deepauto/db';
 import {
   authorizeInboundInvocation,
+  continueDocComment,
   createGitHubAuthorizationSnapshot,
   createOrGetGitHubAutomationRequest,
   createOrGetLarkMessage,
@@ -20,6 +21,8 @@ import {
   parseGitHubAutomationTarget,
 } from './github-automation-target';
 import { createGitHubOAuthBindingUrl } from './github-oauth';
+import { handleLarkCardAction } from './lark-card-action-ingress';
+import { handleDocComment } from './lark-doc-comment-ingress';
 import {
   type createLarkOfficeOperations,
   officePolicyHash,
@@ -327,6 +330,21 @@ export function createLarkIngress(
       return;
     }
 
+    if (!canAccept()) return;
+    if (
+      message.chatType === 'p2p' &&
+      message.rootMessageId &&
+      configuration.attachmentCipher &&
+      (await continueDocComment(prisma, {
+        ...message.anchor,
+        workspaceId: configuration.workspaceId,
+        rootMessageId: message.rootMessageId,
+        senderOpenId: message.senderOpenId,
+        authorized,
+        canAccept,
+      }))
+    )
+      return;
     const attachmentRequest =
       Boolean(message.attachments?.length) ||
       /^\/(?:attachment|artifact)(?:\s|$)/i.test(authorized.instruction);
@@ -514,7 +532,23 @@ export function createLarkIngress(
 
   return {
     handle,
-    start: () => configuration.client.start(handle),
+    start: async () => {
+      await configuration.client.start({
+        onMessage: handle,
+        onDocComment: (event) =>
+          handleDocComment(prisma, configuration, event, canAccept),
+        onCardAction: (event) =>
+          handleLarkCardAction(prisma, configuration, event, canAccept),
+      });
+      if (configuration.client.inspectSubscriptions)
+        void configuration.client
+          .inspectSubscriptions()
+          .then((missing) => {
+            for (const event of missing)
+              reportRejected('subscription_unconfirmed_' + event);
+          })
+          .catch(() => reportRejected('subscription_check_unavailable'));
+    },
     close: () => configuration.client.close(),
   };
 }

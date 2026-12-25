@@ -21,6 +21,7 @@ import {
   acceptExecutionProgress,
   acceptPrReviewCallback,
   bindExecutionToExternalRun,
+  claimCommentDelivery,
   consumeExecutionBootstrapCapability,
   consumeGitHubOAuthState,
   consumeLarkOAuthState,
@@ -95,6 +96,7 @@ const executionCallbackSchema = z.object({
 });
 
 const executionBootstrapSchema = z.object({
+  commentTargetVersion: z.literal(1).optional(),
   capability: z.string().trim().min(43).max(128),
 });
 const prReviewCallbackSchema = z.union([
@@ -202,6 +204,7 @@ export type GatewayConfiguration = {
     provider: GitHubOAuthProvider;
   };
   larkOAuth?: {
+    workspaceId?: string;
     tenantKey: string;
     appId: string;
     provider: ReturnType<typeof createLarkOAuthProvider>;
@@ -855,8 +858,14 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         configuration.now?.(),
         configuration.larkOAuth?.cipher,
         run,
+        undefined,
+        configuration.larkOAuth,
       );
-      if (!bootstrap)
+      // 旧工作流只会创建新 PR，不能接受带独立交付授权的评论任务。
+      if (
+        !bootstrap ||
+        (bootstrap.commentDelivery && body.data.commentTargetVersion !== 1)
+      )
         return context.json({ error: 'execution is unavailable' }, 404);
 
       const payload = run.feishu?.office
@@ -870,6 +879,45 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         return context.json({ error: 'execution is unavailable' }, 404);
       context.header('Cache-Control', 'no-store');
       return context.json(payload);
+    },
+  );
+
+  app.post(
+    '/github/actions/executions/:executionId/comment-delivery',
+    async (context) => {
+      const run = await workflowRun(context.req.header('authorization'));
+      const trust = configuration.githubActions?.oidcTrustPolicy;
+      const lark = configuration.larkOAuth;
+      if (
+        !run?.codeRepositoryId ||
+        !trust ||
+        run.codeRepositoryId !== trust.repositoryId ||
+        !lark?.workspaceId
+      )
+        return context.json({ error: 'delivery unavailable' }, 403);
+      const target = await claimCommentDelivery(
+        configuration.prisma,
+        {
+          repository: trust.repository,
+          repositoryId: trust.repositoryId,
+          workspaceId: lark.workspaceId,
+          tenantKey: lark.tenantKey,
+          appId: lark.appId,
+        },
+        {
+          executionId: context.req.param('executionId'),
+          externalRunId: run.externalRunId,
+          externalRunAttempt: run.externalRunAttempt,
+        },
+        (identity) =>
+          hasGitHubCodePermission(
+            configuration.githubCodePermissionReader,
+            identity,
+          ),
+      );
+      if (!target) return context.json({ error: 'delivery unavailable' }, 403);
+      context.header('Cache-Control', 'no-store');
+      return context.json(target);
     },
   );
 
@@ -905,6 +953,8 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         now,
         configuration.larkOAuth?.cipher,
         run,
+        undefined,
+        configuration.larkOAuth,
       );
       if (!bootstrap)
         return context.json({ error: 'execution is unavailable' }, 404);
@@ -1251,6 +1301,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
             configuration.larkOAuth?.cipher,
             undefined,
             configuration.githubActions?.oidcTrustPolicy.repositoryId,
+            configuration.larkOAuth,
           ),
         );
       }

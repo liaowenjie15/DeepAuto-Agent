@@ -34,6 +34,45 @@ const queuedExecutionSelect = {
       repositoryId: true,
       anchor: true,
       githubAutomationRequest: { select: { id: true } },
+      larkDocComment: {
+        select: {
+          workspaceId: true,
+          appId: true,
+          tenantKey: true,
+          senderOpenId: true,
+          privateChatId: true,
+          rootMessageId: true,
+          repositoryId: true,
+          repository: true,
+          state: true,
+          confirmationId: true,
+          headSha: true,
+          headRef: true,
+          pullRequestNumber: true,
+          authorization: {
+            select: {
+              workspaceId: true,
+              actorId: true,
+              githubUserId: true,
+              githubIdentityBindingId: true,
+              bindingVersion: true,
+              repositoryId: true,
+              repository: true,
+              source: true,
+            },
+          },
+          confirmation: {
+            select: {
+              id: true,
+              actorId: true,
+              workspaceId: true,
+              conversationKey: true,
+              anchor: true,
+              source: true,
+            },
+          },
+        },
+      },
       larkMessage: {
         select: {
           id: true,
@@ -78,6 +117,8 @@ const queuedExecutionSelect = {
           id: true,
           state: true,
           allowedAction: true,
+          source: true,
+          sourceInvocationId: true,
           repositoryId: true,
           repository: true,
           baseRef: true,
@@ -142,12 +183,29 @@ export async function getQueuedExecutionAuthority(
   if (source === 'INTERNAL') return { repository: repository.id };
   const code = job.capabilityId === defaultExecutionCapabilityId;
   const feishu = source === 'FEISHU';
-  if (feishu && !larkMessage?.senderOpenId) return null;
+  const comment = job.invocation.larkDocComment;
+  if (
+    comment &&
+    (!code ||
+      !feishu ||
+      larkMessage ||
+      job.invocation.anchor !== 'COMMENT' ||
+      comment.state !== 'WAITING_PR' ||
+      comment.workspaceId !== workspaceId ||
+      comment.repositoryId !== repositoryId ||
+      !comment.confirmationId ||
+      comment.confirmationId !== job.planConfirmation?.confirmationInvocationId)
+  )
+    return null;
+  const senderOpenId = comment
+    ? comment.senderOpenId
+    : larkMessage?.senderOpenId;
+  if (feishu && !senderOpenId) return null;
   const where = {
     id: actorId,
     workspaceId,
     active: true,
-    ...(feishu ? { larkOpenId: larkMessage?.senderOpenId } : {}),
+    ...(feishu ? { larkOpenId: senderOpenId } : {}),
   };
   const authority: ExecutionAuthority = {
     repository: repository.id,
@@ -199,6 +257,21 @@ export async function getQueuedExecutionAuthority(
     binding.githubUserId !== member.githubUserId
   )
     return null;
+  if (comment) {
+    const grant = comment.authorization;
+    if (
+      !grant ||
+      grant.source !== 'FEISHU_OAUTH' ||
+      grant.workspaceId !== workspaceId ||
+      grant.actorId !== actorId ||
+      grant.repository !== comment.repository ||
+      grant.repositoryId !== repositoryId ||
+      grant.githubIdentityBindingId !== binding.id ||
+      grant.bindingVersion !== binding.version ||
+      grant.githubUserId !== binding.githubUserId
+    )
+      return null;
+  }
   return {
     ...authority,
     githubLogin: binding.githubLogin,

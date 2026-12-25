@@ -4,7 +4,9 @@ import type { LarkTokenCipher } from './lark-token-cipher';
 
 export const larkDocumentPermissionScope = 'docs:permission.member:auth';
 
+export const larkCommentReadScope = 'docs:document.comment:read';
 const allowedUserScopes = new Set([
+  larkCommentReadScope,
   'offline_access',
   'docx:document:readonly',
   'drive:drive.metadata:readonly',

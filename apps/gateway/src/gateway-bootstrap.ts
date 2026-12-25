@@ -801,6 +801,7 @@ export function parseGatewayConfiguration(
         pilotAdmission,
         larkOAuth: lark
           ? {
+              workspaceId: lark.workspaceId,
               appId: lark.appId,
               tenantKey: lark.tenantKey,
               provider: createLarkOAuthProvider({

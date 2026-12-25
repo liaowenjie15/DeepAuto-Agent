@@ -59,6 +59,7 @@ function syntheticBinding(row: ExpectedExecution): ExecutionBinding {
           source,
           anchor: source === 'GITHUB' ? 'COMMENT' : 'MESSAGE',
           githubAutomationRequest: null,
+          larkDocComment: null,
           larkMessage: row.kind ? { kind: row.kind } : null,
         },
       },

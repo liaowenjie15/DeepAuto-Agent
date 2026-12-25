@@ -271,6 +271,7 @@ model WorkspaceMember {
   larkWriteConfirmations LarkWriteConfirmation[]
   larkBaseDrafts LarkBaseDraft[]
   prReviewExecutions PrReviewExecution[]
+  mergeOwners WorkspaceMergeOwner[]
 
   @@unique([id, workspaceId])
   @@unique([workspaceId, larkOpenId])
@@ -326,6 +327,8 @@ model GitHubAuthorizationSnapshot {
   member                WorkspaceMember          @relation(fields: [actorId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
   binding               GitHubIdentityBinding?   @relation(fields: [githubIdentityBindingId], references: [id], onDelete: Restrict)
   automationRequests    GitHubAutomationRequest[]
+  docComment            LarkDocComment?
+  mergeRequest          PrMergeRequest?
 
   @@index([workspaceId, actorId, repositoryId, expiresAt])
   @@index([githubIdentityBindingId, createdAt])
@@ -416,11 +419,13 @@ model WorkspaceRepository {
   createdAt            DateTime  @default(now())
   workspace            Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   prReviewExecutions   PrReviewExecution[]
+  repositoryFullName   String?
 
   @@unique([workspaceId, providerRepositoryId])
 }
 
 model PrReviewExecution {
+  mergeRequest         PrMergeRequest?
   id                   String                  @id @default(cuid())
   workspaceId          String
   actorId              String
@@ -474,6 +479,10 @@ model Invocation {
   createdAt       DateTime         @default(now())
   job             Job?
   larkMessage     LarkMessage?
+  larkDocComment  LarkDocComment? @relation("CommentOrigin")
+  confirmedComment LarkDocComment? @relation("CommentConfirmation")
+  mergeRequests   PrMergeRequest[] @relation("MergeOrigin")
+  mergeClick      PrMergeRequest? @relation("MergeClick")
   githubAutomationRequest GitHubAutomationRequest?
   larkToolOperations LarkToolOperation[]
 
@@ -599,6 +608,7 @@ model TaskControlRequest {
 }
 
 model Job {
+  prepareMergeCard     Boolean @default(false)
   id                   String    @id @default(cuid())
   invocationId         String    @unique
   conversationKey String
@@ -619,6 +629,7 @@ model Job {
 
   @@index([conversationKey, status])
   @@index([capabilityId])
+  @@index([prepareMergeCard, status, updatedAt], map: "Job_pending_merge_idx")
 }
 
 model ConversationContext {
@@ -993,4 +1004,143 @@ model AttachmentRetentionPolicy {
   hold Boolean @default(true)
   version Int @default(1)
   updatedAt DateTime @updatedAt
+}
+
+enum DocCommentState {
+  QUEUED
+  CLAIMED
+  WAITING_REPOSITORY
+  WAITING_CONFIRMATION
+  WAITING_PR
+  COMPLETED
+  FAILED
+  UNKNOWN
+}
+
+enum PrMergeState {
+  REVIEWING
+  READY
+  ACCEPTED
+  CHECKING
+  MERGING
+  MERGED
+  ALREADY_MERGED
+  REJECTED
+  EXPIRED
+  UNKNOWN
+}
+
+enum MergeOwnerKind {
+  EXPLICIT
+  TASK
+  MODULE
+  DEFAULT
+  PERIODIC
+}
+
+model LarkDocComment {
+  id                  String @id @default(cuid())
+  invocationId        String @unique
+  workspaceId         String
+  appId               String
+  tenantKey           String
+  senderOpenId        String
+  botOpenId           String
+  fileType            String
+  fileDigest          String
+  fileTokenEncrypted  String
+  commentId           String
+  replyId             String
+  deliveryDigest      String @unique
+  state               DocCommentState @default(QUEUED)
+  claimedAt           DateTime?
+  contentDigest       String?
+  privateChatId       String?
+  rootMessageId       String?
+  opener              LarkDeliveryState @default(PENDING)
+  prompt              LarkDeliveryState @default(PENDING)
+  progress            LarkDeliveryState @default(PENDING)
+  documentReply       LarkDeliveryState @default(PENDING)
+  privateReply        LarkDeliveryState @default(PENDING)
+  repositoryId        String?
+  repository          String?
+  pullRequestNumber   Int?
+  headRef             String?
+  headSha             String?
+  authorizationId     String? @unique
+  confirmationId      String? @unique
+  deliveryClaimedAt   DateTime?
+  productChange       Boolean @default(false)
+  expiresAt           DateTime?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+  invocation          Invocation @relation("CommentOrigin", fields: [invocationId], references: [id], onDelete: Cascade)
+  confirmation        Invocation? @relation("CommentConfirmation", fields: [confirmationId], references: [id], onDelete: Restrict)
+  authorization       GitHubAuthorizationSnapshot? @relation(fields: [authorizationId], references: [id], onDelete: Restrict)
+
+  @@unique([workspaceId, appId, tenantKey, fileDigest, commentId, replyId], map: "doc_comment_entry_key")
+  @@unique([appId, tenantKey, rootMessageId], map: "doc_comment_thread_key")
+  @@index([workspaceId, appId, tenantKey, state, createdAt], map: "doc_comment_poll_idx")
+}
+
+model WorkspaceMergeOwner {
+  id          String @id @default(cuid())
+  workspaceId String
+  kind        MergeOwnerKind
+  key         String
+  memberId    String
+  updatedAt   DateTime @updatedAt
+  member      WorkspaceMember @relation(fields: [memberId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+
+  @@unique([workspaceId, kind, key])
+}
+
+model PrMergeRequest {
+  id                 String @id @default(cuid())
+  workspaceId        String
+  appId              String
+  tenantKey          String
+  originId           String
+  reviewId           String @unique
+  headRef            String
+  baseRef            String
+  ownerId            String?
+  ownerReason        String?
+  state              PrMergeState @default(REVIEWING)
+  clickId            String? @unique
+  clickDeliveryId    String?
+  clickOpenId        String?
+  clickBindingId     String?
+  clickBindingVersion Int?
+  authorizationId    String? @unique
+  expiresAt          DateTime
+  checkedAt          DateTime?
+  mergeSha           String?
+  reason             String?
+  cleanup            LarkDeliveryState @default(SKIPPED)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+  origin             Invocation @relation("MergeOrigin", fields: [originId], references: [id], onDelete: Restrict)
+  click              Invocation? @relation("MergeClick", fields: [clickId], references: [id], onDelete: Restrict)
+  review             PrReviewExecution @relation(fields: [reviewId], references: [id], onDelete: Restrict)
+  authorization      GitHubAuthorizationSnapshot? @relation(fields: [authorizationId], references: [id], onDelete: Restrict)
+  deliveries         PrMergeCardDelivery[]
+
+  @@index([workspaceId, appId, tenantKey, state, checkedAt], map: "pr_merge_poll_idx")
+}
+
+model PrMergeCardDelivery {
+  id              String @id @default(cuid())
+  requestId       String
+  location        String
+  chatId          String?
+  parentMessageId String?
+  recipientOpenId String?
+  messageId       String? @unique
+  delivery        LarkDeliveryState @default(PENDING)
+  updateState     LarkDeliveryState @default(PENDING)
+  updatedAt       DateTime @updatedAt
+  request         PrMergeRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+
+  @@unique([requestId, location])
 }

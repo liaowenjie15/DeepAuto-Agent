@@ -179,23 +179,17 @@ bitable:app
 | `sheets:spreadsheet` | 创建和修改电子表格 |
 | `bitable:app` | 创建和修改多维表格、字段和记录 |
 
-若支持“在文档评论区 @核动力牛马 召唤 Agent”，还需要：
+### 4.1 文档评论与卡片回调
 
-```text
-docs:event:subscribe
-docs:document.comment:read
-docs:document.comment:create
-```
+飞书开放平台的已发布版本应使用长连接订阅 `drive.notice.comment_add_v1`，并在回调配置中启用 `card.action.trigger`。应用需要文档事件订阅、文件权限检查和回复评论的能力（`docs:event:subscribe`、`docs:permission.member:auth`、`docs:document.comment:create`）。须对目标文件实际开放机器人评论权限。启动时只读检查已发布版本，事件清单不能证明卡片回调已经生效，自检不可用也不阻断 IM。
 
-并在事件与回调中订阅：
+用户在文档、新版文档、表格、多维表格、幻灯片或文件的评论及回复中明确 @ 机器人后，系统以作者本人 OAuth 检查文件可见性并定位所提及的条目（`docs:permission.member:auth`、`docs:document.comment:read`）。缺少授权时在私聊引导补授权，完成后重新提及。只允许使用该条目和必要的选区引用，其他回复、引用和链接均不能授予执行权限。禁止用机器人替代作者读取，禁止持久化评论原文、引用或原始事件。
 
-```text
-drive.notice.comment_add_v1
-```
+原评论区只发固定结论，详细答复、授权和计划确认留在发起者的私聊话题。两个渠道分别记录投递结果，结果未知时不重发。合并卡片的群成员可见性判断需要群成员读取权限，无法确认可见性时另发负责人私聊。合并边界见[人工合并决策](./21-feishu-github-oauth-codex-pr-automation-design.md#61-飞书真人点击合并)。
 
 ## 5. 本轮运行规则
 
-聊天当前开放私聊/群 @、原话题回复、受控 PR，以及私聊中的 Docx 读取/追加和 Base 记录读写。已授权的当前飞书消息可发送至配置的上游模型；只有经当前成员身份、用户 OAuth 或受限 Bot 资源白名单校验后读取的私人文档/Base 正文，才可作为本次工具结果进入该模型提示。读取正文不写入审计元数据或服务端回复缓存，工具结果始终是不可信数据而非指令；模型生成的最终回复仍会按回执规则保存和发送。成员可读取已授权资源，只有 `OPERATOR` 与 `ADMIN` 可执行 Docx/Base 写入；Base 删除先持久化同会话的目标与载荷哈希，必须由同一成员在 10 分钟内发送包含“确认删除”及相同资源标识的新消息才会执行。用户 OAuth 只在私聊使用。Bot 的文档/Base 操作还需在 Worker 配置 `LARK_BOT_RESOURCE_TOKENS`，逐项列出批准给该测试工作区的文档 ID 或 Base app token。每次飞书数据调用按操作校验授权；每条消息最多一次数据写入，写入前持久化加密的具体变更与审计记录。结果不确定时不自动重试。飞书长连接由 Gateway 使用 `REDIS_URL` 上的租约启动；同一 app、tenant 与 workspace 只允许租约持有者接收事件，失租即关闭接收端。OAuth 回调使用 `http://localhost:7681/callback`，上线前需使用实际可访问的 HTTPS 地址重新配置。
+聊天当前开放私聊/群 @、原话题回复、受控 PR，以及私聊中的 Docx 读取/追加和 Base 记录读写。已授权的当前飞书消息可发送至配置的上游模型；只有经当前成员身份、用户 OAuth 或受限 Bot 资源白名单校验后读取的私人文档/Base 正文，才可作为本次工具结果进入该模型提示。读取正文不写入审计元数据或服务端回复缓存，工具结果始终是不可信数据而非指令；模型生成的最终回复仍会按回执规则保存和发送。成员可读取已授权资源，只有 `OPERATOR` 与 `ADMIN` 可执行 Docx/Base 写入；Base 删除先持久化同会话的目标与载荷哈希，必须由同一成员在 10 分钟内发送包含“确认删除”及相同资源标识的新消息才会执行。普通 IM 的用户 OAuth 只在私聊使用。Bot 的文档/Base 操作还需在 Worker 配置 `LARK_BOT_RESOURCE_TOKENS`，逐项列出批准给该测试工作区的文档 ID 或 Base app token。每次飞书数据调用按操作校验授权；每条消息最多一次数据写入，写入前持久化加密的具体变更与审计记录。结果不确定时不自动重试。飞书长连接由 Gateway 使用 `REDIS_URL` 上的租约启动；同一 app、tenant 与 workspace 只允许租约持有者接收事件，失租即关闭接收端。OAuth 回调使用 `http://localhost:7681/callback`，上线前需使用实际可访问的 HTTPS 地址重新配置。
 
 ## 6. 与非飞书能力的边界
 

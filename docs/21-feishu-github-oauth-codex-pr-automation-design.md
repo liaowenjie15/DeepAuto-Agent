@@ -18,14 +18,14 @@ DeepAuto 当前已经具有 GitHub Actions 驱动的 Codex 代码任务与 PR �
 - 将满足现有 branch protection、CI 和人工审核条件的 PR 标记为“可合并”；
 - 在飞书卡片/消息中返回绑定、排队、执行、失败和交付结果。
 
-第一期**不让 Bot 自动 merge**。最终合并始终由具有 Owner/Admin 权限的人在 GitHub 页面手动完成；单人仓库可由 Owner/Admin 按 GitHub 规则手动 bypass 并合并。
+模型、Runner 和工作流不得合并 PR。用户可在 GitHub 操作，也可按第 6.1 节在原飞书卡片主动发起一次受控合并。
 
 ## 2. 已确认的决策
 
 | 项目 | 已确认决策 |
 | --- | --- |
 | 首批仓库范围 | 仅接入 DeepAuto 自身 GitHub 仓库。 |
-| 飞书入口 | 仅限指定飞书群；消息必须 `@核动力牛马` 并包含可定位的 GitHub URL 与自然语言请求。 |
+| 飞书入口 | 原群聊 GitHub 自动化继续要求指定群、明确提及与唯一目标链接。文档评论独立准入，见第 6.2 节。 |
 | GitHub PR 评论入口 | 与飞书同等支持。任何对 DeepAuto 仓库拥有实时 `write`、`maintain` 或 `admin` 权限的 GitHub 评论者，可在该仓库 PR 的普通评论或代码行级 inline 评论中 `@deepauto` 发起自然语言任务；GitHub webhook 认证的 actor 身份是该入口的授权主体，不要求先绑定飞书。若该 GitHub 用户已绑定飞书，只额外同步结果。 |
 | 已有 PR 请求 | 飞书：`@核动力牛马 <PR URL> <自然语言请求>`。GitHub PR 评论：`@deepauto <自然语言请求>`（当前 PR 由已验签 webhook 上下文定位，无需重复粘贴 URL）。 |
 | 新 PR 请求 | 飞书：`@核动力牛马 <Repository URL> <自然语言任务>`；以目标仓库默认分支为 base branch。GitHub PR 评论入口不创建脱离当前 PR 上下文的新 PR 请求。 |
@@ -36,7 +36,7 @@ DeepAuto 当前已经具有 GitHub Actions 驱动的 Codex 代码任务与 PR �
 | Bot 修改后的门禁 | Bot 对当前 head 推送新 commit 后，不得以自己的 review 满足该最新提交所需的独立审核；需要另一合格身份审核。 |
 | 审查事件 | Agent 根据任务与证据自行选择 `APPROVE`、`REQUEST_CHANGES` 或 `COMMENT`。证据不完整、检查失败、执行失败或审查覆盖不足时只能 `COMMENT`。 |
 | Git 历史操作 | 允许 rebase；普通 force push 禁止。仅能对当前已授权 PR 的 head 分支使用 `git push --force-with-lease origin <authorized-head-branch>`。 |
-| 合并 | Bot 只标记“可合并”，不自动 merge；Owner/Admin 在 GitHub 手动执行 merge 或在适用规则下手动 bypass。 |
+| 合并 | 真人点击原卡片才可发起一次 Squash，严格遵守 GitHub 门禁。 |
 | 新建 PR | 允许。PR 由 DeepAuto Bot 身份创建，base 为目标仓库默认分支。 |
 | 执行能力目标 | Codex 在已授权执行中可以使用 bash、git 与已认证的 `gh`，并可写文件、评论、审查、commit、push 与创建 PR。 |
 
@@ -174,7 +174,7 @@ GitHub OAuth 只用于身份绑定，授权请求不声明额外 scope。callbac
 
 ### 5.3 规则层变更前提
 
-当前根 `AGENTS.md` 仍禁止默认分支写入、PR merge、仓库安全设置变化及凭据暴露。本文是设计文档，不放宽任何现有规则。
+禁止直接写默认分支、由 Agent 合并、变更安全设置或暴露凭据。第 6.1 节的人工操作由独立 Worker 处理。
 
 在实现 Bot 的高权限 GitHub 能力前，应单独、可审查地更新相应 prompt layer、能力策略、运行时 allowlist 与测试。即使后续业务允许 Bot 执行更高权限动作，也不得允许凭据原文泄露到模型输出、普通日志或用户可见评论。
 
@@ -187,10 +187,24 @@ GitHub OAuth 只用于身份绑定，授权请求不声明额外 scope。callbac
 | 仅建议、证据不足、审查覆盖不完整或检查失败 | `COMMENT` | 不得批准。 |
 | Bot 修改并 push 到 PR head | `COMMENT`、状态回执 | Bot 不得用自身批准满足最新提交的独立审核。 |
 | Bot 创建的新 PR | 评论、状态回执 | 等待另一合格审核身份和 required checks。 |
-| 所有 GitHub 门禁满足 | “可合并”标记/评论/飞书回执 | Owner/Admin 手动 merge。 |
+| 所有 GitHub 门禁满足 | 对已关联任务发送飞书卡片 | 等待真人发起合并。 |
 | 只有 Owner 与 Bot | GitHub 页面人工 bypass | 仅 Owner/Admin 可执行；Bot 不可 bypass。 |
 
-“可合并”是 DeepAuto 根据当前 branch protection、required checks 与审核状态给出的受控结论，不替代 GitHub 的最终 merge 权限判断。
+“可合并”只代表检查时刻的结论，GitHub 最终决定能否合并。
+
+### 6.1 飞书真人点击合并
+
+只有新准入、完成交付且能确定同仓 PR 和提交的飞书代码任务才自动关联评审。已发布的评审必须完整且无阻塞项。独立 CI、必要审核、冲突、分支保护与 Squash 能力都要在发卡和执行时复核。仅有执行器自检、已发布但未完成的评审、缺失的检查、无法核实的分支规则都不能放行。GitHub App 只按单仓申请操作所需权限，读取经典分支保护需要只读管理权限。受限推送、要求合并队列或无法判断点击者是否获准的规则转交 GitHub 人工处理。不要为发卡关闭保护或配置绕过。
+
+负责人是协作约定。优先采用管理员指定的真人负责人，周期任务使用指定审阅人。明确提出产品交互、文案、默认状态等改法的本人优先于任务负责人、模块负责人和工作区兜底。修复、后端、重构、文档等跳过提出人。只报问题或转述需求不等于提出改法。使用已授权管理员维护的工作区映射，允许只配置兜底。缺人、身份无效或模块归属冲突时不发按钮。不得将 PR 正文中的自报身份作为授权。原话题看不到负责人时另发私聊，所有位置共用一次受理，卡片七天失效。
+
+以实际点击者的活跃成员身份、当前 OAuth 绑定和实时仓库权限做决定。发起者、负责人、点击者可以不同。卡片只批准所示版本的一次 Squash 和附带的条件清理，不批准未来提交。回调只返回受理信息。合并响应不确定时只查询，不补发。只有确认本次合并成功，才允许在同仓源分支未受保护、无其他开放 PR 依赖且 SHA 仍精确匹配时尝试删除。无法证明归属或清理失败均保留合并结论，投递与更新结果各自记录。
+
+### 6.2 评论触发代码任务
+
+[评论读取边界](./02-feishu-permission-scopes.md#41-文档评论与卡片回调)同样适用于代码任务。明确的仓库或 PR 链接锁定目标。未指定时自动采用唯一启用仓库，多个仓库时在原私聊话题澄清，没有仓库或目标冲突时拒绝。多仓部署须维护仓库全名，分别绑定该仓库的 Worker、执行队列和 OIDC 信任策略。其他 Worker 不得代为执行。
+
+只有当前作者能在原话题确认加密保存的派生计划。计划、原条目、身份绑定、仓库、基准或 PR head 发生变化就停止。交付前再次核对真人写权限，已有 PR 仅允许同仓非保护源分支，使用预期 SHA 限定推送。执行任务、AI 评审和真人合并是三个独立结果，任何一个都不能代替后一个的授权。
 
 ## 7. 拟改动的文件与职责
 
@@ -264,7 +278,7 @@ GitHub OAuth 只用于身份绑定，授权请求不声明额外 scope。callbac
 
 - Bot 推送后禁止 Bot 自己批准最新提交；
 - 读取 GitHub 当前 required checks、审核状态和受保护分支规则；
-- 满足条件时只标记“可合并”，不调用 merge；
+- 满足条件时发卡，等待真人主动点击后复核；
 - 清理 worktree、临时状态、短时会话和过期 OAuth state；
 - 对超时、GitHub API 不确定结果、飞书回执失败建立可重试的只读核对路径。
 
@@ -295,7 +309,7 @@ GitHub OAuth 只用于身份绑定，授权请求不声明额外 scope。callbac
 - Bot push 后只能评论并等待另一合格身份；
 - 阻塞问题使用 `REQUEST_CHANGES`；
 - 证据不足或检查失败使用 `COMMENT`；
-- 所有门禁满足时只标记可合并，不调用 merge；
+- 所有门禁满足但未收到真人点击时不得合并，重复点击不得重复写入；
 - 单人仓库 Owner/Admin 的 GitHub 页面手工 bypass 不由 Bot 模拟。
 
 ### 可靠性与审计
@@ -412,4 +426,3 @@ packages/db/prisma/migrations/20261210020000_github_automation_ingress/migration
 - 第一期开关配置同时钉死 repository full name 与 numeric ID `1423344804`。正式/多人飞书使用继续要求公开 HTTPS、无 query/fragment/credential 的固定 OAuth callback；仅在显式本机联调开关开启时，允许端口与 Gateway 一致的固定 `127.0.0.1` HTTP callback。
 
 本轮未运行测试、typecheck、build、lint 或 review 命令：仓库当前验证暂停。新增和更新的测试仅记录预期覆盖，后续恢复验证时须优先执行阶段 2 的 Gateway、DB 与 Lark 定向测试，并在准备 PR 前按仓库 review protocol 完成完整复验。
-

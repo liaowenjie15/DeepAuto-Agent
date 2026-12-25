@@ -55,6 +55,7 @@ export {
   getGitHubRepositoryPermission,
   hasGitHubCodePermission,
 } from './oauth';
+export * from './pr-merge';
 export {
   createGitHubAppPullRequestReviewPublisher,
   findPublishedGitHubPullRequestReview,
