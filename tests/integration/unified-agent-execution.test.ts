@@ -515,7 +515,9 @@ isolated(
       },
     }) as unknown as PrismaClient;
     const id = crypto.randomUUID();
-    await f.receive(id, question, true, failing);
+    await expect(f.receive(id, question, true, failing)).rejects.toThrow(
+      'FEISHU_CODEX_ADMISSION_FAILED',
+    );
     expect(interrupted).toBe(1);
     expect(await db.invocation.count({ where: { workspaceId } })).toBe(0);
     expect(

@@ -2,7 +2,11 @@ import {
   codexFeishuPilotTextSchema,
   type LarkOfficePilot,
 } from '@deepauto/contracts';
-import { createOrGetLarkMessage, type PrismaClient } from '@deepauto/db';
+import {
+  createOrGetLarkMessage,
+  LarkMessageAdmissionRejected,
+  type PrismaClient,
+} from '@deepauto/db';
 import { officePolicyHash } from './lark-office-operations';
 
 type AuthorizedMessage = Pick<
@@ -54,7 +58,7 @@ export async function admitFeishuCodex(
       ('officePolicyHash' in input || 'officePilot' in input)) ||
     (input.kind === 'office' && !matchesOfficeBinding(input))
   )
-    throw new Error('INVALID_FEISHU_CODEX_ADMISSION');
+    throw new LarkMessageAdmissionRejected('INVALID_FEISHU_CODEX_ADMISSION');
 
   try {
     const { created, kind, jobId } = await persist(prisma, {
@@ -68,7 +72,9 @@ export async function admitFeishuCodex(
           : { idempotencyKey },
     });
     return { created, kind, jobId };
-  } catch {
+  } catch (error) {
+    if (error instanceof LarkMessageAdmissionRejected)
+      throw new LarkMessageAdmissionRejected('INVALID_FEISHU_CODEX_ADMISSION');
     throw new Error('FEISHU_CODEX_ADMISSION_FAILED');
   }
 }
