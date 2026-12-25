@@ -6,10 +6,10 @@
   },
   "layers": [
     { "path": ".github/AGENTS.md", "version": "1", "scope": "workflow" },
-    { "path": "apps/gateway/AGENTS.md", "version": "2", "scope": "gateway" },
-    { "path": "apps/worker/AGENTS.md", "version": "1", "scope": "worker" },
-    { "path": "packages/db/AGENTS.md", "version": "1", "scope": "database" },
-    { "path": "packages/github/AGENTS.md", "version": "3", "scope": "github" },
+    { "path": "apps/gateway/AGENTS.md", "version": "3", "scope": "gateway" },
+    { "path": "apps/worker/AGENTS.md", "version": "2", "scope": "worker" },
+    { "path": "packages/db/AGENTS.md", "version": "2", "scope": "database" },
+    { "path": "packages/github/AGENTS.md", "version": "2", "scope": "github" },
     {
       "path": "packages/runner-manager/AGENTS.md",
       "version": "1",

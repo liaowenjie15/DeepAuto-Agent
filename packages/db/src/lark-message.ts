@@ -229,6 +229,9 @@ function isUniqueConstraintError(error: unknown): boolean {
   );
 }
 
+// 只有已确定的准入拒绝可以正常结束事件。数据访问异常必须传回入站层。
+export class LarkMessageAdmissionRejected extends Error {}
+
 export async function createOrGetLarkMessage(
   prisma: PrismaClient,
   input: {
@@ -282,7 +285,9 @@ export async function createOrGetLarkMessage(
       !codexFeishuPilotTextSchema.safeParse(input.authorized.instruction)
         .success)
   )
-    throw new Error('Feishu Codex message admission is invalid');
+    throw new LarkMessageAdmissionRejected(
+      'Feishu Codex message admission is invalid',
+    );
   // This is server configuration, never an event-supplied kind. Once a scope
   // has used v1, keep routing it to v1 workers even while the flag is disabled.
   const conversationProtocol =
@@ -451,7 +456,9 @@ export async function createOrGetLarkMessage(
             }),
           ]);
           if (!member || !repository)
-            throw new Error('Feishu Codex authorization is unavailable');
+            throw new LarkMessageAdmissionRejected(
+              'Feishu Codex authorization is unavailable',
+            );
           await enqueueInvocationJob(transaction, created.job.id);
           return {
             invocationId: created.id,
@@ -502,8 +509,9 @@ export async function createOrGetLarkMessage(
         },
       },
     });
+    // 同一事务里的入队记录也有唯一约束。查不到原消息就不能认定是重投。
+    if (!existing) throw new Error('Lark message creation was not returned');
     if (
-      !existing ||
       existing.chatId !== input.anchor.chatId ||
       existing.senderOpenId !== input.senderOpenId ||
       existing.chatType !== (input.chatType === 'p2p' ? 'P2P' : 'GROUP') ||
@@ -512,7 +520,7 @@ export async function createOrGetLarkMessage(
       existing.invocation.sourceEventId !== input.authorized.sourceEventId ||
       existing.invocation.conversationKey !== input.authorized.conversationKey
     ) {
-      throw new Error('Lark message identity conflict');
+      throw new LarkMessageAdmissionRejected('Lark message identity conflict');
     }
     const job = existing.invocation.job;
     if (
@@ -521,7 +529,9 @@ export async function createOrGetLarkMessage(
       (existing.kind === 'CODEX_FEISHU_OFFICE' &&
         job?.capabilityId !== codexFeishuOfficeCapabilityId)
     )
-      throw new Error('Feishu Codex route has no matching job');
+      throw new LarkMessageAdmissionRejected(
+        'Feishu Codex route has no matching job',
+      );
     if (
       automationRoute &&
       existing.kind === 'GITHUB_AUTOMATION' &&

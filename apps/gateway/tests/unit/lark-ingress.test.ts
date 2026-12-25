@@ -1,4 +1,5 @@
 import { expect, mock, test } from 'bun:test';
+import { LarkMessageAdmissionRejected } from '@deepauto/db';
 import { parseLarkSdkMessage as parseFeishuEvent } from '@deepauto/lark';
 import {
   type AdmittedFeishuCodex,
@@ -1184,7 +1185,14 @@ test('P2-B07: losing leadership or failing to enqueue never falls through to leg
   expect(persist).not.toHaveBeenCalled();
   leader = true;
   loseLease = false;
-  await ingress.handle(event);
+  await expect(ingress.handle(event)).rejects.toThrow(
+    'FEISHU_CODEX_ADMISSION_FAILED',
+  );
   expect(persist).toHaveBeenCalledTimes(1);
   expect(persist.mock.calls[0]?.[1].codexFeishu).toBeDefined();
+
+  persist.mockRejectedValueOnce(new LarkMessageAdmissionRejected());
+  await ingress.handle(event);
+  expect(persist).toHaveBeenCalledTimes(2);
+  expect(persist.mock.calls[1]?.[1].codexFeishu).toBeDefined();
 });

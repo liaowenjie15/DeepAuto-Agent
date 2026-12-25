@@ -1,7 +1,21 @@
 # DeepAuto Worker Prompt Layer
 
-Version: `1`
+Version: `2`
 
-- Maintain FIFO ordering per conversation and preserve callback claims while remote execution is active.
-- Retry only classified transient infrastructure failures; never turn authorization, validation, cancellation, or unknown failures into retries.
-- Execution-control events are separate from normal execution work and must not create a new Attempt for a remote Execution with cancellation intent.
+Worker 只处理已获准的工作，并依赖持久化的 Job、Attempt、Execution 与审计事实推进异步执行。队列消息传递受控标识，不是授权、所有权或状态的来源。
+
+## 执行与会话边界
+
+- 保持同一会话的 FIFO 顺序；远端执行活跃期间，保留 callback claim 与会话占用，不能因进程重启或本地缓存丢失而并发启动同一会话的新执行。
+- 每次状态转换必须符合既有执行状态机并留下可对账事实；请求被受理、远端执行中、结果未知、失败与完成不可相互替代。
+- execution-control 事件独立于普通执行工作。带取消意图的远端 Execution 不得因此创建新的 Attempt，也不得绕过既有取消和对账流程。
+
+## 失败、重试与副作用
+
+- 仅重试已分类的瞬时基础设施失败；授权、校验、取消、终态与未知结果绝不转为重试。
+- 不以进程内标记、缓存、队列字段或外部系统的接受响应代替持久化状态、幂等键与可信终态查询。
+- 修改执行、回调、取消、超时或恢复逻辑时，逐项确认身份、作用域、所有权、幂等、审计及失败后的状态仍闭环；无法证明时停止并请求决定。
+
+## 变更与报告
+
+只运行当前会话明确授权的验证。报告实际命令、范围和结果；未运行的状态机、恢复或集成检查写为 `NOT RUN`。

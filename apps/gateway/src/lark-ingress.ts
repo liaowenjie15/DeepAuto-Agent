@@ -8,6 +8,7 @@ import {
   createOrGetLarkMessage,
   getActiveGitHubIdentityBinding,
   isLarkRepositoryAnalysisInstruction,
+  LarkMessageAdmissionRejected,
 } from '@deepauto/db';
 import type {
   GitHubOAuthProvider,
@@ -478,8 +479,14 @@ export function createLarkIngress(
           },
           dependencies.createOrGetLarkMessage,
         );
-      } catch {
+      } catch (error) {
+        if (error instanceof LarkMessageAdmissionRejected) {
+          reportRejected('feishu_codex_admission_rejected');
+          return;
+        }
+        // SDK 会把正常返回当作协议成功。落库未确认时只传递脱敏异常。
         reportRejected('feishu_codex_admission_failed');
+        throw error;
       }
       return;
     }
