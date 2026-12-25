@@ -93,6 +93,7 @@ test('ignores signed comments authored by the configured GitHub bot', async () =
 });
 
 test('returns execution context only after a trusted GitHub Actions OIDC check', async () => {
+  let commentDelivery = false;
   const app = createGatewayApp({
     prisma: {} as never,
     githubWebhookSecret: 'secret',
@@ -124,6 +125,7 @@ test('returns execution context only after a trusted GitHub Actions OIDC check',
       bindExecutionToExternalRun: async () => true,
       getActiveExecutionBootstrap: async (_prisma, executionId) => ({
         executionId,
+        ...(commentDelivery ? { commentDelivery: true as const } : {}),
         attemptId: 'attempt-1',
         instruction: 'change before to after',
       }),
@@ -154,6 +156,29 @@ test('returns execution context only after a trusted GitHub Actions OIDC check',
     attemptId: 'attempt-1',
     instruction: 'change before to after',
   });
+  commentDelivery = true;
+  for (const [version, status] of [
+    [undefined, 404],
+    [1, 200],
+  ] as const) {
+    const response = await app.request(
+      '/github/actions/executions/execution-2/bootstrap',
+      {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer oidc-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          capability: 'b'.repeat(43),
+          commentTargetVersion: version,
+        }),
+      },
+    );
+    expect(response.status).toBe(status);
+    if (version === undefined)
+      expect(await response.text()).not.toContain('change before to after');
+  }
 });
 
 test('issues a short-lived Codex proxy token without exposing the upstream credential', async () => {

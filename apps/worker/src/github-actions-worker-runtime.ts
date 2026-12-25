@@ -33,6 +33,7 @@ type RuntimeFactories = {
     queue: JobEnqueuer,
     intervalMilliseconds?: number,
     onExpiredBootstrap?: (executionId: string) => Promise<void>,
+    commentRepositoryId?: string,
   ) => RetryOutboxPublisher;
   startExecutionReconciler: (
     dependencies: ExecuteQueuedGitHubActionsJobDependencies,
@@ -51,6 +52,7 @@ const defaultFactories: RuntimeFactories = {
 export type GitHubActionsWorkerRuntimeOptions =
   GitHubActionsQueueProcessorOptions & {
     queueName: string;
+    commentRepositoryId?: string;
     connection: IORedis;
     retryPublisherIntervalMilliseconds?: number;
   };
@@ -75,6 +77,7 @@ export function startGitHubActionsWorkerRuntime(
         dependencies,
       );
     },
+    options.commentRepositoryId,
   );
   const executionReconciler = factories.startExecutionReconciler(
     dependencies,

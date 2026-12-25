@@ -18,7 +18,7 @@ WORKDIR /app
 
 COPY --from=build /app /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-pil python3-opencv opencv-data fonts-noto-cjk bubblewrap tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends git python3 python3-pil python3-opencv opencv-data fonts-noto-cjk bubblewrap tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/apps/worker/src/attachment-inspector.py /app/apps/worker/dist/attachment-inspector.py
 
 ENV NODE_ENV=production

@@ -11,18 +11,25 @@ test('B07 delivery needs no socket and each ingress closes once, including faile
     appSecret: 'synthetic',
     tenantKey: 'synthetic',
   });
+  const handlers: Parameters<typeof client.start>[0] = {
+    async onMessage() {},
+    async onDocComment() {},
+    async onCardAction() {
+      return { toast: { type: 'info', content: 'synthetic' } };
+    },
+  };
   try {
     client.close();
     expect(start.mock.calls.length).toBe(0);
     expect(close.mock.calls.length).toBe(0);
     start.mockRejectedValueOnce(new Error('Offline start failed'));
-    await expect(client.start(async () => {})).rejects.toThrow(
+    await expect(client.start(handlers)).rejects.toThrow(
       'Offline start failed',
     );
     expect(close.mock.calls.length).toBe(1);
     client.close();
     expect(close.mock.calls.length).toBe(1);
-    await client.start(async () => {});
+    await client.start(handlers);
     client.close();
     client.close();
     expect(start.mock.calls.length).toBe(2);

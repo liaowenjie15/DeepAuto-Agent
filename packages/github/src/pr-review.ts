@@ -47,6 +47,7 @@ const publishSchema = z.object({
 });
 const publishedReviewSchema = z.object({
   id: z.number().int().positive(),
+  state: z.string().optional(),
   commit_id: shaSchema,
   body: z.string().nullable(),
   user: z.object({ id: z.number().int().positive() }),
@@ -112,6 +113,7 @@ export async function findPublishedGitHubPullRequestReview(
     marker: string;
     headSha: string;
     botUserId: string;
+    requirePassing?: boolean;
   },
   options: Omit<GitHubAppClientOptions, 'now'> = {},
 ): Promise<bigint | null> {
@@ -149,6 +151,9 @@ export async function findPublishedGitHubPullRequestReview(
     const found = reviews.find(
       (review) =>
         String(review.user.id) === botUserId &&
+        (!input.requirePassing ||
+          review.state === 'COMMENTED' ||
+          review.state === 'APPROVED') &&
         review.commit_id === headSha &&
         review.body?.includes(marker),
     );
@@ -161,6 +166,7 @@ export async function findPublishedGitHubPullRequestReview(
 export async function readGitHubCommitCi(
   accessToken: string,
   input: {
+    headBranch?: string;
     repository: string;
     pullRequestNumber: number;
     baseSha: string;
@@ -186,7 +192,7 @@ export async function readGitHubCommitCi(
   let response: Response;
   try {
     response = await request(
-      `${baseUrl}/actions/workflows/validate.yml/runs?event=pull_request&per_page=100`,
+      `${baseUrl}/actions/workflows/validate.yml/runs?event=pull_request&per_page=100${input.headBranch ? '&branch=' + encodeURIComponent(input.headBranch) : ''}`,
       { headers },
     );
   } catch {

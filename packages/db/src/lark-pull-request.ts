@@ -126,6 +126,7 @@ export async function createAuthorizedLarkJob(
   const job = await transaction.job.create({
     data: {
       invocationId: invocation.id,
+      prepareMergeCard: true,
       ...invocationJobData(
         invocation.conversationKey,
         idempotencyKey,

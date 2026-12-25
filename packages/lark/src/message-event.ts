@@ -64,6 +64,7 @@ export type ParsedLarkMessage = {
   anchor: LarkMessageAnchor;
   chatType: 'p2p' | 'group';
   senderOpenId: string;
+  rootMessageId?: string;
   plainText?: string;
   attachments?: InboundAttachmentReference[];
 };
@@ -229,6 +230,7 @@ export function parseLarkSdkMessage(
 
   return {
     invocation,
+    ...(message.root_id ? { rootMessageId: message.root_id } : {}),
     attachments: attachments.length ? attachments : undefined,
     chatType: message.chat_type,
     senderOpenId: sender.sender_id.open_id,

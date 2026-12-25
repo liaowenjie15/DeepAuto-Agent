@@ -18,12 +18,13 @@ import {
 import {
   createGitHubAppRepositoryPermissionReader,
   createGitHubAppWorkflowController,
+  createGitHubMergeProvider,
   createGitHubRepositoryBaseReader,
   createGitHubRepositoryLatestPullRequestReader,
   type GitHubFetch,
   type GitHubWorkflowController,
 } from '@deepauto/github';
-import { createFeishuClient } from '@deepauto/lark';
+import { createCollaborationClient, createFeishuClient } from '@deepauto/lark';
 import {
   GitHubActionsAnalysisExecutor,
   GitHubActionsExecutor,
@@ -47,8 +48,11 @@ import {
   type LarkChatRuntime,
   startLarkChatRuntime,
 } from './lark-chat-runtime';
+import { processNextDocComment } from './lark-doc-comment-runtime';
+import { createCommentModel } from './lark-doc-intent';
 import { startLarkProgressRuntime } from './lark-progress-runtime';
 import { startLarkTaskControlRuntime } from './lark-task-control-runtime';
+import { startCollaborationRuntime } from './pr-merge-runtime';
 import { startPrReviewRuntime } from './pr-review-runtime';
 
 const optionalText = z.preprocess(
@@ -81,6 +85,7 @@ const workerConfigurationSchema = z.object({
   DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID: optionalText,
   DEEPAUTO_CODEX_FEISHU_GATEWAY_URL: optionalText,
   LARK_APP_ID: optionalText,
+  LARK_BOT_OPEN_ID: optionalText,
   LARK_APP_SECRET: optionalText,
   LARK_TENANT_KEY: optionalText,
   LARK_WORKSPACE_ID: optionalText,
@@ -468,6 +473,7 @@ export function startWorkerRuntime(
   const executionRuntime = startGitHubActionsWorkerRuntime(
     {
       queueName: configuration.DEEPAUTO_EXECUTION_QUEUE_NAME,
+      commentRepositoryId: configuration.DEEPAUTO_GITHUB_REPOSITORY_ID,
       connection: redis,
       workerId,
     },
@@ -586,6 +592,48 @@ export function startWorkerRuntime(
         )
       : undefined;
 
+  const collaborationConfig =
+    larkBaseConfiguration && larkClient
+      ? {
+          ...larkBaseConfiguration,
+          botUserId: configuration.GITHUB_BOT_USER_ID,
+          botOpenId: configuration.LARK_BOT_OPEN_ID,
+          client: larkClient,
+          collaboration: createCollaborationClient(larkBaseConfiguration),
+          provider: createGitHubMergeProvider(
+            githubAppCredentials,
+            larkBaseConfiguration,
+            codexOptions,
+          ),
+          permissions: createGitHubAppRepositoryPermissionReader(
+            githubAppCredentials,
+            codexOptions,
+          ),
+        }
+      : undefined;
+  const commentConfig =
+    collaborationConfig && larkConfiguration && conversation
+      ? {
+          ...collaborationConfig,
+          redirectUri: larkConfiguration.redirectUri,
+          planTtlMs: conversation.planTtlMs,
+          readBase: conversation.readBase,
+          modelClient: createCommentModel(larkConfiguration),
+        }
+      : undefined;
+  if (collaborationConfig && !commentConfig)
+    console.warn(
+      'Lark comment processing requires chat and OAuth configuration',
+    );
+  const collaborationRuntime = collaborationConfig
+    ? startCollaborationRuntime(
+        prisma,
+        collaborationConfig,
+        commentConfig
+          ? () => processNextDocComment(prisma, commentConfig)
+          : undefined,
+      )
+    : undefined;
   return createWorkerRuntime(
     executionRuntime,
     controlRuntime,
@@ -593,6 +641,7 @@ export function startWorkerRuntime(
     larkClient
       ? {
           async close() {
+            await collaborationRuntime?.close();
             await attachmentRuntime?.close();
             if (larkChatRuntime) await larkChatRuntime.close();
             else larkClient.close();

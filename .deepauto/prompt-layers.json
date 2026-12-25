@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "global": {
     "path": "AGENTS.md",
-    "version": "3"
+    "version": "6"
   },
   "layers": [
     { "path": ".github/AGENTS.md", "version": "1", "scope": "workflow" },
@@ -15,6 +15,6 @@
       "version": "1",
       "scope": "runner-manager"
     },
-    { "path": "packages/lark/AGENTS.md", "version": "1", "scope": "lark" }
+    { "path": "packages/lark/AGENTS.md", "version": "2", "scope": "lark" }
   ]
 }

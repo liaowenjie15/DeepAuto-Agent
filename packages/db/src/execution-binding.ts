@@ -47,6 +47,15 @@ export const executionBindingSelect = {
               anchor: true,
               githubAutomationRequest: { select: { id: true } },
               larkMessage: { select: { kind: true } },
+              larkDocComment: {
+                select: {
+                  workspaceId: true,
+                  repositoryId: true,
+                  state: true,
+                  confirmationId: true,
+                  authorizationId: true,
+                },
+              },
             },
           },
         },
@@ -141,6 +150,7 @@ export function observedExecutionWhere(
           anchor: invocation.anchor,
           conversationKey: invocation.conversationKey,
           larkMessage: { is: invocation.larkMessage },
+          larkDocComment: { is: invocation.larkDocComment },
           githubAutomationRequest: { is: null },
         },
       },

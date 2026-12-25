@@ -53,6 +53,7 @@ export async function publishPendingOutboxEvents(
   queue: JobEnqueuer,
   limit = 100,
   jobIds?: readonly string[],
+  commentRepositoryId?: string,
 ): Promise<number> {
   const events = await prisma.outboxEvent.findMany({
     where: {
@@ -60,6 +61,28 @@ export async function publishPendingOutboxEvents(
       kind: 'JOB_ENQUEUE',
       availableAt: { lte: new Date() },
       jobId: jobIds ? { in: [...jobIds] } : undefined,
+      ...(commentRepositoryId
+        ? {
+            job: {
+              invocation: {
+                OR: [
+                  { larkDocComment: { is: null } },
+                  {
+                    source: 'FEISHU' as const,
+                    anchor: 'COMMENT' as const,
+                    repositoryId: commentRepositoryId,
+                    larkDocComment: {
+                      is: {
+                        repositoryId: commentRepositoryId,
+                        state: 'WAITING_PR' as const,
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          }
+        : { job: { invocation: { larkDocComment: { is: null } } } }),
     },
     orderBy: { createdAt: 'asc' },
     take: limit,

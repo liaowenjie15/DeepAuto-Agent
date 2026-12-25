@@ -83,6 +83,7 @@ function boundProfile(binding: ExecutionBinding): ExecutionProfile | null {
     // Legacy code only. A null Execution on a non-code Job, orphaned policy
     // or an analysis/message for another capability has no compatible route.
     if (
+      invocation.larkDocComment ||
       !noStoredPolicy(binding) ||
       repositoryAnalysis ||
       (source !== 'GITHUB' && source !== 'FEISHU') ||
@@ -112,7 +113,14 @@ function boundProfile(binding: ExecutionBinding): ExecutionProfile | null {
     externalRunAttempt === null ||
     !Number.isSafeInteger(externalRunAttempt) ||
     externalRunAttempt <= 0 ||
-    (source === 'FEISHU' && invocation.anchor !== 'MESSAGE') ||
+    (source === 'FEISHU' &&
+      invocation.anchor !== 'MESSAGE' &&
+      !invocation.larkDocComment) ||
+    (invocation.larkDocComment &&
+      (profile.identity !== 'code' ||
+        source !== 'FEISHU' ||
+        invocation.anchor !== 'COMMENT' ||
+        larkMessage)) ||
     (source !== 'FEISHU' && larkMessage) ||
     (profile.identity !== 'REPOSITORY_ANALYSIS' && repositoryAnalysis) ||
     (profile.identity !== 'code' && planConfirmation)
@@ -123,18 +131,31 @@ function boundProfile(binding: ExecutionBinding): ExecutionProfile | null {
       return source === 'INTERNAL' && invocation.anchor === 'MESSAGE'
         ? profile
         : null;
-    case 'code':
+    case 'code': {
       if (source === 'GITHUB')
         return !planConfirmation && isGitHubCodeAnchor(invocation.anchor)
           ? profile
           : null;
       if (source !== 'FEISHU') return null;
+      const comment = invocation.larkDocComment;
+      if (comment)
+        return comment.workspaceId === invocation.workspaceId &&
+          comment.repositoryId === repositoryId &&
+          comment.state === 'WAITING_PR' &&
+          comment.authorizationId &&
+          comment.confirmationId &&
+          planConfirmation?.confirmationInvocationId ===
+            comment.confirmationId &&
+          planConfirmation.actorId === invocation.actorId
+          ? profile
+          : null;
       if (larkMessage?.kind === 'CHAT' && !planConfirmation) return profile;
       return larkMessage?.kind === 'PLAN_EXECUTION' &&
         planConfirmation?.confirmationInvocationId === invocation.id &&
         planConfirmation.actorId === invocation.actorId
         ? profile
         : null;
+    }
     case 'REPOSITORY_ANALYSIS':
       if (
         repositoryAnalysis?.repositoryId !== repositoryId ||

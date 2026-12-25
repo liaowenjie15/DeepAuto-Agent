@@ -116,6 +116,58 @@ function matchesCodeJob(job: QueuedExecutionJob, scope: QueuedExecutionScope) {
       !invocation.larkMessage &&
       isGitHubCodeAnchor(invocation.anchor)
     );
+  const comment = invocation.larkDocComment;
+  if (comment) {
+    const trust = scope.larkTrust;
+    const control = comment.confirmation;
+    if (
+      !trust ||
+      !confirmation ||
+      !control ||
+      invocation.source !== 'FEISHU' ||
+      invocation.anchor !== 'COMMENT' ||
+      invocation.larkMessage ||
+      comment.state !== 'WAITING_PR' ||
+      !comment.senderOpenId ||
+      !comment.rootMessageId ||
+      !comment.privateChatId ||
+      comment.appId !== trust.appId ||
+      comment.tenantKey !== trust.tenantKey ||
+      comment.workspaceId !== trust.workspaceId ||
+      comment.workspaceId !== invocation.workspaceId ||
+      comment.repositoryId !== invocation.repositoryId ||
+      comment.repository !== scope.configuredRepository ||
+      control.id !== comment.confirmationId ||
+      control.actorId !== invocation.actorId ||
+      control.workspaceId !== invocation.workspaceId ||
+      control.source !== 'FEISHU' ||
+      control.anchor !== 'MESSAGE' ||
+      control.conversationKey !== job.conversationKey
+    )
+      return false;
+    const { plan } = confirmation;
+    const { context } = plan;
+    return (
+      plan.source === 'DOC_COMMENT' &&
+      plan.sourceInvocationId === invocation.id &&
+      confirmation.confirmationInvocationId === control.id &&
+      confirmation.actorId === invocation.actorId &&
+      confirmation.contentHash === plan.contentHash &&
+      confirmation.scopeHash === plan.scopeHash &&
+      plan.state === 'EXECUTION_QUEUED' &&
+      plan.allowedAction === job.capabilityId &&
+      plan.repository === comment.repository &&
+      plan.repositoryId === invocation.repositoryId &&
+      plan.baseRef === 'main' &&
+      /^[a-f0-9]{40}$/.test(plan.baseSha) &&
+      context.workspaceId === invocation.workspaceId &&
+      context.actorId === invocation.actorId &&
+      context.conversationKey === job.conversationKey &&
+      context.appId === comment.appId &&
+      context.tenantKey === comment.tenantKey &&
+      context.senderOpenId === comment.senderOpenId
+    );
+  }
   const message = invocation.larkMessage;
   if (!message) return false;
   if (message.kind === 'CHAT') return !confirmation;
@@ -159,6 +211,12 @@ export function matchesQueuedIdentity(
     (profile.identity !== 'code' && job.planConfirmation)
   )
     return false;
+  if (invocation.larkDocComment)
+    return (
+      profile.identity === 'code' &&
+      invocation.source === 'FEISHU' &&
+      matchesCodeJob(job, scope)
+    );
   if (invocation.source === 'FEISHU') {
     const trust = scope.larkTrust;
     if (

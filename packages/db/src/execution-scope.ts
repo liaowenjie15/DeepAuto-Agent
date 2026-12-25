@@ -1,0 +1,282 @@
+import {
+  codexFeishuCapabilityId,
+  codexFeishuOfficeCapabilityId,
+  codexSmokeCapabilityId,
+  codexSmokeRepositoryId,
+} from '@deepauto/contracts';
+import type { Prisma } from './generated/prisma/client';
+
+export type ExecutionRunIdentity = {
+  externalRunId: bigint;
+  externalRunAttempt: number;
+  codeRepositoryId?: string;
+  smokeWorkspaceId?: string;
+  feishu?: FeishuExecutionScope;
+};
+
+export type FeishuExecutionScope = {
+  workspaceId: string;
+  appId: string;
+  tenantKey: string;
+  office?: { memberId: string; groupChatId: string };
+};
+
+export type BootstrapScope =
+  | 'repository.analyze.v1'
+  | { analysisRepositoryId: string }
+  | { codeRepositoryId: string }
+  | { smokeWorkspaceId: string }
+  | { feishu: FeishuExecutionScope };
+
+export const codeExecutionCapabilityWhere: Prisma.ExecutionWhereInput = {
+  AND: [
+    {
+      OR: [
+        {
+          attempt: {
+            job: {
+              invocation: {
+                larkDocComment: { is: null },
+                NOT: { source: 'FEISHU', anchor: 'COMMENT' },
+              },
+            },
+          },
+        },
+        {
+          capabilityId: 'repository.change-pr.v1',
+          attempt: {
+            job: {
+              capabilityId: 'repository.change-pr.v1',
+              invocation: {
+                source: 'FEISHU',
+                anchor: 'COMMENT',
+                larkMessage: { is: null },
+                larkDocComment: {
+                  is: {
+                    state: 'WAITING_PR',
+                    authorizationId: { not: null },
+                    confirmationId: { not: null },
+                    repositoryId: { not: null },
+                  },
+                },
+              },
+              planConfirmation: {
+                is: {
+                  plan: { source: 'DOC_COMMENT', state: 'EXECUTION_QUEUED' },
+                },
+              },
+            },
+          },
+        },
+      ],
+    },
+    {
+      attempt: {
+        job: {
+          OR: [
+            { capabilityId: null },
+            { capabilityId: 'repository.change-pr.v1' },
+          ],
+          repositoryAnalysis: { is: null },
+          invocation: {
+            source: { in: ['FEISHU', 'GITHUB'] },
+            githubAutomationRequest: { is: null },
+          },
+          NOT: {
+            invocation: {
+              larkMessage: {
+                is: {
+                  kind: {
+                    in: [
+                      'CODEX_FEISHU_QA',
+                      'CODEX_FEISHU_OFFICE',
+                      'REPOSITORY_ANALYSIS',
+                      'GITHUB_AUTOMATION',
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  ],
+  OR: [
+    { capabilityId: 'repository.change-pr.v1' },
+    {
+      capabilityId: null,
+      attempt: {
+        job: { invocation: { source: { in: ['FEISHU', 'GITHUB'] } } },
+      },
+    },
+  ],
+};
+
+// Only historical code may reach the null-ID compatibility path. The router
+// additionally requires a current Attempt, code anchor, policy and Run binding.
+export const executionBindingWhere: Prisma.ExecutionWhereInput = {
+  OR: [{ capabilityId: { not: null } }, codeExecutionCapabilityWhere],
+};
+
+export function executionWorkflowScope(
+  scope?: BootstrapScope,
+): Prisma.ExecutionWhereInput {
+  // An independent startExecution may also back a short-lived artifact
+  // transfer. Only the verified analysis route supplies the repository scope.
+  if (scope === 'repository.analyze.v1')
+    return {
+      capabilityId: scope,
+      attempt: {
+        job: { capabilityId: scope, invocation: { source: 'FEISHU' } },
+      },
+    };
+  if (!scope) return codeExecutionCapabilityWhere;
+  if ('analysisRepositoryId' in scope)
+    return {
+      capabilityId: 'repository.analyze.v1',
+      attempt: {
+        job: {
+          capabilityId: 'repository.analyze.v1',
+          planConfirmation: { is: null },
+          repositoryAnalysis: {
+            is: { repositoryId: scope.analysisRepositoryId },
+          },
+          invocation: {
+            source: 'FEISHU',
+            anchor: 'MESSAGE',
+            repositoryId: scope.analysisRepositoryId,
+            larkMessage: { is: { kind: 'REPOSITORY_ANALYSIS' } },
+          },
+        },
+      },
+    };
+  if ('codeRepositoryId' in scope)
+    return {
+      AND: [
+        codeExecutionCapabilityWhere,
+        {
+          attempt: {
+            job: {
+              invocation: { repositoryId: scope.codeRepositoryId },
+              OR: [
+                {
+                  capabilityId: 'repository.change-pr.v1',
+                  planConfirmation: {
+                    is: {
+                      plan: {
+                        source: 'DOC_COMMENT',
+                        repositoryId: scope.codeRepositoryId,
+                      },
+                    },
+                  },
+                  invocation: {
+                    source: 'FEISHU',
+                    anchor: 'COMMENT',
+                    larkMessage: { is: null },
+                    larkDocComment: {
+                      is: {
+                        repositoryId: scope.codeRepositoryId,
+                        state: 'WAITING_PR',
+                      },
+                    },
+                  },
+                },
+                {
+                  planConfirmation: { is: null },
+                  invocation: {
+                    source: 'GITHUB',
+                    anchor: { in: ['ISSUE', 'PULL_REQUEST', 'COMMENT'] },
+                    larkMessage: { is: null },
+                  },
+                },
+                {
+                  planConfirmation: { is: null },
+                  invocation: {
+                    source: 'FEISHU',
+                    anchor: 'MESSAGE',
+                    larkMessage: { is: { kind: 'CHAT' } },
+                  },
+                },
+                {
+                  planConfirmation: { isNot: null },
+                  invocation: {
+                    source: 'FEISHU',
+                    anchor: 'MESSAGE',
+                    larkMessage: { is: { kind: 'PLAN_EXECUTION' } },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      ],
+    };
+  if ('feishu' in scope) {
+    const office = scope.feishu.office;
+    const capabilityId = office
+      ? codexFeishuOfficeCapabilityId
+      : codexFeishuCapabilityId;
+    return {
+      capabilityId,
+      cancellationRequest: { is: null },
+      attempt: {
+        job: {
+          capabilityId,
+          repositoryAnalysis: { is: null },
+          planConfirmation: { is: null },
+          invocation: {
+            source: 'FEISHU',
+            workspaceId: scope.feishu.workspaceId,
+            actorId: office?.memberId,
+            repositoryId: codexSmokeRepositoryId,
+            larkMessage: {
+              is: {
+                kind: office ? 'CODEX_FEISHU_OFFICE' : 'CODEX_FEISHU_QA',
+                ...(office
+                  ? {
+                      OR: [
+                        { chatType: 'P2P' },
+                        { chatType: 'GROUP', chatId: office.groupChatId },
+                      ],
+                    }
+                  : {}),
+                appId: scope.feishu.appId,
+                tenantKey: scope.feishu.tenantKey,
+              },
+            },
+          },
+        },
+      },
+    } satisfies Prisma.ExecutionWhereInput;
+  }
+  return {
+    capabilityId: codexSmokeCapabilityId,
+    attempt: {
+      job: {
+        capabilityId: codexSmokeCapabilityId,
+        repositoryAnalysis: { is: null },
+        planConfirmation: { is: null },
+        invocation: {
+          source: 'INTERNAL' as const,
+          workspaceId: scope.smokeWorkspaceId,
+          repositoryId: codexSmokeRepositoryId,
+        },
+      },
+    },
+  } satisfies Prisma.ExecutionWhereInput;
+}
+
+export function runWorkflowScope(
+  run?: ExecutionRunIdentity,
+): Prisma.ExecutionWhereInput {
+  return executionWorkflowScope(
+    run?.feishu
+      ? { feishu: run.feishu }
+      : run?.smokeWorkspaceId !== undefined
+        ? { smokeWorkspaceId: run.smokeWorkspaceId }
+        : run?.codeRepositoryId !== undefined
+          ? { codeRepositoryId: run.codeRepositoryId }
+          : undefined,
+  );
+}

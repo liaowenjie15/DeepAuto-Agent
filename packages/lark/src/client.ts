@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import * as lark from '@larksuiteoapi/node-sdk';
+import type { CardToast } from './card-action-event';
 import type { LarkMessageAnchor } from './message-event';
 
-const silentLogger = {
+export const silentLogger = {
   fatal() {},
   error() {},
   warn() {},
@@ -54,7 +55,12 @@ export type FeishuClient = {
     },
     deliveryKey: string,
   ): Promise<string>;
-  start(onMessage: (event: unknown) => Promise<void>): Promise<void>;
+  start(handlers: {
+    onMessage(event: unknown): Promise<void>;
+    onDocComment(event: unknown): Promise<void>;
+    onCardAction(event: unknown): Promise<CardToast>;
+  }): Promise<void>;
+  inspectSubscriptions?(): Promise<string[]>;
   close(): void;
 };
 
@@ -75,7 +81,7 @@ function statusCardContent(card: LarkStatusCard): string {
   });
 }
 
-function deliveryUuid(key: string): string {
+export function deliveryUuid(key: string): string {
   const bytes = createHash('sha256').update(key).digest().subarray(0, 16);
   bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
   bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
@@ -211,12 +217,39 @@ export function createFeishuClient(configuration: {
       }
       return result.data.message_id;
     },
-    async start(onMessage) {
+    async inspectSubscriptions() {
+      const meta = await client.application.application.get({
+        params: { lang: 'zh_cn' },
+        path: { app_id: appId },
+      });
+      const app = meta.data?.app;
+      if (meta.code !== 0 || app?.app_id !== appId || !app.online_version_id)
+        throw new Error('Lark published version unavailable');
+      const published = await client.application.applicationAppVersion.get({
+        params: { lang: 'zh_cn' },
+        path: { app_id: appId, version_id: app.online_version_id },
+      });
+      const version = published.data?.app_version;
+      if (
+        published.code !== 0 ||
+        version?.app_id !== appId ||
+        version.version_id !== app.online_version_id ||
+        !version.events
+      )
+        throw new Error('Lark subscriptions unavailable');
+      const events = new Set(version.events);
+      return [
+        'im.message.receive_v1',
+        'drive.notice.comment_add_v1',
+        'card.action.trigger',
+      ].filter((name) => !events.has(name));
+    },
+    async start({ onMessage, onDocComment, onCardAction }) {
       const dispatcher = new lark.EventDispatcher({ logger: silentLogger });
       dispatcher.register({
-        'im.message.receive_v1': async (event) => {
-          await onMessage(event);
-        },
+        'im.message.receive_v1': onMessage,
+        'drive.notice.comment_add_v1': onDocComment,
+        'card.action.trigger': onCardAction,
       });
       ws ??= new lark.WSClient({
         appId,

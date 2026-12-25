@@ -19,6 +19,7 @@ export function startRetryOutboxPublisher(
   queue: JobEnqueuer,
   intervalMilliseconds = defaultIntervalMilliseconds,
   onExpiredBootstrap?: ExpiredBootstrapHandler,
+  commentRepositoryId?: string,
 ): RetryOutboxPublisher {
   if (!Number.isInteger(intervalMilliseconds) || intervalMilliseconds <= 0) {
     throw new Error('Retry Outbox publisher interval must be positive');
@@ -34,7 +35,13 @@ export function startRetryOutboxPublisher(
       for (const executionId of expiredExecutionIds) {
         await onExpiredBootstrap?.(executionId);
       }
-      return await publishPendingOutboxEvents(prisma, queue);
+      return await publishPendingOutboxEvents(
+        prisma,
+        queue,
+        100,
+        undefined,
+        commentRepositoryId,
+      );
     } finally {
       publishing = false;
     }

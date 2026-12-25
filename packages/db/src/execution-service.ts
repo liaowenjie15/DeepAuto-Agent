@@ -5,14 +5,11 @@ import {
   codexFeishuCallbackSchema,
   codexFeishuCapabilityId,
   codexFeishuOfficeCapabilityId,
-  codexFeishuPilotTextSchema,
   codexFeishuRunAttempt,
   codexSmokeCallbackSchema,
   codexSmokeCapabilityId,
   codexSmokeExpectedAnswer,
-  codexSmokeInstruction,
   codexSmokeReferenceFromSourceEvent,
-  codexSmokeRepositoryId,
   codexSmokeRunAttempt,
   type ExecutionCapabilitySnapshot,
   type ExecutionEvent,
@@ -28,6 +25,16 @@ import {
   observedExecutionWhere,
   recordMissingExecutionResult,
 } from './execution-binding';
+import { canAccessFeishuExecution } from './execution-bootstrap';
+import {
+  type BootstrapScope,
+  codeExecutionCapabilityWhere,
+  type ExecutionRunIdentity,
+  executionBindingWhere,
+  executionWorkflowScope,
+  type FeishuExecutionScope,
+  runWorkflowScope,
+} from './execution-scope';
 import {
   AttemptStatus,
   ExecutionArtifactName,
@@ -41,11 +48,22 @@ import {
   type PrismaClient,
 } from './generated/prisma/client';
 import { beginJobAttemptInTransaction } from './job-lifecycle';
-import type { LarkTokenCipher } from './lark-token-cipher';
 import {
   type QueuedExecutionPreflight,
   verifyClaimedExecution,
 } from './queued-execution';
+
+export {
+  type ExecutionBootstrap,
+  getActiveExecutionBootstrap,
+} from './execution-bootstrap';
+export {
+  codeExecutionCapabilityWhere,
+  type ExecutionRunIdentity,
+  executionBindingWhere,
+  type FeishuExecutionScope,
+  runWorkflowScope,
+} from './execution-scope';
 
 export type StartExecutionInput = {
   attemptId: string;
@@ -90,219 +108,6 @@ type CallbackAcceptanceOptions = {
   officeDeliveryInvocationId?: string;
 };
 
-export type ExecutionRunIdentity = {
-  externalRunId: bigint;
-  externalRunAttempt: number;
-  codeRepositoryId?: string;
-  smokeWorkspaceId?: string;
-  feishu?: FeishuExecutionScope;
-};
-
-export type FeishuExecutionScope = {
-  workspaceId: string;
-  appId: string;
-  tenantKey: string;
-  office?: { memberId: string; groupChatId: string };
-};
-
-type BootstrapScope =
-  | 'repository.analyze.v1'
-  | { analysisRepositoryId: string }
-  | { codeRepositoryId: string }
-  | { smokeWorkspaceId: string }
-  | { feishu: FeishuExecutionScope };
-
-export const codeExecutionCapabilityWhere: Prisma.ExecutionWhereInput = {
-  AND: [
-    {
-      attempt: {
-        job: {
-          OR: [
-            { capabilityId: null },
-            { capabilityId: 'repository.change-pr.v1' },
-          ],
-          repositoryAnalysis: { is: null },
-          invocation: {
-            source: { in: ['FEISHU', 'GITHUB'] },
-            githubAutomationRequest: { is: null },
-          },
-          NOT: {
-            invocation: {
-              larkMessage: {
-                is: {
-                  kind: {
-                    in: [
-                      'CODEX_FEISHU_QA',
-                      'CODEX_FEISHU_OFFICE',
-                      'REPOSITORY_ANALYSIS',
-                      'GITHUB_AUTOMATION',
-                    ],
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  ],
-  OR: [
-    { capabilityId: 'repository.change-pr.v1' },
-    {
-      capabilityId: null,
-      attempt: {
-        job: { invocation: { source: { in: ['FEISHU', 'GITHUB'] } } },
-      },
-    },
-  ],
-};
-
-// Only historical code may reach the null-ID compatibility path. The router
-// additionally requires a current Attempt, code anchor, policy and Run binding.
-export const executionBindingWhere: Prisma.ExecutionWhereInput = {
-  OR: [{ capabilityId: { not: null } }, codeExecutionCapabilityWhere],
-};
-
-function executionWorkflowScope(
-  scope?: BootstrapScope,
-): Prisma.ExecutionWhereInput {
-  // An independent startExecution may also back a short-lived artifact
-  // transfer. Only the verified analysis route supplies the repository scope.
-  if (scope === 'repository.analyze.v1')
-    return {
-      capabilityId: scope,
-      attempt: {
-        job: { capabilityId: scope, invocation: { source: 'FEISHU' } },
-      },
-    };
-  if (!scope) return codeExecutionCapabilityWhere;
-  if ('analysisRepositoryId' in scope)
-    return {
-      capabilityId: 'repository.analyze.v1',
-      attempt: {
-        job: {
-          capabilityId: 'repository.analyze.v1',
-          planConfirmation: { is: null },
-          repositoryAnalysis: {
-            is: { repositoryId: scope.analysisRepositoryId },
-          },
-          invocation: {
-            source: 'FEISHU',
-            anchor: 'MESSAGE',
-            repositoryId: scope.analysisRepositoryId,
-            larkMessage: { is: { kind: 'REPOSITORY_ANALYSIS' } },
-          },
-        },
-      },
-    };
-  if ('codeRepositoryId' in scope)
-    return {
-      AND: [
-        codeExecutionCapabilityWhere,
-        {
-          attempt: {
-            job: {
-              invocation: { repositoryId: scope.codeRepositoryId },
-              OR: [
-                {
-                  planConfirmation: { is: null },
-                  invocation: {
-                    source: 'GITHUB',
-                    anchor: { in: ['ISSUE', 'PULL_REQUEST', 'COMMENT'] },
-                    larkMessage: { is: null },
-                  },
-                },
-                {
-                  planConfirmation: { is: null },
-                  invocation: {
-                    source: 'FEISHU',
-                    anchor: 'MESSAGE',
-                    larkMessage: { is: { kind: 'CHAT' } },
-                  },
-                },
-                {
-                  planConfirmation: { isNot: null },
-                  invocation: {
-                    source: 'FEISHU',
-                    anchor: 'MESSAGE',
-                    larkMessage: { is: { kind: 'PLAN_EXECUTION' } },
-                  },
-                },
-              ],
-            },
-          },
-        },
-      ],
-    };
-  if ('feishu' in scope) {
-    const office = scope.feishu.office;
-    const capabilityId = office
-      ? codexFeishuOfficeCapabilityId
-      : codexFeishuCapabilityId;
-    return {
-      capabilityId,
-      cancellationRequest: { is: null },
-      attempt: {
-        job: {
-          capabilityId,
-          repositoryAnalysis: { is: null },
-          planConfirmation: { is: null },
-          invocation: {
-            source: 'FEISHU',
-            workspaceId: scope.feishu.workspaceId,
-            actorId: office?.memberId,
-            repositoryId: codexSmokeRepositoryId,
-            larkMessage: {
-              is: {
-                kind: office ? 'CODEX_FEISHU_OFFICE' : 'CODEX_FEISHU_QA',
-                ...(office
-                  ? {
-                      OR: [
-                        { chatType: 'P2P' },
-                        { chatType: 'GROUP', chatId: office.groupChatId },
-                      ],
-                    }
-                  : {}),
-                appId: scope.feishu.appId,
-                tenantKey: scope.feishu.tenantKey,
-              },
-            },
-          },
-        },
-      },
-    } satisfies Prisma.ExecutionWhereInput;
-  }
-  return {
-    capabilityId: codexSmokeCapabilityId,
-    attempt: {
-      job: {
-        capabilityId: codexSmokeCapabilityId,
-        repositoryAnalysis: { is: null },
-        planConfirmation: { is: null },
-        invocation: {
-          source: 'INTERNAL' as const,
-          workspaceId: scope.smokeWorkspaceId,
-          repositoryId: codexSmokeRepositoryId,
-        },
-      },
-    },
-  } satisfies Prisma.ExecutionWhereInput;
-}
-
-export function runWorkflowScope(
-  run?: ExecutionRunIdentity,
-): Prisma.ExecutionWhereInput {
-  return executionWorkflowScope(
-    run?.feishu
-      ? { feishu: run.feishu }
-      : run?.smokeWorkspaceId !== undefined
-        ? { smokeWorkspaceId: run.smokeWorkspaceId }
-        : run?.codeRepositoryId !== undefined
-          ? { codeRepositoryId: run.codeRepositoryId }
-          : undefined,
-  );
-}
-
 export type ExpiredExecutionCallback = {
   binding: ExecutionBinding;
   executionId: string;
@@ -319,14 +124,6 @@ export type ActiveBoundExecution = {
   conversationKey: string;
   jobId: string;
   actorId: string;
-};
-
-export type ExecutionBootstrap = {
-  executionId: string;
-  attemptId: string;
-  instruction: string;
-  smokeReference?: string;
-  planBase?: { ref: string; sha: string };
 };
 
 export type ExecutionBootstrapCapability = {
@@ -732,148 +529,6 @@ export async function startExecution(
       include: { callbackClaim: true },
     });
   });
-}
-
-async function canAccessFeishuExecution(
-  prisma: Pick<
-    Prisma.TransactionClient,
-    'workspaceMember' | 'workspaceRepository'
-  >,
-  scope: FeishuExecutionScope,
-  invocation: { actorId: string; larkMessage: { senderOpenId: string } | null },
-): Promise<boolean> {
-  if (!invocation.larkMessage) return false;
-  const [member, repository] = await Promise.all([
-    prisma.workspaceMember.findFirst({
-      where: {
-        id: invocation.actorId,
-        workspaceId: scope.workspaceId,
-        larkOpenId: invocation.larkMessage.senderOpenId,
-        active: true,
-      },
-      select: { id: true },
-    }),
-    prisma.workspaceRepository.findFirst({
-      where: {
-        workspaceId: scope.workspaceId,
-        providerRepositoryId: codexSmokeRepositoryId,
-        enabled: true,
-      },
-      select: { id: true },
-    }),
-  ]);
-  return Boolean(member && repository);
-}
-
-export async function getActiveExecutionBootstrap(
-  prisma: PrismaClient,
-  executionId: string,
-  now = new Date(),
-  cipher?: LarkTokenCipher,
-  run?: ExecutionRunIdentity,
-  codeRepositoryId?: string,
-): Promise<ExecutionBootstrap | null> {
-  if (run?.feishu && run.externalRunAttempt !== codexFeishuRunAttempt)
-    return null;
-  const execution = await prisma.execution.findFirst({
-    where: {
-      id: executionId,
-      AND: [
-        !run && codeRepositoryId !== undefined
-          ? executionWorkflowScope({ codeRepositoryId })
-          : runWorkflowScope(run),
-      ],
-      status: 'RUNNING',
-      externalRunId: run?.externalRunId,
-      externalRunAttempt: run?.externalRunAttempt,
-      bootstrapUsedAt: run?.feishu ? { not: null } : undefined,
-      callbackClaim: { usedAt: null, expiresAt: { gt: now } },
-      cancellationRequest: { is: null },
-      attempt: {
-        status: AttemptStatus.RUNNING,
-        job: { status: JobStatus.RUNNING, cancelledAt: null },
-      },
-    },
-    select: {
-      id: true,
-      attemptId: true,
-      attempt: {
-        select: {
-          job: {
-            select: {
-              id: true,
-              invocation: {
-                select: {
-                  instruction: true,
-                  workspaceId: true,
-                  sourceEventId: true,
-                  actorId: true,
-                  larkMessage: { select: { senderOpenId: true } },
-                },
-              },
-              planConfirmation: {
-                select: {
-                  executionInstructionEncrypted: true,
-                  plan: { select: { baseRef: true, baseSha: true } },
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  });
-
-  if (!execution) return null;
-  const job = execution.attempt.job;
-  if (run?.feishu) {
-    const text = codexFeishuPilotTextSchema.safeParse(
-      job.invocation.instruction,
-    );
-    if (
-      !text.success ||
-      !(await canAccessFeishuExecution(prisma, run.feishu, job.invocation))
-    )
-      return null;
-    return {
-      executionId: execution.id,
-      attemptId: execution.attemptId,
-      instruction: text.data,
-    };
-  }
-  if (run?.smokeWorkspaceId !== undefined) {
-    const smokeReference = codexSmokeReferenceFromSourceEvent(
-      run.smokeWorkspaceId,
-      job.invocation.sourceEventId,
-    );
-    if (!smokeReference) return null;
-    return {
-      executionId: execution.id,
-      attemptId: execution.attemptId,
-      instruction: codexSmokeInstruction(smokeReference),
-      smokeReference,
-    };
-  }
-  if (job.planConfirmation && !cipher) return null;
-
-  return {
-    executionId: execution.id,
-    attemptId: execution.attemptId,
-    instruction: job.planConfirmation
-      ? cipher!.decrypt(
-          job.planConfirmation.executionInstructionEncrypted,
-          `plan-execution:${job.invocation.workspaceId}:${job.id}`,
-        )
-      : job.invocation.instruction,
-    ...(job.planConfirmation
-      ? {
-          planBase: {
-            ref: job.planConfirmation.plan.baseRef,
-            sha: job.planConfirmation.plan.baseSha,
-          },
-        }
-      : {}),
-  };
 }
 
 class ExecutionBootstrapClaimed extends Error {}
