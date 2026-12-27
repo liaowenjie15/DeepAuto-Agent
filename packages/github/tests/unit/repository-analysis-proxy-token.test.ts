@@ -10,6 +10,28 @@ import {
 
 const secret = 'analysis-test-secret-at-least-thirty-two-characters';
 const now = new Date('2026-12-10T00:00:00Z');
+
+test('分析代理会话将生成轮次与同一运行绑定', async () => {
+  for (const generation of [1, 2] as const) {
+    const token = await issueRepositoryAnalysisProxyToken({
+      executionId: 'analysis',
+      runId: 42n,
+      runAttempt: 1,
+      generation,
+      secret,
+      now,
+      expiresAt: new Date(now.getTime() + 60_000),
+    });
+    expect(
+      await verifyRepositoryAnalysisProxyToken(token, secret, now),
+    ).toMatchObject({
+      analysis_execution_id: 'analysis',
+      run_id: '42',
+      run_attempt: 1,
+      generation,
+    });
+  }
+});
 test('analysis tokens bind capability, attempt and run and cannot authenticate to the ordinary proxy', async () => {
   const token = await issueRepositoryAnalysisProxyToken({
     executionId: 'analysis-1',

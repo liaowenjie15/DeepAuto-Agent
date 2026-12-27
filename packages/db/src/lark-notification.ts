@@ -2,7 +2,9 @@ import {
   type LarkProgressPolicy,
   larkProgressPolicySchema,
 } from '@deepauto/contracts';
-import type { PrismaClient } from './generated/prisma/client';
+import { managedLarkTasks } from './execution-user-control';
+import type { Prisma, PrismaClient } from './generated/prisma/client';
+import { authorizeLarkFeedback, type LarkFeedbackScope } from './lark-feedback';
 import { taskProgressView, taskSelect } from './lark-task-control';
 
 export type LarkProgressScope = {
@@ -27,6 +29,176 @@ const text: Record<string, string> = {
   CHAT_WAITING: '当前回复仍在处理，请稍候。',
 };
 
+const feedbackNotices = ['FEEDBACK_CARD', 'FEEDBACK_LIMIT'];
+
+// 首卡和限频提示与普通进度通知共用投递记录，但只由反馈回执流程领取。
+export async function claimLarkFeedbackNotice(
+  prisma: PrismaClient,
+  scope: LarkFeedbackScope,
+  now = new Date(),
+) {
+  return prisma.$transaction(async (tx) => {
+    const row = await tx.larkNotification.findFirst({
+      where: {
+        workspaceId: scope.workspaceId,
+        kind: { in: feedbackNotices },
+        version: { in: ['1', '2'] },
+        OR: [
+          { state: 'PENDING' },
+          {
+            state: 'CLAIMED',
+            claimedAt: { lt: new Date(now.getTime() - 600_000) },
+          },
+        ],
+        message: {
+          appId: scope.appId,
+          tenantKey: scope.tenantKey,
+          kind: { in: ['FEEDBACK', 'REPOSITORY_ANALYSIS'] },
+          contextSource: 'FEEDBACK',
+          invocation: { workspaceId: scope.workspaceId },
+        },
+      },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: {
+        id: true,
+        kind: true,
+        version: true,
+        state: true,
+        message: {
+          select: {
+            id: true,
+            invocationId: true,
+            appId: true,
+            tenantKey: true,
+            chatId: true,
+            messageId: true,
+            processingState: true,
+            notifications: {
+              where: {
+                workspaceId: scope.workspaceId,
+                kind: 'FEEDBACK_CARD',
+                version: '1',
+                state: 'SENT',
+              },
+              select: { providerMessageId: true },
+            },
+          },
+        },
+      },
+    });
+    if (!row) return null;
+    if (row.state === 'CLAIMED') {
+      await settleFeedbackNotice(tx, scope, row, 'UNKNOWN');
+      return null;
+    }
+    const claimed = await tx.larkNotification.updateMany({
+      where: { id: row.id, state: 'PENDING' },
+      data: { state: 'CLAIMED', claimedAt: now },
+    });
+    if (claimed.count !== 1) return null;
+    const expected =
+      row.kind === 'FEEDBACK_LIMIT'
+        ? 'RECORDED'
+        : row.version === '1'
+          ? 'QUEUED'
+          : 'WAITING_ANALYSIS';
+    if (
+      row.message.processingState !== expected ||
+      !(await authorizeLarkFeedback(tx, scope, row.message.id))
+    ) {
+      await settleFeedbackNotice(tx, scope, row, 'SKIPPED');
+      return null;
+    }
+    return row;
+  });
+}
+
+type FeedbackNotice = {
+  id: string;
+  kind: string;
+  version: string;
+  message: { id: string; invocationId: string };
+};
+
+async function settleFeedbackNotice(
+  tx: Prisma.TransactionClient,
+  scope: LarkFeedbackScope,
+  notice: FeedbackNotice,
+  state: 'SENT' | 'SKIPPED' | 'UNKNOWN',
+  providerMessageId?: string,
+) {
+  const updated = await tx.larkNotification.updateMany({
+    where: {
+      id: notice.id,
+      workspaceId: scope.workspaceId,
+      messageId: notice.message.id,
+      kind: notice.kind,
+      version: notice.version,
+      state: 'CLAIMED',
+      message: {
+        appId: scope.appId,
+        tenantKey: scope.tenantKey,
+        invocationId: notice.message.invocationId,
+        contextSource: 'FEEDBACK',
+      },
+    },
+    data: {
+      state,
+      providerMessageId,
+      sentAt: state === 'SENT' ? new Date() : undefined,
+    },
+  });
+  if (updated.count !== 1) return;
+  // 首卡结果未知时不创建第二张卡片，也不能留下阻挡同话题后续消息的排队记录。
+  if (
+    notice.kind === 'FEEDBACK_CARD' &&
+    notice.version === '1' &&
+    state !== 'SENT'
+  ) {
+    await tx.larkMessage.updateMany({
+      where: {
+        id: notice.message.id,
+        processingState: 'QUEUED',
+        kind: 'FEEDBACK',
+      },
+      data: {
+        processingState: state === 'UNKNOWN' ? 'UNKNOWN' : 'FAILED',
+        processingFinishedAt: new Date(),
+        finalReply: 'SKIPPED',
+      },
+    });
+    await tx.larkMessage.updateMany({
+      where: { id: notice.message.id, acknowledgement: 'PENDING' },
+      data: { acknowledgement: 'SKIPPED' },
+    });
+  }
+  await tx.auditEvent.create({
+    data: {
+      workspaceId: scope.workspaceId,
+      action: 'lark.feedback_notice',
+      metadata: {
+        invocationId: notice.message.invocationId,
+        kind: notice.kind,
+        version: notice.version,
+        state,
+      },
+    },
+  });
+}
+
+export async function finishLarkFeedbackNotice(
+  prisma: PrismaClient,
+  scope: LarkFeedbackScope,
+  notice: FeedbackNotice,
+  result: { sent: string } | 'SKIPPED' | 'UNKNOWN',
+) {
+  return prisma.$transaction((tx) =>
+    typeof result === 'string'
+      ? settleFeedbackNotice(tx, scope, notice, result)
+      : settleFeedbackNotice(tx, scope, notice, 'SENT', result.sent),
+  );
+}
+
 // This process is deliberately conservative: a failed or uncertain delivery
 // suppresses later progress for that task. Final replies remain independent.
 export async function createNextLarkNotification(
@@ -40,16 +212,8 @@ export async function createNextLarkNotification(
     where: {
       appId: scope.appId,
       tenantKey: scope.tenantKey,
-      kind: {
-        in: [
-          'CHAT',
-          'CONVERSATION',
-          'PLAN_EXECUTION',
-          'REPOSITORY_ANALYSIS',
-          'ATTACHMENT',
-          'ARTIFACT_CONTROL',
-        ],
-      },
+      contextSource: { not: 'FEEDBACK' },
+      ...managedLarkTasks,
       invocation: { source: 'FEISHU', workspaceId: scope.workspaceId },
       processingState: {
         in: ['QUEUED', 'CLAIMED', 'WAITING_PR', 'WAITING_ANALYSIS'],
@@ -90,16 +254,8 @@ export async function createNextLarkNotification(
           id: candidate.id,
           appId: scope.appId,
           tenantKey: scope.tenantKey,
-          kind: {
-            in: [
-              'CHAT',
-              'CONVERSATION',
-              'PLAN_EXECUTION',
-              'REPOSITORY_ANALYSIS',
-              'ATTACHMENT',
-              'ARTIFACT_CONTROL',
-            ],
-          },
+          contextSource: { not: 'FEEDBACK' },
+          ...managedLarkTasks,
           processingState: {
             in: ['QUEUED', 'CLAIMED', 'WAITING_PR', 'WAITING_ANALYSIS'],
           },
@@ -224,6 +380,7 @@ export async function createNextLarkNotification(
       }
       const recent = await tx.larkNotification.count({
         where: {
+          kind: { notIn: feedbackNotices },
           workspaceId: scope.workspaceId,
           createdAt: { gte: new Date(now.getTime() - 60_000) },
         },
@@ -254,6 +411,7 @@ export async function claimLarkNotification(
     const policy = larkProgressPolicySchema.parse(scope.policy ?? {});
     const sent = await tx.larkNotification.count({
       where: {
+        kind: { notIn: feedbackNotices },
         workspaceId: scope.workspaceId,
         claimedAt: { gte: new Date(now.getTime() - 60_000) },
       },
@@ -263,6 +421,7 @@ export async function claimLarkNotification(
       SELECT n."id" FROM "LarkNotification" n JOIN "LarkMessage" m ON m."id" = n."messageId"
       JOIN "Invocation" i ON i."id" = m."invocationId"
       WHERE n."state" = 'PENDING'::"LarkNotificationState" AND n."workspaceId" = ${scope.workspaceId}
+        AND m."contextSource" <> 'FEEDBACK'
         AND m."appId" = ${scope.appId} AND m."tenantKey" = ${scope.tenantKey} AND i."workspaceId" = ${scope.workspaceId}
       ORDER BY n."createdAt", n."id" FOR UPDATE OF n SKIP LOCKED LIMIT 1
     `;
@@ -409,6 +568,7 @@ export async function markStaleLarkNotificationsUnknown(
   await prisma.larkNotification.updateMany({
     where: {
       workspaceId: scope.workspaceId,
+      kind: { notIn: feedbackNotices },
       state: 'CLAIMED',
       claimedAt: { lt: before },
       message: { appId: scope.appId, tenantKey: scope.tenantKey },

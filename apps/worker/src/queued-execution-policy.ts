@@ -12,6 +12,7 @@ import {
   analysisHash,
   analysisPolicyVersion,
   type LarkTokenCipher,
+  matchesDevelopmentTarget,
   type QueuedExecutionJob,
 } from '@deepauto/db';
 import { isGitHubCodeAnchor } from './execution-router';
@@ -170,6 +171,19 @@ function matchesCodeJob(job: QueuedExecutionJob, scope: QueuedExecutionScope) {
   }
   const message = invocation.larkMessage;
   if (!message) return false;
+  const request = invocation.githubAutomationRequest;
+  if (message.kind === 'GITHUB_AUTOMATION')
+    return (
+      !confirmation &&
+      message.chatType === 'GROUP' &&
+      !!request &&
+      request.repository === scope.configuredRepository &&
+      matchesDevelopmentTarget(request, {
+        ...invocation,
+        invocationId: invocation.id,
+        messageId: message.id,
+      })
+    );
   if (message.kind === 'CHAT') return !confirmation;
   if (message.kind !== 'PLAN_EXECUTION' || !confirmation) return false;
   const { plan } = confirmation;
@@ -204,7 +218,11 @@ export function matchesQueuedIdentity(
   if (
     !job.conversationKey ||
     invocation.conversationKey !== job.conversationKey ||
-    invocation.githubAutomationRequest ||
+    (invocation.githubAutomationRequest &&
+      (profile.identity !== 'code' ||
+        invocation.source !== 'FEISHU' ||
+        message?.kind !== 'GITHUB_AUTOMATION' ||
+        !!invocation.larkDocComment)) ||
     (profile.repositorySource === 'fixed-codex' &&
       invocation.repositoryId !== codexSmokeRepositoryId) ||
     (profile.identity !== 'REPOSITORY_ANALYSIS' && job.repositoryAnalysis) ||

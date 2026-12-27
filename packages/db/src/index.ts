@@ -17,9 +17,29 @@ export * from './github-oauth';
 export * from './invocation-service';
 export * from './job-lifecycle';
 export * from './job-queue';
+export {
+  type AnalysisRepository,
+  type LarkActiveTaskDecision,
+  resolveLarkActiveTask,
+} from './lark-active-task';
+export {
+  type AnalysisSupplementScope,
+  prepareLarkAnalysisSupplements,
+} from './lark-analysis-supplement';
 export * from './lark-base-draft';
+export {
+  type CodeTaskRun,
+  type CodeTaskScope,
+  markCodeTaskModelBatch,
+  prepareCodeTask,
+} from './lark-code-supplement';
+export {
+  type CodexSupplementPilot,
+  prepareLarkCodexQuestion,
+} from './lark-codex-supplement';
 export * from './lark-doc-comment';
 export * from './lark-doc-plan';
+export * from './lark-feedback';
 export * from './lark-message';
 export * from './lark-notification';
 export * from './lark-oauth';
@@ -27,6 +47,12 @@ export * from './lark-office-execution';
 export * from './lark-pull-request';
 export * from './lark-task-control';
 export * from './lark-task-control-command';
+export {
+  advanceLarkChatSupplements,
+  isLarkChatSupplementText,
+  type LarkChatSupplementScope,
+  openLarkChatSupplements,
+} from './lark-task-supplement';
 export * from './lark-token-cipher';
 export * from './lark-tool-operation';
 export * from './lark-write-confirmation';
@@ -49,5 +75,16 @@ export * from './attachment-retention';
 export * from './attachment-safety';
 export * from './lark-attachment';
 export * from './lark-repository-analysis';
-export * from './repository-analysis-execution';
+export {
+  type AnalysisRunIdentity,
+  acceptRepositoryAnalysisCallback,
+  containsUnsafeAnalysisContent,
+  getActiveRepositoryAnalysis,
+  getRepositoryAnalysisBootstrap,
+  isSafeAnalysisPath,
+  registerRepositoryAnalysisView,
+  reserveRepositoryAnalysisModelCall,
+  settleRepositoryAnalysisModelCall,
+  startRepositoryAnalysisRead,
+} from './repository-analysis-execution';
 export * from './task-artifact';

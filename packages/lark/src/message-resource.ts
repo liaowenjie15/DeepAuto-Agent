@@ -1,9 +1,16 @@
 import { createHash } from 'node:crypto';
 import type { InboundAttachmentReference } from '@deepauto/contracts';
 import * as lark from '@larksuiteoapi/node-sdk';
-import type { LarkMessageAnchor } from './message-event';
+import {
+  type FeedbackMessageSource,
+  type LarkMessageAnchor,
+  parseLarkFeedbackMessage,
+} from './message-event';
 
 export type LarkMessageResourceClient = {
+  getFeedback(
+    source: FeedbackMessageSource,
+  ): Promise<ReturnType<typeof parseLarkFeedbackMessage>>;
   download(
     anchor: LarkMessageAnchor,
     reference: InboundAttachmentReference,
@@ -33,7 +40,7 @@ function uuid(key: string) {
   return `${value.slice(0, 8)}-${value.slice(8, 12)}-${value.slice(12, 16)}-${value.slice(16, 20)}-${value.slice(20)}`;
 }
 async function boundedOperation<T>(operation: Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout>;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       operation,
@@ -45,7 +52,7 @@ async function boundedOperation<T>(operation: Promise<T>): Promise<T> {
       }),
     ]);
   } finally {
-    clearTimeout(timer!);
+    clearTimeout(timer);
   }
 }
 export function createLarkMessageResourceClient(config: {
@@ -65,6 +72,17 @@ export function createLarkMessageResourceClient(config: {
       throw new Error('Attachment tenant rejected');
   };
   return {
+    async getFeedback(source) {
+      assertAnchor(source.anchor);
+      const result = await boundedOperation(
+        client.im.message.get({
+          path: { message_id: source.anchor.messageId },
+          params: { user_id_type: 'open_id' },
+        }),
+      );
+      if (result.code !== 0 || !result.data) return null;
+      return parseLarkFeedbackMessage(result.data.items, source);
+    },
     async download(anchor, reference, maximumBytes) {
       assertAnchor(anchor);
       const resource = await boundedOperation(

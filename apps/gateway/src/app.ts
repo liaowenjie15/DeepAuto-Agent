@@ -1,9 +1,11 @@
 import {
+  type CodexFeishuGeneration,
   codexFeishuCallbackSchema,
   codexFeishuCapabilityId,
   codexFeishuOfficeCallbackSchema,
   codexFeishuOfficeCapabilityId,
   codexFeishuRunAttempt,
+  codexFeishuSupplementVersion,
   codexSmokeCallbackSchema,
   codexSmokeCapabilityId,
   codexSmokeRunAttempt,
@@ -21,7 +23,8 @@ import {
   acceptExecutionProgress,
   acceptPrReviewCallback,
   bindExecutionToExternalRun,
-  claimCommentDelivery,
+  type CodeTaskScope,
+  type CodexSupplementPilot,
   consumeExecutionBootstrapCapability,
   consumeGitHubOAuthState,
   consumeLarkOAuthState,
@@ -32,6 +35,7 @@ import {
   getActivePrReviewRun,
   type LarkTokenCipher,
   type PrismaClient,
+  type prepareLarkCodexQuestion,
   saveGitHubIdentityBinding,
   saveLarkUserConnection,
 } from '@deepauto/db';
@@ -67,6 +71,16 @@ import {
   mountArtifactRoutes,
 } from './artifact-routes';
 import {
+  allowCodeBootstrap,
+  mountCodeTaskRoutes,
+  proxyCodeTask,
+} from './code-task-routes';
+import {
+  maximumCodexRequestBytes,
+  prepareQuestionSession,
+  proxyCodexQuestion,
+} from './codex-question';
+import {
   dispatchExecutionControl,
   dispatchInboundInvocation,
   dispatchPrReviewInvocation,
@@ -97,6 +111,12 @@ const executionCallbackSchema = z.object({
 
 const executionBootstrapSchema = z.object({
   commentTargetVersion: z.literal(1).optional(),
+  codeSupplementVersion: z.literal(1).optional(),
+  baseSha: z
+    .string()
+    .regex(/^[a-f0-9]{40}$/)
+    .optional(),
+  supplementVersion: z.literal(codexFeishuSupplementVersion).optional(),
   capability: z.string().trim().min(43).max(128),
 });
 const prReviewCallbackSchema = z.union([
@@ -124,7 +144,6 @@ const codexProxyConfigurationSchema = z.object({
     .optional(),
 });
 
-const maximumCodexRequestBytes = 1024 * 1024;
 const defaultCodexSessionTtlMilliseconds = 45 * 60 * 1000;
 
 type CodexProxyFetch = (
@@ -148,6 +167,7 @@ export type GatewayExecutionService = {
   acceptExecutionCallbackByExecutionId: typeof acceptExecutionCallbackByExecutionId;
   acceptCodexSmokeCallback?: typeof acceptCodexSmokeCallback;
   acceptCodexFeishuCallback?: typeof acceptCodexFeishuCallback;
+  prepareLarkCodexQuestion?: typeof prepareLarkCodexQuestion;
 };
 
 export type GitHubCommentReceiptPublisher = GitHubIssueCommentPublisher;
@@ -173,6 +193,7 @@ export type GatewayConfiguration = {
   githubCodePermissionReader?: GitHubRepositoryPermissionReader;
   githubPullRequestReviewReader?: GitHubPullRequestReviewReader;
   githubActions?: GitHubActionsGatewayConfiguration;
+  codeTasks?: CodeTaskScope;
   executionProgressEnabled?: boolean;
   githubReviewActions?: GitHubActionsGatewayConfiguration;
   githubReviewReadTokenProvider?: {
@@ -188,6 +209,7 @@ export type GatewayConfiguration = {
   codexFeishu?: GitHubActionsGatewayConfiguration & {
     scope: NonNullable<ExecutionRunIdentity['feishu']>;
     proxy: CodexProxyConfiguration;
+    supplementPilot?: CodexSupplementPilot;
   };
   codexFeishuOffice?: NonNullable<GatewayConfiguration['codexFeishu']> & {
     service: LarkOfficeServiceConfiguration;
@@ -199,6 +221,9 @@ export type GatewayConfiguration = {
     repository: string;
     repositoryId: string;
     permissionReader: GitHubRepositoryPermissionReader;
+    development?: NonNullable<
+      import('./lark-ingress').LarkIngressConfiguration['githubAutomation']
+    >['development'];
   };
   githubOAuth?: {
     provider: GitHubOAuthProvider;
@@ -249,27 +274,13 @@ export function configuredCodexProxy(configuration: CodexProxyConfiguration) {
   return codexProxyConfigurationSchema.parse(configuration);
 }
 
-function questionProxyError(status = 502, mediaType?: string) {
-  // A 304 cannot carry JSON, and a network error can have status 0.
-  const usableStatus = status >= 300 && status !== 304 && status <= 599;
-  return Response.json(
-    { error: 'Codex upstream is unavailable' },
-    {
-      status: usableStatus ? status : 502,
-      headers: {
-        'cache-control': 'no-store',
-        'content-type':
-          mediaType === 'application/problem+json'
-            ? 'application/problem+json'
-            : 'application/json',
-      },
-    },
-  );
-}
-
-async function readBoundedJson(request: Request, maximumBytes: number) {
+async function readBoundedJson(
+  request: Request,
+  maximumBytes: number,
+  empty?: object,
+) {
   const reader = request.body?.getReader();
-  if (!reader) return undefined;
+  if (!reader) return empty;
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
@@ -280,6 +291,7 @@ async function readBoundedJson(request: Request, maximumBytes: number) {
       if (size > maximumBytes) return undefined;
       chunks.push(value);
     }
+    if (size === 0) return empty;
     return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
   } catch {
     return undefined;
@@ -420,7 +432,10 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       externalRunId: BigInt(claims.run_id),
       externalRunAttempt: claims.run_attempt,
       ...(codeClaims
-        ? { codeRepositoryId: String(codeClaims.repository_id) }
+        ? {
+            codeRepositoryId: String(codeClaims.repository_id),
+            codeRepository: codeClaims.repository,
+          }
         : {}),
       smokeWorkspaceId: smokeClaims ? smoke?.workspaceId : undefined,
       ...(officeClaims
@@ -431,6 +446,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     };
   }
 
+  mountCodeTaskRoutes(app, configuration, workflowRun, readBoundedJson);
   if (configuration.attachments)
     mountArtifactRoutes(app, configuration.prisma, configuration.attachments);
   if (configuration.repositoryAnalysis)
@@ -833,6 +849,15 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       if (!body.success)
         return context.json({ error: 'invalid bootstrap payload' }, 400);
       if (
+        body.data.codeSupplementVersion &&
+        (!run.codeRepositoryId || !body.data.baseSha)
+      )
+        return context.json({ error: 'invalid bootstrap payload' }, 400);
+      if (body.data.supplementVersion && (!run.feishu || run.feishu.office))
+        return context.json({ error: 'invalid bootstrap payload' }, 400);
+      const supplementPilot =
+        body.data.supplementVersion && feishu?.supplementPilot;
+      if (
         !(await executionService.consumeExecutionBootstrapCapability(
           configuration.prisma,
           context.req.param('executionId'),
@@ -845,8 +870,14 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
             : run.smokeWorkspaceId
               ? { smokeWorkspaceId: run.smokeWorkspaceId }
               : run.codeRepositoryId
-                ? { codeRepositoryId: run.codeRepositoryId }
+                ? {
+                    codeRepositoryId: run.codeRepositoryId,
+                    ...(body.data.codeSupplementVersion && {
+                      codeBaseSha: body.data.baseSha,
+                    }),
+                  }
                 : undefined,
+          supplementPilot,
         ))
       ) {
         return context.json({ error: 'execution is unavailable' }, 404);
@@ -864,7 +895,10 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       // 旧工作流只会创建新 PR，不能接受带独立交付授权的评论任务。
       if (
         !bootstrap ||
-        (bootstrap.commentDelivery && body.data.commentTargetVersion !== 1)
+        (bootstrap.commentDelivery && body.data.commentTargetVersion !== 1) ||
+        (bootstrap.codeSupplementVersion &&
+          (body.data.codeSupplementVersion !== 1 ||
+            !(await allowCodeBootstrap(configuration, run, bootstrap))))
       )
         return context.json({ error: 'execution is unavailable' }, 404);
 
@@ -878,46 +912,11 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       if (!payload)
         return context.json({ error: 'execution is unavailable' }, 404);
       context.header('Cache-Control', 'no-store');
-      return context.json(payload);
-    },
-  );
-
-  app.post(
-    '/github/actions/executions/:executionId/comment-delivery',
-    async (context) => {
-      const run = await workflowRun(context.req.header('authorization'));
-      const trust = configuration.githubActions?.oidcTrustPolicy;
-      const lark = configuration.larkOAuth;
-      if (
-        !run?.codeRepositoryId ||
-        !trust ||
-        run.codeRepositoryId !== trust.repositoryId ||
-        !lark?.workspaceId
-      )
-        return context.json({ error: 'delivery unavailable' }, 403);
-      const target = await claimCommentDelivery(
-        configuration.prisma,
-        {
-          repository: trust.repository,
-          repositoryId: trust.repositoryId,
-          workspaceId: lark.workspaceId,
-          tenantKey: lark.tenantKey,
-          appId: lark.appId,
-        },
-        {
-          executionId: context.req.param('executionId'),
-          externalRunId: run.externalRunId,
-          externalRunAttempt: run.externalRunAttempt,
-        },
-        (identity) =>
-          hasGitHubCodePermission(
-            configuration.githubCodePermissionReader,
-            identity,
-          ),
+      return context.json(
+        supplementPilot
+          ? { ...payload, supplementVersion: codexFeishuSupplementVersion }
+          : payload,
       );
-      if (!target) return context.json({ error: 'delivery unavailable' }, 403);
-      context.header('Cache-Control', 'no-store');
-      return context.json(target);
     },
   );
 
@@ -965,6 +964,20 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       )
         return context.json({ error: 'execution is unavailable' }, 404);
 
+      let generation: CodexFeishuGeneration | undefined;
+      if (run.feishu && !run.feishu.office) {
+        const session = await prepareQuestionSession({
+          configuration,
+          service: executionService,
+          run,
+          executionId,
+          attemptId: bootstrap.attemptId,
+          body: await readBoundedJson(context.req.raw, 1024, {}),
+        });
+        if (session instanceof Response) return session;
+        generation = session;
+      }
+
       const expiresAt = new Date(
         now.getTime() +
           (proxy.sessionTtlMilliseconds ?? defaultCodexSessionTtlMilliseconds),
@@ -978,8 +991,16 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         expiresAt,
         secret: proxy.sessionTokenSecret,
         now,
+        codeRun: bootstrap.codeSupplementVersion
+          ? { ...boundRun, attemptId: bootstrap.attemptId }
+          : undefined,
         smokeRun: run.smokeWorkspaceId ? boundRun : undefined,
-        feishuRun: run.feishu && !run.feishu.office ? boundRun : undefined,
+        feishuRun:
+          run.feishu && !run.feishu.office
+            ? generation
+              ? { ...boundRun, attemptId: bootstrap.attemptId, generation }
+              : boundRun
+            : undefined,
         officeRun: run.feishu?.office
           ? { ...boundRun, attemptId: bootstrap.attemptId }
           : undefined,
@@ -988,6 +1009,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       return context.json({
         baseUrl: proxy.publicBaseUrl,
         ...(run.smokeWorkspaceId || run.feishu ? { model: proxy.model } : {}),
+        ...(generation && { generation }),
         accessToken,
         expiresAt: expiresAt.toISOString(),
       });
@@ -1200,18 +1222,27 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     const now = configuration.now?.() ?? new Date();
     let authorized = false;
     let reviewSession = false;
-    let proxy = codexProxy;
-    let fetchUpstream = configuration.codexProxy?.fetch ?? fetch;
-    let scopedInstruction: string | undefined;
-    let questionExecution:
-      | { id: string; run: ExecutionRunIdentity; attemptId?: string }
-      | undefined;
+    const proxy = codexProxy;
+    const fetchUpstream = configuration.codexProxy?.fetch ?? fetch;
     try {
       const claims = await verifyExecutionProxyToken(
         token,
         signing.sessionTokenSecret,
         now,
       );
+      if (claims.code_run) {
+        if (!proxy)
+          return context.json({ error: 'execution is unavailable' }, 403);
+        return proxyCodeTask(
+          configuration,
+          proxy,
+          context.req.raw,
+          token,
+          claims.execution_id,
+          claims.code_run,
+          readBoundedJson,
+        );
+      }
       if (claims.office_run) {
         const binding = officeService?.bindingFor(claims);
         if (!officeService || !binding)
@@ -1251,59 +1282,37 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
           },
         });
       }
-      if (claims.feishu_run) {
-        if (!feishu || !feishuProxy)
+      if (claims.feishu_run || claims.smoke_run) {
+        const questionProxy = claims.feishu_run ? feishuProxy : smokeProxy;
+        if (!questionProxy)
           return context.json({ error: 'execution is unavailable' }, 403);
-        proxy = feishuProxy;
-        fetchUpstream = feishu.proxy.fetch ?? fetch;
-        questionExecution = {
-          id: claims.execution_id,
-          run: {
-            externalRunId: BigInt(claims.feishu_run.runId),
-            externalRunAttempt: claims.feishu_run.runAttempt,
-            feishu: feishu.scope,
-          },
-        };
-      } else if (claims.smoke_run) {
-        if (!smoke || !smokeProxy)
-          return context.json({ error: 'execution is unavailable' }, 403);
-        proxy = smokeProxy;
-        fetchUpstream = smoke.proxy.fetch ?? fetch;
-        const run: ExecutionRunIdentity = {
-          externalRunId: BigInt(claims.smoke_run.runId),
-          externalRunAttempt: claims.smoke_run.runAttempt,
-          smokeWorkspaceId: smoke.workspaceId,
-        };
+        if (
+          Number(context.req.header('content-length')) >
+          maximumCodexRequestBytes
+        )
+          return context.json({ error: 'Codex request is too large' }, 413);
+        return proxyCodexQuestion({
+          request: context.req.raw,
+          token,
+          claims,
+          proxy: questionProxy,
+          configuration,
+          service: executionService,
+          readBody: () =>
+            readBoundedJson(context.req.raw, maximumCodexRequestBytes),
+        });
+      }
+      if (proxy) {
         const bootstrap = await executionService.getActiveExecutionBootstrap(
           configuration.prisma,
           claims.execution_id,
           now,
+          configuration.larkOAuth?.cipher,
           undefined,
-          run,
+          configuration.githubActions?.oidcTrustPolicy.repositoryId,
+          configuration.larkOAuth,
         );
-        if (
-          !bootstrap?.instruction ||
-          !bootstrap.attemptId ||
-          bootstrap.executionId !== claims.execution_id
-        )
-          return context.json({ error: 'execution is unavailable' }, 403);
-        questionExecution = {
-          id: bootstrap.executionId,
-          attemptId: bootstrap.attemptId,
-          run,
-        };
-      } else if (proxy) {
-        authorized = Boolean(
-          await executionService.getActiveExecutionBootstrap(
-            configuration.prisma,
-            claims.execution_id,
-            now,
-            configuration.larkOAuth?.cipher,
-            undefined,
-            configuration.githubActions?.oidcTrustPolicy.repositoryId,
-            configuration.larkOAuth,
-          ),
-        );
+        authorized = Boolean(bootstrap && !bootstrap.codeSupplementVersion);
       }
     } catch {
       if (!codexProxy)
@@ -1325,7 +1334,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         return context.json({ error: 'invalid proxy token' }, 401);
       }
     }
-    if ((!authorized && !questionExecution) || !proxy)
+    if (!authorized || !proxy)
       return context.json({ error: 'execution is unavailable' }, 403);
 
     const contentLength = Number(context.req.header('content-length'));
@@ -1339,46 +1348,14 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
 
     let body: unknown;
     try {
-      body = questionExecution
-        ? await readBoundedJson(context.req.raw, maximumCodexRequestBytes)
-        : await context.req.json();
+      body = await context.req.json();
     } catch {
       return context.json({ error: 'invalid Codex request JSON' }, 400);
     }
     if (!isJsonObject(body)) {
       return context.json({ error: 'invalid Codex request JSON' }, 400);
     }
-    if (questionExecution) {
-      const current = configuration.now?.() ?? new Date();
-      try {
-        await verifyExecutionProxyToken(
-          token,
-          signing.sessionTokenSecret,
-          current,
-        );
-        const bootstrap = await executionService.getActiveExecutionBootstrap(
-          configuration.prisma,
-          questionExecution.id,
-          current,
-          undefined,
-          questionExecution.run,
-        );
-        if (
-          bootstrap?.executionId !== questionExecution.id ||
-          (questionExecution.attemptId !== undefined &&
-            bootstrap.attemptId !== questionExecution.attemptId)
-        )
-          return context.json({ error: 'execution is unavailable' }, 403);
-        scopedInstruction = bootstrap.instruction;
-      } catch {
-        return context.json({ error: 'execution is unavailable' }, 403);
-      }
-      if (!scopedInstruction)
-        return context.json({ error: 'execution is unavailable' }, 403);
-    }
-
     try {
-      const started = performance.now();
       const response = await fetchUpstream(proxy.upstreamResponsesUrl, {
         method: 'POST',
         redirect: 'manual',
@@ -1387,43 +1364,9 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
           authorization: `Bearer ${proxy.upstreamApiKey}`,
           'content-type': 'application/json',
         },
-        body: JSON.stringify(
-          scopedInstruction
-            ? {
-                model: proxy.model,
-                input: scopedInstruction,
-                stream: body.stream === true,
-                store: false,
-                tools: [],
-              }
-            : { ...body, model: proxy.model },
-        ),
+        body: JSON.stringify({ ...body, model: proxy.model }),
       });
       const contentType = response.headers.get('content-type');
-      const mediaType = contentType?.split(';')[0]?.trim().toLowerCase();
-      if (
-        smoke?.trace &&
-        questionExecution?.run.smokeWorkspaceId &&
-        /^[A-Za-z0-9_-]{1,128}$/.test(questionExecution.id)
-      ) {
-        try {
-          smoke.trace({
-            event: 'smoke_proxy_response',
-            executionId: questionExecution.id,
-            status: response.status,
-            streamRequested: body.stream === true,
-            isEventStream: mediaType === 'text/event-stream',
-            durationMs: Math.round(performance.now() - started),
-          });
-        } catch {
-          // Optional local diagnostics must not change the response stream.
-        }
-      }
-      if (questionExecution && !response.ok) {
-        // Discard provider details without buffering or waiting for a stream.
-        void response.body?.cancel().catch(() => undefined);
-        return questionProxyError(response.status, mediaType);
-      }
       const headers = new Headers({ 'cache-control': 'no-store' });
       if (contentType) headers.set('content-type', contentType);
       return new Response(response.body, {
@@ -1431,7 +1374,6 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         headers,
       });
     } catch {
-      if (questionExecution) return questionProxyError();
       return context.json({ error: 'Codex upstream is unavailable' }, 502);
     }
   });

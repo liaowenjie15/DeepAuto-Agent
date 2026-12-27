@@ -106,9 +106,24 @@ function checksForAdapter(
     } else {
       if (
         !cli.includes(`searchParams.set('audience', '${audience}')`) ||
-        !cli.includes(
-          "post('callback', { attemptId: bootstrap.attemptId, result })",
-        ) ||
+        (identity === 'smoke'
+          ? !cli.includes(
+              "post('callback', { attemptId: bootstrap.attemptId, result })",
+            )
+          : !cli.includes(
+              "post('callback', { attemptId: bootstrap.attemptId, generation, result })",
+            ) ||
+            (cli.match(/\bpost\(\s*['"]callback['"]/g) ?? []).length !== 1 ||
+            !cli.includes('bootstrap.supplementVersion === 1') ||
+            !cli.includes('value.generation !== generation') ||
+            !cli.includes(
+              'attemptId: bootstrap.attemptId, completedGeneration: 1',
+            ) ||
+            !cli.includes('if (next.final !== true)') ||
+            (cli.match(/await generate\(/g) ?? []).length !== 2 ||
+            !cli.includes('answerText = await generate(next)') ||
+            !cli.includes('deadline - performance.now()') ||
+            !cli.includes('timeout: remaining')) ||
         !cli.includes("result = { status: 'COMPLETED', answerText }") ||
         cli.includes('/lark-office/tool') ||
         (identity === 'smoke'
@@ -150,6 +165,7 @@ function checksForAdapter(
         fields(steps[bootstrap]?.env).DEEPAUTO_BOOTSTRAP_CAPABILITY !==
           '${{ inputs.bootstrap_capability }}' ||
         !runs[bootstrap]?.includes(`&audience=${audience}`) ||
+        !runs[bootstrap]?.includes('supplementVersion: 1') ||
         !runs.includes(`node ${analysisRunner}`) ||
         !runs.includes(`node ${analysisFailure}`) ||
         !runs.some((run) =>
@@ -163,6 +179,10 @@ function checksForAdapter(
         !image.includes('ENTRYPOINT ["node", "/opt/deepauto/model.mjs"]') ||
         !runner.includes("'--network', 'none', '--read-only'") ||
         !runner.includes('/codex/analysis-proxy/v1/responses') ||
+        !runner.includes("post('supplements', { action: 'selection' })") ||
+        !runner.includes("post('supplements', { action: 'after-first' })") ||
+        !runner.includes('modelSession.generation !== round') ||
+        !runner.includes('generation, repository,') ||
         !runner.includes('/github/actions/analyses/${executionId}/${path}') ||
         !runner.includes(
           `post('callback', { ...result, version: '${policy.callbackSchema}'`,
@@ -176,6 +196,21 @@ function checksForAdapter(
         errors.push('analysis runner or callback adapter');
       cli = executable(read(analysisModel));
     } else {
+      const hooks = executable(
+        read('.github/scripts/code-task-supplement.mjs'),
+      );
+      if (
+        !hooks.includes(`searchParams.set('audience', '${audience}')`) ||
+        !hooks.includes("'/code-supplements'") ||
+        !hooks.includes('item.command !== trusted') ||
+        !hooks.includes("item.trustStatus !== 'trusted'") ||
+        !hooks.includes('active && !closed') ||
+        !cli.includes('code-task-supplement.mjs" run') ||
+        !cli.includes('codeSupplementVersion: 1') ||
+        !cli.includes('endpoint=code-delivery') ||
+        /--dangerously-bypass-|--add-dir|\.\.\.process\.env/.test(hooks)
+      )
+        errors.push('code supplement binding');
       const start = runs.find((run) =>
         run.includes('/github/actions/executions/${EXECUTION_ID}/bootstrap'),
       );

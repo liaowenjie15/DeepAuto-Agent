@@ -1,5 +1,8 @@
 import { expect, test } from 'bun:test';
-import { parseLarkSdkMessage } from '../../src/message-event';
+import {
+  parseLarkFeedbackMessage,
+  parseLarkSdkMessage,
+} from '../../src/message-event';
 
 const configuration = {
   appId: 'cli_test_app',
@@ -24,6 +27,243 @@ const event = {
     create_time: '1790000000000',
   },
 };
+
+const feedbackSource = {
+  anchor: {
+    appId: configuration.appId,
+    tenantKey: configuration.tenantKey,
+    messageId: event.message.message_id,
+    chatId: event.message.chat_id,
+  },
+  senderOpenId: event.sender.sender_id.open_id,
+  receivedAt: new Date(Number(event.message.create_time)),
+};
+const fetched = {
+  message_id: event.message.message_id,
+  chat_id: event.message.chat_id,
+  create_time: event.message.create_time,
+  updated: false,
+  deleted: false,
+  sender: {
+    id_type: 'open_id',
+    id: feedbackSource.senderOpenId,
+    sender_type: 'user',
+    tenant_key: configuration.tenantKey,
+  },
+  msg_type: 'text',
+  body: { content: JSON.stringify({ text: '保存后列表未刷新' }) },
+};
+
+function firstFeedback(message_type: string, content: unknown) {
+  const parsed = parseLarkSdkMessage(
+    {
+      ...event,
+      message: {
+        ...event.message,
+        chat_type: 'group',
+        message_type,
+        content: JSON.stringify(content),
+      },
+    },
+    {
+      ...configuration,
+      feedbackCandidateGroups: new Set([event.message.chat_id]),
+    },
+  );
+  if (!parsed?.feedbackContentDigest)
+    throw new Error('Missing feedback digest');
+  return {
+    ...feedbackSource,
+    feedbackContentDigest: parsed.feedbackContentDigest,
+  };
+}
+
+test('历史反馈仅接受明确未更新的消息，有摘要也必须核对原发送人和根消息', () => {
+  const original = firstFeedback('text', { text: '保存后列表未刷新' });
+  expect(parseLarkFeedbackMessage([fetched], feedbackSource)).toEqual({
+    text: '保存后列表未刷新',
+    attachments: [],
+  });
+  expect(
+    parseLarkFeedbackMessage([{ ...fetched, updated: true }], feedbackSource),
+  ).toBeNull();
+  for (const changes of [
+    { chat_id: 'other-chat' },
+    { message_id: 'other-message' },
+    { parent_id: 'parent' },
+    { root_id: 'root' },
+    { deleted: true },
+    { updated: undefined },
+    { create_time: '1790000000001' },
+    { sender: { ...fetched.sender, id: 'other-user' } },
+    { sender: { ...fetched.sender, tenant_key: 'other-tenant' } },
+    { sender: { ...fetched.sender, sender_type: 'app' } },
+    { sender: { ...fetched.sender, id_type: 'user_id' } },
+  ]) {
+    for (const source of [feedbackSource, original])
+      expect(
+        parseLarkFeedbackMessage([{ ...fetched, ...changes }], source),
+      ).toBeNull();
+  }
+  expect(
+    parseLarkFeedbackMessage([fetched, fetched], feedbackSource),
+  ).toBeNull();
+  expect(parseLarkFeedbackMessage([], feedbackSource)).toBeNull();
+});
+
+test('更新标记不能代替反馈正文和消息类型核对', () => {
+  const text =
+    'https://github.com/example/project/actions/runs/100/job/200?pr=7 检查一下';
+  const source = firstFeedback('text', { text });
+  for (const updated of [false, true]) {
+    const message = {
+      ...fetched,
+      updated,
+      body: { content: JSON.stringify({ text }) },
+    };
+    expect(parseLarkFeedbackMessage([message], source)).toEqual({
+      text,
+      attachments: [],
+    });
+    expect(
+      parseLarkFeedbackMessage([{ ...fetched, updated }], source),
+    ).toBeNull();
+    expect(
+      parseLarkFeedbackMessage(
+        [
+          {
+            ...message,
+            msg_type: 'post',
+            body: {
+              content: JSON.stringify({ content: [[{ tag: 'text', text }]] }),
+            },
+          },
+        ],
+        source,
+      ),
+    ).toBeNull();
+  }
+  expect(
+    parseLarkSdkMessage(event, configuration)?.feedbackContentDigest,
+  ).toBeUndefined();
+});
+
+test('富文本摘要兼容单语言及扁平格式，核对实际链接、标题、节点和图片顺序', () => {
+  const link = { tag: 'a', text: '查看', href: 'https://example.test/first' };
+  const a = { tag: 'img', image_key: 'image-a' };
+  const b = { tag: 'img', image_key: 'image-b' };
+  const post = { title: '现象', content: [[link, a, b]] };
+  const source = firstFeedback('post', { zh_cn: post });
+  const read = (content: unknown) =>
+    parseLarkFeedbackMessage(
+      [
+        {
+          ...fetched,
+          updated: true,
+          msg_type: 'post',
+          body: { content: JSON.stringify(content) },
+        },
+      ],
+      source,
+    );
+  expect(read(post)?.text).toBe('查看 https://example.test/first');
+  expect(read({ ...post, title: '其他' })).toBeNull();
+  expect(
+    read({
+      ...post,
+      content: [[{ ...link, href: 'https://example.test/other' }, a, b]],
+    }),
+  ).toBeNull();
+  expect(
+    read({
+      ...post,
+      content: [
+        [{ tag: 'text', text: '查看 https://example.test/first' }, a, b],
+      ],
+    }),
+  ).toBeNull();
+  expect(read({ ...post, content: [[link, b, a]] })).toBeNull();
+});
+
+test('单图、文件核对原始附件引用和文件名', () => {
+  const file = { file_key: 'file-a', file_name: '现象.txt' };
+  for (const [msg_type, original, changed] of [
+    ['image', { image_key: 'image-a' }, { image_key: 'image-b' }],
+    ['file', file, { ...file, file_key: 'file-b' }],
+    ['file', file, { ...file, file_name: '其他.txt' }],
+  ] as const) {
+    const source = firstFeedback(msg_type, original);
+    const read = (content: unknown) =>
+      parseLarkFeedbackMessage(
+        [
+          {
+            ...fetched,
+            updated: true,
+            msg_type,
+            body: { content: JSON.stringify(content) },
+          },
+        ],
+        source,
+      );
+    expect(read(original)?.attachments).toHaveLength(1);
+    expect(read(changed)).toBeNull();
+  }
+});
+
+test('反馈消息兼容单图、文件与单一语言富文本，拒绝重复或混合来源', () => {
+  const read = (msg_type: string, content: unknown) =>
+    parseLarkFeedbackMessage(
+      [{ ...fetched, msg_type, body: { content: JSON.stringify(content) } }],
+      feedbackSource,
+    );
+  const image = { kind: 'image' as const, resourceKey: 'img_sample' };
+  expect(read('image', { image_key: image.resourceKey })).toEqual({
+    text: null,
+    attachments: [image],
+  });
+  expect(
+    read('file', { file_key: 'file_sample', file_name: '现象.txt' }),
+  ).toEqual({
+    text: null,
+    attachments: [
+      { kind: 'file', resourceKey: 'file_sample', name: '现象.txt' },
+    ],
+  });
+  const screenshot = { tag: 'img', image_key: image.resourceKey };
+  const post = { content: [[{ tag: 'text', text: '列表未刷新' }, screenshot]] };
+  for (const body of [post, { zh_cn: post }]) {
+    expect(read('post', body)).toEqual({
+      text: '列表未刷新',
+      attachments: [image],
+    });
+    const inbound = {
+      ...event,
+      message: {
+        ...event.message,
+        chat_type: 'group',
+        message_type: 'post',
+        content: JSON.stringify(body),
+      },
+    };
+    const options = {
+      ...configuration,
+      feedbackCandidateGroups: new Set([event.message.chat_id]),
+    };
+    expect(parseLarkSdkMessage(inbound, options)).toMatchObject({
+      mentionedBot: false,
+      attachments: [image],
+    });
+    expect(parseLarkSdkMessage(inbound, configuration)).toBeNull();
+    expect(
+      parseLarkSdkMessage(
+        { ...inbound, message: { ...inbound.message, parent_id: 'other' } },
+        options,
+      ),
+    ).toBeNull();
+  }
+  expect(read('post', { zh_cn: post, en_us: post })).toBeNull();
+  expect(read('post', { content: [[screenshot, screenshot]] })).toBeNull();
+});
 
 test('requires a trusted event-header tenant key that matches configuration', () => {
   expect(parseLarkSdkMessage(event, configuration)).toMatchObject({

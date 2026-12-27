@@ -8,6 +8,114 @@ import {
   resolvedWikiDocxDocumentId,
 } from '../../src/data-client';
 
+const target = {
+  appToken: 'base12345',
+  tableId: 'tbl123456',
+  recordId: 'rec123456',
+};
+const shareMeta = {
+  base_token: target.appToken,
+  table_id: target.tableId,
+  record_id: target.recordId,
+  record_share_token: 'share12345',
+};
+const api = 'https://open.feishu.cn/open-apis';
+function feedbackReader(...responses: unknown[]) {
+  const replies = [
+    { code: 0, tenant_access_token: 'bot-test', expire: 3600 },
+    ...responses,
+  ];
+  const request = mock(
+    async (_url: string | URL | Request, _init?: RequestInit) =>
+      Response.json(replies.shift()),
+  );
+  const { feedbackBase } = createLarkDataClient({
+    appId: 'app-test',
+    appSecret: 'secret-test',
+    fetch: Object.assign(request, { preconnect: mock() }),
+  });
+  return { request, feedbackBase };
+}
+
+test('机器人只请求分享元数据和指定的单条记录，只返回超链接的实际地址', async () => {
+  const link = 'https://github.com/owner/repo/actions/runs/7';
+  const { request, feedbackBase } = feedbackReader(
+    { code: 0, data: shareMeta },
+    {
+      code: 0,
+      data: {
+        record: {
+          record_id: target.recordId,
+          fields: {
+            'GitHub Actions 链接': { link, text: '另一个显示地址' },
+            备注: '合成内容',
+          },
+        },
+      },
+    },
+  );
+  expect(await feedbackBase.resolveShare('share12345')).toEqual(target);
+  expect(await feedbackBase.getRecord(target)).toEqual({ actionsLink: link });
+  const get = expect.objectContaining({
+    method: 'GET',
+    redirect: 'error',
+    headers: { authorization: 'Bearer bot-test' },
+  });
+  expect(request.mock.calls).toEqual([
+    [
+      `${api}/auth/v3/tenant_access_token/internal`,
+      expect.objectContaining({ method: 'POST', redirect: 'error' }),
+    ],
+    [`${api}/base/v3/record_share/share12345/meta`, get],
+    [
+      `${api}/bitable/v1/apps/base12345/tables/tbl123456/records/rec123456`,
+      get,
+    ],
+  ]);
+});
+
+test('缺少关联时不搜索其他字段，拒绝错绑、嵌套内容、仅有显示文字和缺少字段对象的响应', async () => {
+  const link = 'https://github.com/owner/repo/actions/runs/7';
+  const record = (fields: object, record_id = target.recordId) => ({
+    code: 0,
+    data: { record: { record_id, fields } },
+  });
+  const { feedbackBase } = feedbackReader(
+    { code: 0, data: { ...shareMeta, record_share_token: 'share99999' } },
+    { code: 0, data: { ...shareMeta, table_id: undefined } },
+    record({ 'GitHub Actions 链接': `  ${link} ` }),
+    record({ 运行链接: link }),
+    record({ 'GitHub Actions 链接': ' ' }),
+    record({ 'GitHub Actions 链接': [{ link }] }),
+    record({ 'GitHub Actions 链接': { text: link } }),
+    record({ 'GitHub Actions 链接': link }, 'rec654321'),
+    { code: 0, data: { record: { record_id: target.recordId } } },
+    { code: 91403, msg: '合成错误' },
+  );
+  expect(await feedbackBase.resolveShare('share12345')).toBeNull();
+  expect(await feedbackBase.resolveShare('share12345')).toBeNull();
+  const read = () => feedbackBase.getRecord(target);
+  expect(await read()).toEqual({ actionsLink: link });
+  expect(await read()).toEqual({ actionsLink: null });
+  expect(await read()).toEqual({ actionsLink: null });
+  expect(await read()).toBe('invalid');
+  expect(await read()).toBe('invalid');
+  expect(await read()).toBeNull();
+  expect(await read()).toBeNull();
+  await expect(read()).rejects.toBeInstanceOf(LarkDataRejectedError);
+});
+
+test('不允许将地址或相对路径拼入机器人读取请求', async () => {
+  const { request, feedbackBase } = feedbackReader();
+  await expect(
+    feedbackBase.resolveShare('https://example.test/'),
+  ).rejects.toThrow();
+  await expect(
+    feedbackBase.getRecord({ ...target, recordId: 'rec12345/../other' }),
+  ).rejects.toThrow();
+  expect(request).not.toHaveBeenCalled();
+});
+
 test('builds the read-only Wiki node resolution request', () => {
   expect(
     requestForLarkDataOperation({

@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const EXECUTION_WORKFLOW_PATH = '.github/workflows/deepauto-execute.yml';
+const CODE_TASK_SUPPLEMENT_PATH = '.github/scripts/code-task-supplement.mjs';
 const CODEX_SMOKE_WORKFLOW_PATH = '.github/workflows/codex.yml';
 const CODEX_FEISHU_WORKFLOW_PATH =
   '.github/workflows/deepauto-feishu-codex.yml';
@@ -116,6 +117,43 @@ export function inspectWorkflowBoundary(root: string): string[] {
       `${EXECUTION_WORKFLOW_PATH}: must run Codex with the generated provider configuration, workspace-write sandbox, and an ephemeral session`,
     );
   }
+  const hookPath = join(root, CODE_TASK_SUPPLEMENT_PATH);
+  const hooks = existsSync(hookPath) ? readFileSync(hookPath, 'utf8') : '';
+  if (
+    !workflow.includes(
+      'code-task-supplement.mjs" run "$DEEPAUTO_STATE_DIR" "$CODE_DELIVERY"',
+    ) ||
+    !workflow.includes(
+      'sha256sum authorized-target.json comment-pull-target.mjs code-task-supplement.mjs',
+    ) ||
+    !hooks.includes('spawn(command, args, {') ||
+    !hooks.includes('item.sourcePath !== config') ||
+    !hooks.includes("item.trustStatus !== 'trusted'") ||
+    !hooks.includes('trust_level = "untrusted"') ||
+    !hooks.includes('active && !closed') ||
+    /--(?:add-dir|dangerously-bypass-)|\.\.\.process\.env/.test(hooks)
+  )
+    errors.push(
+      `${CODE_TASK_SUPPLEMENT_PATH}: requires trusted, isolated code task hooks`,
+    );
+  const guard = workflow.indexOf('elif [[ "$validation_ok" != \'true\' ]]');
+  const diff = workflow.indexOf('[[ "$checked_diff" != "$committed_diff" ]]');
+  const authorization = workflow.indexOf('! authorize_delivery');
+  if (
+    guard < 0 ||
+    !workflow.includes(`CHECKS_OUTCOME: \${{ steps.checks.outcome }}`) ||
+    !workflow.includes(`CHECKS_DIGEST: \${{ steps.checks.outputs.digest }}`) ||
+    !workflow.includes(`"$CHECKS_OUTCOME" == 'success'`) ||
+    !workflow.includes('"$CHECKS_DIGEST" == "$(sha256sum') ||
+    !(guard < diff && diff < authorization) ||
+    ![
+      'comment-pull-target.mjs" deliver',
+      'push "https://github.com/$GITHUB_REPOSITORY.git" "$commit_sha:refs/heads/',
+    ].every((step) => workflow.indexOf(step) > authorization)
+  )
+    errors.push(
+      `${EXECUTION_WORKFLOW_PATH}: both PR paths require successful postflight before delivery`,
+    );
   if (!hasPinnedExecutorImage(workflow)) {
     errors.push(
       `${EXECUTION_WORKFLOW_PATH}: must use the configured immutable executor image without dynamically installing Codex`,
@@ -229,9 +267,13 @@ export function inspectWorkflowBoundary(root: string): string[] {
       !feishu.includes('ACTIONS_ID_TOKEN_REQUEST_URL') ||
       !feishu.includes('GITHUB_EVENT_PATH') ||
       /\$\{\{\s*inputs\.bootstrap_capability\s*}}/.test(feishu) ||
-      !feishu.includes("post('bootstrap', { capability })") ||
+      !feishu.includes(
+        "post('bootstrap', { capability, supplementVersion: 1 })",
+      ) ||
       !feishu.includes("post('codex/session')") ||
-      !feishu.includes("post('callback',") ||
+      !feishu.includes("post('codex/session', {") ||
+      !feishu.includes('completedGeneration: 1') ||
+      (feishu.match(/\bpost\(\s*['"]callback['"]/g) ?? []).length !== 1 ||
       !feishu.includes("'@openai/codex@0.163.0'") ||
       !feishu.includes("'exec', '--ephemeral', '--sandbox', 'read-only'") ||
       !feishu.includes("stdio: ['pipe', 'ignore', 'ignore']") ||

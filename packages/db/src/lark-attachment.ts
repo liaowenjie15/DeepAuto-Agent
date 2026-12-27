@@ -4,6 +4,7 @@ import {
   inboundAttachmentReferenceSchema,
 } from '@deepauto/contracts';
 import type { Prisma, PrismaClient } from './generated/prisma/client';
+import { authorizeLarkFeedback } from './lark-feedback';
 import type { LarkTokenCipher } from './lark-token-cipher';
 
 export type AttachmentConfiguration = {
@@ -15,6 +16,70 @@ export type AttachmentConfiguration = {
   allowedGroupChatIds: readonly string[];
   cipher: LarkTokenCipher;
 };
+
+export function inboundAttachmentData(
+  owner: Pick<
+    AttachmentConfiguration,
+    'workspaceId' | 'appId' | 'tenantKey' | 'cipher'
+  > & { actorId: string; messageId: string },
+  references: readonly InboundAttachmentReference[],
+) {
+  const { workspaceId, actorId, appId, tenantKey, messageId, cipher } = owner;
+  return references.map((reference, index) => ({
+    workspaceId,
+    actorId,
+    index,
+    kind: reference.kind,
+    referenceEncrypted: cipher.encrypt(
+      JSON.stringify(inboundAttachmentReferenceSchema.parse(reference)),
+      JSON.stringify([
+        'attachment-reference.v1',
+        workspaceId,
+        actorId,
+        appId,
+        tenantKey,
+        messageId,
+        index,
+      ]),
+    ),
+    expiresAt: new Date(Date.now() + 7 * 86400_000),
+  }));
+}
+
+export async function registerFeedbackAttachments(
+  prisma: PrismaClient,
+  config: AttachmentConfiguration,
+  id: string,
+  references: readonly InboundAttachmentReference[],
+) {
+  if (
+    !references.length ||
+    references.length > 3 ||
+    new Set(references.map((row) => row.resourceKey)).size !== references.length
+  )
+    return false;
+  return prisma.$transaction(async (tx) => {
+    const message = await authorizeAttachmentMessage(tx, config, id);
+    if (
+      !message ||
+      message.kind !== 'FEEDBACK' ||
+      message.contextSource !== 'FEEDBACK'
+    )
+      return false;
+    const rows = inboundAttachmentData(
+      {
+        ...config,
+        actorId: message.invocation.actorId,
+        messageId: message.messageId,
+      },
+      references,
+    );
+    const created = await tx.inboundAttachment.createMany({
+      data: rows.map((row) => ({ ...row, messageId: id })),
+    });
+    return created.count === rows.length;
+  });
+}
 export function attachmentObjectContext(
   row: { workspaceId: string; actorId: string; id: string },
   kind: 'inbound' | 'artifact',
@@ -51,6 +116,8 @@ export async function authorizeAttachmentMessage(
   if (
     !message ||
     message.cancelledAt ||
+    (message.contextSource === 'FEEDBACK' &&
+      !(await authorizeLarkFeedback(tx, config, messageId, 'investigate'))) ||
     (message.chatType === 'GROUP' &&
       !config.allowedGroupChatIds.includes(message.chatId))
   )
@@ -92,7 +159,10 @@ export async function claimNextAttachmentMessage(
           SELECT 1 FROM "LarkMessage" p JOIN "Invocation" pi ON pi."id" = p."invocationId"
           WHERE pi."workspaceId" = i."workspaceId" AND pi."conversationKey" = i."conversationKey"
             AND p."appId" = m."appId" AND p."tenantKey" = m."tenantKey"
-            AND p."kind" IN ('CHAT'::"LarkMessageKind",'CONVERSATION'::"LarkMessageKind",'PLAN_EXECUTION'::"LarkMessageKind",'REPOSITORY_ANALYSIS'::"LarkMessageKind",'ATTACHMENT'::"LarkMessageKind")
+            AND (p."kind" IN ('CHAT','CONVERSATION','PLAN_EXECUTION','REPOSITORY_ANALYSIS','ATTACHMENT','FEEDBACK')
+              OR (p."kind"='GITHUB_AUTOMATION' AND p."processingState"='WAITING_PR'
+                AND EXISTS (SELECT 1 FROM "GitHubAutomationRequest" r JOIN "Job" j ON j."invocationId"=r."invocationId"
+                  WHERE r."larkMessageId"=p.id AND r."invocationId"=p."invocationId" AND r."developmentBaseSha" IS NOT NULL)))
             AND p."processingState" IN ('QUEUED'::"LarkProcessingState",'CLAIMED'::"LarkProcessingState",'WAITING_PR'::"LarkProcessingState",'WAITING_ANALYSIS'::"LarkProcessingState")
             AND (p."createdAt" < m."createdAt" OR (p."createdAt" = m."createdAt" AND p."id" < m."id"))))
       ORDER BY m."createdAt", m."id" FOR UPDATE OF m SKIP LOCKED LIMIT 1`;
@@ -279,6 +349,7 @@ export async function resolveAttachmentInput(
     let source = message;
     let selectedAttachmentId: string | undefined;
     if (publicId) {
+      if (message.contextSource === 'FEEDBACK') return null;
       const attachment = await tx.inboundAttachment.findFirst({
         where: {
           publicId,
@@ -287,6 +358,7 @@ export async function resolveAttachmentInput(
           expiresAt: { gt: new Date() },
           deletedAt: null,
           message: {
+            contextSource: { not: 'FEEDBACK' },
             appId: config.appId,
             tenantKey: config.tenantKey,
             senderOpenId: message.senderOpenId,
@@ -354,7 +426,13 @@ export async function reserveAttachmentTurn(
         },
       },
     });
-    if (!source) return false;
+    if (
+      !source ||
+      (source.id !== message.id &&
+        (message.contextSource === 'FEEDBACK' ||
+          source.contextSource === 'FEEDBACK'))
+    )
+      return false;
     const selected = await tx.inboundAttachment.findMany({
       where: {
         id: { in: [...attachmentIds] },

@@ -1,4 +1,7 @@
-import type { LarkOfficePilot } from '@deepauto/contracts';
+import {
+  isSafeExecutionSummary,
+  type LarkOfficePilot,
+} from '@deepauto/contracts';
 import type { PrismaClient } from '@deepauto/db';
 import {
   authorizeInboundInvocation,
@@ -7,18 +10,29 @@ import {
   createOrGetGitHubAutomationRequest,
   createOrGetLarkMessage,
   getActiveGitHubIdentityBinding,
+  getLarkFeedbackChatId,
   isLarkRepositoryAnalysisInstruction,
+  isSafeAnalysisQuestion,
   LarkMessageAdmissionRejected,
+  recordLarkFeedback,
+  resolveLarkActiveTask,
 } from '@deepauto/db';
 import type {
   GitHubOAuthProvider,
   GitHubRepositoryPermissionReader,
 } from '@deepauto/github';
-import { type FeishuClient, parseLarkSdkMessage } from '@deepauto/lark';
+import {
+  type FeishuClient,
+  type ParsedLarkMessage,
+  parseLarkSdkMessage,
+} from '@deepauto/lark';
 import { admitFeishuCodex } from './admit-feishu-codex';
 import {
+  codeReplyTarget,
   type GitHubAutomationTargetParseResult,
   isGitHubAutomationRequest,
+  isGitHubDevelopmentRequest,
+  isSeparateGitHubRequest,
   parseGitHubAutomationTarget,
 } from './github-automation-target';
 import { createGitHubOAuthBindingUrl } from './github-oauth';
@@ -40,6 +54,8 @@ export type LarkIngressConfiguration = {
   taskControlEnabled?: boolean;
   conversationEnabled?: boolean;
   repositoryAnalysisEnabled?: boolean;
+  codeRepository?: import('@deepauto/db').AnalysisRepository;
+  analysisRepository?: import('@deepauto/db').AnalysisRepository;
   attachmentsEnabled?: boolean;
   attachmentCipher?: import('@deepauto/db').LarkTokenCipher;
   codexPilot?: {
@@ -59,12 +75,21 @@ export type LarkIngressConfiguration = {
     repositoryId: string;
     permissionReader: GitHubRepositoryPermissionReader;
     oauthProvider: GitHubOAuthProvider;
+    development?: {
+      readBase: ReturnType<
+        typeof import('@deepauto/github').createGitHubRepositoryBaseReader
+      >;
+      inspectEditable: import('@deepauto/github').GitHubMergeProvider['inspectEditable'];
+    };
   };
 };
 
 export type LarkIngressDependencies = {
   authorizeInboundInvocation: typeof authorizeInboundInvocation;
   createOrGetLarkMessage: typeof createOrGetLarkMessage;
+  resolveLarkActiveTask: typeof resolveLarkActiveTask;
+  getLarkFeedbackChatId: typeof getLarkFeedbackChatId;
+  recordLarkFeedback: typeof recordLarkFeedback;
   getActiveGitHubIdentityBinding: typeof getActiveGitHubIdentityBinding;
   createGitHubAuthorizationSnapshot: typeof createGitHubAuthorizationSnapshot;
   createOrGetGitHubAutomationRequest: typeof createOrGetGitHubAutomationRequest;
@@ -76,6 +101,9 @@ export type LarkIngressDependencies = {
 const defaultDependencies: LarkIngressDependencies = {
   authorizeInboundInvocation,
   createOrGetLarkMessage,
+  resolveLarkActiveTask,
+  getLarkFeedbackChatId,
+  recordLarkFeedback,
   getActiveGitHubIdentityBinding,
   createGitHubAuthorizationSnapshot,
   createOrGetGitHubAutomationRequest,
@@ -107,6 +135,16 @@ export function createLarkIngress(
   canAccept: () => boolean = () => true,
 ) {
   const allowedGroups = new Set(configuration.allowedGroupChatIds);
+  const messageScope = {
+    appId: configuration.appId,
+    tenantKey: configuration.tenantKey,
+    workspaceId: configuration.workspaceId,
+  };
+  const parserOptions = {
+    ...messageScope,
+    botOpenId: configuration.botOpenId,
+    feedbackCandidateGroups: allowedGroups,
+  };
   const lastReportedAt = new Map<string, number>();
 
   function reportRejected(reason: string): void {
@@ -129,6 +167,24 @@ export function createLarkIngress(
     }
   }
 
+  function codeReply(message: ParsedLarkMessage, instruction: string) {
+    const repository = configuration.codeRepository;
+    if (
+      !repository ||
+      isSeparateGitHubRequest(instruction) ||
+      !(
+        message.parentMessageId ||
+        (message.chatType === 'group' && message.rootMessageId)
+      ) ||
+      (message.messageType !== 'text' && message.messageType !== 'post')
+    )
+      return undefined;
+    return {
+      ...repository,
+      link: codeReplyTarget(instruction, repository.repository),
+    };
+  }
+
   async function handleGitHubAutomation(
     message: NonNullable<ReturnType<typeof dependencies.parseLarkSdkMessage>>,
     authorized: Awaited<
@@ -139,10 +195,16 @@ export function createLarkIngress(
     if (!automation || !authorized) return false;
 
     const direct = message.chatType === 'p2p';
+    const development =
+      automation.development &&
+      isGitHubDevelopmentRequest(authorized.instruction)
+        ? automation.development
+        : undefined;
+    const reply = codeReply(message, authorized.instruction);
     if (
       direct
         ? !/github\.com/iu.test(authorized.instruction)
-        : !isGitHubAutomationRequest(authorized.instruction)
+        : !development && !isGitHubAutomationRequest(authorized.instruction)
     )
       return false;
 
@@ -155,12 +217,26 @@ export function createLarkIngress(
       chatType: message.chatType,
       conversationEnabled: false,
     };
+    let reserved: Awaited<ReturnType<typeof createOrGetLarkMessage>>;
     try {
-      const persisted = await dependencies.createOrGetLarkMessage(prisma, {
+      reserved = await dependencies.createOrGetLarkMessage(prisma, {
         ...route,
         githubAutomation: 'reserve',
+        ...(reply?.link && {
+          chatReply: {
+            allowedGroupChatIds: configuration.allowedGroupChatIds,
+            rootMessageId: message.rootMessageId,
+            parentMessageId: message.parentMessageId,
+            codeReply: { ...reply, reserve: true },
+            canAccept,
+          },
+        }),
       });
-      if (persisted.kind !== 'GITHUB_AUTOMATION') return true;
+      if (
+        reserved.kind !== 'GITHUB_AUTOMATION' ||
+        (development && !reserved.created)
+      )
+        return true;
     } catch {
       reportRejected('automation_route_unavailable');
       return true;
@@ -187,6 +263,38 @@ export function createLarkIngress(
       return true;
     }
 
+    if (
+      development &&
+      (!isSafeAnalysisQuestion(target.target.instruction) ||
+        !isSafeExecutionSummary(target.target.instruction))
+    ) {
+      await replyStatus(
+        message.anchor,
+        {
+          title: '请求未受理',
+          text: '请只保留一个开发目标和不含敏感信息或外部资源的任务说明。',
+          status: 'warning',
+        },
+        `github-automation:${authorized.sourceEventId}:rejected`,
+      );
+      return true;
+    }
+    if (
+      development &&
+      authorized.memberRole !== 'OPERATOR' &&
+      authorized.memberRole !== 'ADMIN'
+    ) {
+      await replyStatus(
+        message.anchor,
+        {
+          title: '权限校验未通过',
+          text: '当前成员没有代码开发权限，未创建任务。',
+          status: 'warning',
+        },
+        `github-automation:${authorized.sourceEventId}:denied`,
+      );
+      return true;
+    }
     const binding = await dependencies.getActiveGitHubIdentityBinding(prisma, {
       workspaceId: authorized.workspaceId,
       actorId: authorized.actorId,
@@ -252,10 +360,24 @@ export function createLarkIngress(
     }
 
     try {
-      const persisted = await dependencies.createOrGetLarkMessage(prisma, {
-        ...route,
-        githubAutomation: 'authorized',
-      });
+      if (!canAccept()) return true;
+      const head =
+        development && target.target.kind === 'PULL_REQUEST'
+          ? await development.inspectEditable(target.target.pullRequestNumber)
+          : null;
+      const baseSha = development
+        ? head
+          ? head.baseSha
+          : (await development.readBase()).sha
+        : undefined;
+      if (!canAccept()) return true;
+      // 开发请求只在创建授权任务的事务里写入去除目标链接后的正文。
+      const persisted = development
+        ? reserved
+        : await dependencies.createOrGetLarkMessage(prisma, {
+            ...route,
+            githubAutomation: 'authorized',
+          });
       if (persisted.kind !== 'GITHUB_AUTOMATION') return true;
       const request = await dependencies.createOrGetGitHubAutomationRequest(
         prisma,
@@ -265,6 +387,20 @@ export function createLarkIngress(
           workspaceId: authorized.workspaceId,
           actorId: authorized.actorId,
           authorizationSnapshotId: snapshot.id,
+          ...(development &&
+            baseSha !== undefined && {
+              development: {
+                ...messageScope,
+                originalInstruction: authorized.instruction,
+                instruction: target.target.instruction,
+                chatId: message.anchor.chatId,
+                senderOpenId: message.senderOpenId,
+                baseSha,
+                headSha: head?.headSha ?? null,
+                headRef: head?.headRef ?? null,
+                canAccept,
+              },
+            }),
           repository: automation.repository,
           repositoryId: automation.repositoryId,
           target:
@@ -301,11 +437,23 @@ export function createLarkIngress(
     return true;
   }
 
+  async function resolveLarkMessageRoute(
+    message: ParsedLarkMessage,
+  ): Promise<'NORMAL' | 'FEEDBACK' | 'IGNORE'> {
+    if (message.chatType === 'p2p' || message.mentionedBot) return 'NORMAL';
+    if (message.rootMessageId || message.parentMessageId) return 'IGNORE';
+    const feedbackChatId = await dependencies.getLarkFeedbackChatId(
+      prisma,
+      messageScope,
+    );
+    return message.anchor.chatId === feedbackChatId ? 'FEEDBACK' : 'IGNORE';
+  }
+
   async function handle(event: unknown): Promise<void> {
     if (!canAccept()) return;
     const message = dependencies.parseLarkSdkMessage(
       event,
-      configuration,
+      parserOptions,
       reportRejected,
     );
     if (!message) return;
@@ -326,12 +474,41 @@ export function createLarkIngress(
       prisma,
       message.invocation,
     );
-    if (!authorized) {
+    if (!authorized || authorized.workspaceId !== messageScope.workspaceId) {
       reportRejected('unauthorized_member');
       return;
     }
 
     if (!canAccept()) return;
+    // 未 @ 的反馈必须在命令、办公、附件和代码任务判断之前结束处理。
+    try {
+      const route = await resolveLarkMessageRoute(message);
+      if (route === 'IGNORE' || !canAccept()) return;
+      if (route === 'FEEDBACK') {
+        if (!message.feedbackContentDigest || !configuration.attachmentCipher)
+          throw new LarkMessageAdmissionRejected(
+            'Missing feedback content binding',
+          );
+        await dependencies.recordLarkFeedback(prisma, {
+          authorized,
+          anchor: message.anchor,
+          chatType: message.chatType,
+          senderOpenId: message.senderOpenId,
+          messageType: message.messageType,
+          feedbackContentDigest: message.feedbackContentDigest,
+          cipher: configuration.attachmentCipher,
+          canAccept,
+        });
+        return;
+      }
+    } catch (error) {
+      if (error instanceof LarkMessageAdmissionRejected) {
+        reportRejected('feedback_admission_rejected');
+        return;
+      }
+      reportRejected('feedback_admission_failed');
+      throw new Error('FEISHU_FEEDBACK_ADMISSION_FAILED');
+    }
     if (
       message.chatType === 'p2p' &&
       message.rootMessageId &&
@@ -523,11 +700,31 @@ export function createLarkIngress(
     )
       return;
 
-    await dependencies.createOrGetLarkMessage(prisma, {
+    const chatReply =
+      !attachmentRequest &&
+      !command &&
+      (message.messageType === 'text' || message.messageType === 'post') &&
+      (message.parentMessageId ||
+        (message.chatType === 'group' && message.rootMessageId))
+        ? {
+            allowedGroupChatIds: configuration.allowedGroupChatIds,
+            analysisRepository: configuration.analysisRepository,
+            codeReply: codeReply(message, authorized.instruction),
+            codexPilot: pilot && {
+              memberId: pilot.memberId,
+              groupChatId: pilot.groupChatId,
+            },
+            rootMessageId: message.rootMessageId,
+            parentMessageId: message.parentMessageId,
+            canAccept,
+          }
+        : undefined;
+    const persisted = await dependencies.createOrGetLarkMessage(prisma, {
       authorized,
       anchor: message.anchor,
       senderOpenId: message.senderOpenId,
       chatType: message.chatType,
+      chatReply,
       conversationEnabled: configuration.conversationEnabled,
       repositoryAnalysisEnabled: configuration.repositoryAnalysisEnabled,
       githubAutomationGroup:
@@ -535,6 +732,44 @@ export function createLarkIngress(
       attachments: message.attachments,
       attachmentCipher: configuration.attachmentCipher,
     });
+    if (
+      !persisted.created ||
+      (persisted.kind !== 'CHAT' && persisted.kind !== 'CONVERSATION') ||
+      (message.messageType !== 'text' && message.messageType !== 'post') ||
+      !canAccept()
+    )
+      return;
+
+    // 受理已提交。SDK 等待 handle 返回才确认收件，不能让归属观察中的仓库查询阻塞确认。
+    const automation = configuration.githubAutomation;
+    void dependencies
+      .resolveLarkActiveTask(prisma, {
+        ...messageScope,
+        allowedGroupChatIds: configuration.allowedGroupChatIds,
+        invocationId: persisted.invocationId,
+        larkMessageId: persisted.larkMessageId,
+        actorId: authorized.actorId,
+        conversationKey: authorized.conversationKey,
+        senderOpenId: message.senderOpenId,
+        chatId: message.anchor.chatId,
+        chatType: message.chatType,
+        messageId: message.anchor.messageId,
+        rootMessageId: message.rootMessageId,
+        parentMessageId: message.parentMessageId,
+        codexPilot: pilot && {
+          memberId: pilot.memberId,
+          groupChatId: pilot.groupChatId,
+        },
+        repository: automation && {
+          repository: automation.repository,
+          repositoryId: automation.repositoryId,
+          readPermission: (identity) => {
+            if (!canAccept()) throw new Error('LARK_INGRESS_LEASE_LOST');
+            return automation.permissionReader.read(identity);
+          },
+        },
+      })
+      .catch(() => console.warn('Lark active task observation failed'));
   }
 
   return {

@@ -1,4 +1,9 @@
 import { isSafeExecutionSummary } from '@deepauto/contracts';
+import {
+  baseId,
+  type FeedbackBaseTarget,
+  feedbackBaseTarget,
+} from '@deepauto/lark';
 
 export const baseMention = /多维表格|数据表|\/base\/|\b(?:base|bitable)\b/iu;
 export const feishuBaseMention =
@@ -111,6 +116,74 @@ export function larkBaseFieldTableFromUrl(value: string) {
     tableId: target.tableId,
     url: target.url + '?table=' + encodeURIComponent(target.tableId),
   };
+}
+
+export type FeedbackBaseLink = {
+  target?: FeedbackBaseTarget;
+  shareToken?: string;
+};
+
+// 反馈必须精确到记录。普通私聊按数据表去重，会合并同表的不同记录。
+export function parseFeedbackBaseLink(
+  text: string,
+): FeedbackBaseLink | 'invalid' | 'ambiguous' | undefined {
+  let target: FeedbackBaseTarget | undefined;
+  let shareToken: string | undefined;
+  for (const [raw] of text.matchAll(
+    /(?:[a-z][\w+.-]{0,15}:\/\/|feishu\.cn\/)[^\s<>"'\x60，。！？；、（）【】《》「」『』()[\]]+/giu,
+  )) {
+    const value = raw.replace(/[.,;!?]+$/u, '');
+    const address = value.replace(/^[a-z][\w+.-]*:\/\//iu, '');
+    const host = address.split(/[/?#]/u, 1)[0];
+    // 其他站点也有 /base/ 或 /record/ 路径。只有飞书地址或带记录坐标的仿冒地址才拦截。
+    if (
+      !host ||
+      (!/feishu\.cn/iu.test(host) && !/[?&](?:table|record)=/iu.test(value))
+    )
+      continue;
+    if (
+      !/^[^/?#]+\/(?:base|record|share\/base)(?:[/?#]|$)/iu.test(address) &&
+      !/^[^/?#]+\/(?:wiki|app)\/[^?#]+[?#].*\b(?:table|record)=/iu.test(address)
+    )
+      continue;
+    const url = URL.parse(value);
+    const path =
+      /^https:\/\/(?:[a-z0-9-]+\.)*feishu\.cn\/(base|record)\/([\w-]+)\/?(?:\?[^#\\]*)?$/iu.exec(
+        value,
+      );
+    if (
+      !url ||
+      !path?.[2] ||
+      !baseId.safeParse(path[2]).success ||
+      /:\/\//u.test(url.search)
+    )
+      return 'invalid';
+    const tables = url.searchParams.getAll('table');
+    const records = url.searchParams.getAll('record');
+    if (path[1] === 'record') {
+      if (tables.length || records.length) return 'invalid';
+      if (shareToken && shareToken !== path[2]) return 'ambiguous';
+      shareToken = path[2];
+      continue;
+    }
+    if (path[1] !== 'base' || tables.length !== 1 || records.length !== 1)
+      return 'invalid';
+    const parsed = feedbackBaseTarget.safeParse({
+      appToken: path[2],
+      tableId: tables[0],
+      recordId: records[0],
+    });
+    if (!parsed.success) return 'invalid';
+    if (
+      target &&
+      (target.appToken !== parsed.data.appToken ||
+        target.tableId !== parsed.data.tableId ||
+        target.recordId !== parsed.data.recordId)
+    )
+      return 'ambiguous';
+    target = parsed.data;
+  }
+  if (target || shareToken) return { target, shareToken };
 }
 
 const quotedName =

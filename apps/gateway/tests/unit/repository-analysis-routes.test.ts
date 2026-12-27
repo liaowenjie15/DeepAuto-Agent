@@ -64,6 +64,7 @@ test('disabled analysis does not obtain credentials or call upstream', async () 
   for (const path of [
     '/codex/analysis-proxy/v1/responses',
     '/github/actions/analyses/execution/bootstrap',
+    '/github/actions/analyses/execution/supplements',
     '/github/actions/analyses/execution/repository/session',
   ]) {
     expect((await app.request(path, { method: 'POST' })).status).toBe(404);

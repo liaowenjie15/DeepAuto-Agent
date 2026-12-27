@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { codexFeishuCapabilityId } from '@deepauto/contracts';
 import {
   type ExecutionBinding,
   executionBindingSelect,
@@ -15,6 +16,8 @@ import {
   OutboxEventKind,
   type PrismaClient,
 } from './generated/prisma/client';
+import { settleCodeTask } from './lark-code-supplement';
+import { settleLarkCodexSupplements } from './lark-codex-supplement';
 
 export type ExternalExecutionTerminalStatus =
   | typeof ExecutionStatus.COMPLETED
@@ -528,7 +531,12 @@ export async function recordExternalExecutionTerminalStatus(
           ? [observedExecutionWhere(input.binding)]
           : undefined,
       },
-      select: { id: true, attemptId: true },
+      select: {
+        id: true,
+        attemptId: true,
+        capabilityId: true,
+        codeBindingId: true,
+      },
     });
     if (!execution) return false;
 
@@ -548,6 +556,11 @@ export async function recordExternalExecutionTerminalStatus(
       },
     });
     if (job.count !== 1) return false;
+
+    if (execution.codeBindingId)
+      await settleCodeTask(transaction, execution.id);
+    if (execution.capabilityId === codexFeishuCapabilityId)
+      await settleLarkCodexSupplements(transaction, execution.id, 'reconciled');
 
     const updatedAttempt = await transaction.jobAttempt.updateMany({
       where: { id: execution.attemptId, status: AttemptStatus.RUNNING },

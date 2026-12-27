@@ -2,10 +2,12 @@ import {
   createExecutionCapabilitySnapshot,
   executionCapabilitySnapshotSchema,
   isCurrentRepositoryAnalysisBudget,
+  repositoryAnalysisAdmissionLimits,
   repositoryAnalysisBudgetSchema,
+  repositoryAnalysisCallbackSchema,
   repositoryAnalysisCheckpointSchema,
   repositoryAnalysisRequestSchema,
-  repositoryAnalysisResultSchema,
+  repositoryAnalysisSupplementVersion,
   resolveExecutionCapability,
 } from '@deepauto/contracts';
 import type { Prisma, PrismaClient } from './generated/prisma/client';
@@ -24,6 +26,7 @@ import {
   analysisHash,
   analysisPolicyVersion,
 } from './lark-repository-analysis';
+import { settleLarkAnalysisSupplements } from './lark-task-supplement';
 import type { LarkTokenCipher } from './lark-token-cipher';
 
 export type AnalysisRunIdentity = {
@@ -167,6 +170,10 @@ export async function getRepositoryAnalysisBootstrap(
     return null;
   return {
     request,
+    ...(current.row.supplementPhase !== null && {
+      supplementVersion: repositoryAnalysisSupplementVersion,
+    }),
+    ...(current.row.feedbackAuthorizationId && { feedback: true }),
     attemptId: current.execution.attemptId,
     checkpoint:
       current.row.parentId && current.row.checkpointEncrypted
@@ -182,10 +189,40 @@ export async function getRepositoryAnalysisBootstrap(
   };
 }
 
-export async function reserveRepositoryAnalysisModelCall(
-  prisma: PrismaClient,
+export type ActiveAnalysis = NonNullable<
+  Awaited<ReturnType<typeof getActiveRepositoryAnalysis>>
+>;
+
+export async function lockActiveRepositoryAnalysis(
+  tx: Prisma.TransactionClient,
   identity: AnalysisRunIdentity,
   repositoryId: string,
+  closing = false,
+) {
+  const owner = await tx.repositoryAnalysis.findFirst({
+    where: {
+      repositoryId,
+      job: {
+        attempts: { some: { execution: { id: identity.executionId } } },
+      },
+    },
+    select: { jobId: true },
+  });
+  if (!owner) return null;
+  await tx.$queryRaw`SELECT "id" FROM "Job" WHERE "id" = ${owner.jobId} FOR UPDATE`;
+  return getActiveRepositoryAnalysis(
+    tx,
+    identity,
+    repositoryId,
+    new Date(),
+    closing,
+  );
+}
+
+// 已持有原 Job 锁。只有明确超过累计限额才允许返回额度不足。
+export async function reserveLockedAnalysisModelCall(
+  tx: Prisma.TransactionClient,
+  current: ActiveAnalysis,
   inputTokens: number,
   outputTokens: number,
 ) {
@@ -196,55 +233,66 @@ export async function reserveRepositoryAnalysisModelCall(
     outputTokens < 1
   )
     return null;
+  const { row, budget } = current;
+  // CAS on cumulative reservations handles requests from concurrent processes.
+  if (
+    row.inputReserved + inputTokens > budget.maxInputTokens ||
+    row.outputReserved + outputTokens > budget.maxOutputTokens ||
+    row.modelCalls >= repositoryAnalysisAdmissionLimits.modelCalls
+  )
+    return 'budget' as const;
+  const reserved = await tx.repositoryAnalysis.updateMany({
+    where: {
+      id: row.id,
+      inputReserved: row.inputReserved,
+      outputReserved: row.outputReserved,
+      modelCalls: row.modelCalls,
+    },
+    data: {
+      inputReserved: { increment: inputTokens },
+      outputReserved: { increment: outputTokens },
+      modelCalls: { increment: 1 },
+      softLimitReached:
+        row.softLimitReached ||
+        row.inputReserved + inputTokens >=
+          budget.maxInputTokens * budget.softThreshold ||
+        row.outputReserved + outputTokens >=
+          budget.maxOutputTokens * budget.softThreshold,
+    },
+  });
+  if (reserved.count !== 1) throw new Error('ANALYSIS_RESERVATION_CHANGED');
+  return tx.analysisModelReservation.create({
+    data: { analysisId: row.id, inputTokens, outputTokens },
+  });
+}
+
+export async function reserveRepositoryAnalysisModelCall(
+  prisma: PrismaClient,
+  identity: AnalysisRunIdentity,
+  repositoryId: string,
+  inputTokens: number,
+  outputTokens: number,
+) {
   return prisma.$transaction(async (tx) => {
-    const owner = await tx.repositoryAnalysis.findFirst({
-      where: {
-        job: {
-          attempts: { some: { execution: { id: identity.executionId } } },
-        },
-      },
-      select: { jobId: true },
-    });
-    if (!owner) return null;
-    await tx.$queryRaw`SELECT "id" FROM "Job" WHERE "id" = ${owner.jobId} FOR UPDATE`;
-    const current = await getActiveRepositoryAnalysis(
+    const current = await lockActiveRepositoryAnalysis(
       tx,
       identity,
       repositoryId,
     );
-    if (!current || !current.row.startedAt || !current.row.viewEncrypted)
-      return null;
-    const { row, budget } = current;
-    // CAS on cumulative reservations handles requests from concurrent processes.
     if (
-      row.inputReserved + inputTokens > budget.maxInputTokens ||
-      row.outputReserved + outputTokens > budget.maxOutputTokens ||
-      row.modelCalls >= 20
+      !current ||
+      current.row.supplementPhase !== null ||
+      !current.row.startedAt ||
+      !current.row.viewEncrypted
     )
       return null;
-    const reserved = await tx.repositoryAnalysis.updateMany({
-      where: {
-        id: row.id,
-        inputReserved: row.inputReserved,
-        outputReserved: row.outputReserved,
-        modelCalls: row.modelCalls,
-      },
-      data: {
-        inputReserved: { increment: inputTokens },
-        outputReserved: { increment: outputTokens },
-        modelCalls: { increment: 1 },
-        softLimitReached:
-          row.softLimitReached ||
-          row.inputReserved + inputTokens >=
-            budget.maxInputTokens * budget.softThreshold ||
-          row.outputReserved + outputTokens >=
-            budget.maxOutputTokens * budget.softThreshold,
-      },
-    });
-    if (reserved.count !== 1) return null;
-    return tx.analysisModelReservation.create({
-      data: { analysisId: row.id, inputTokens, outputTokens },
-    });
+    const reserved = await reserveLockedAnalysisModelCall(
+      tx,
+      current,
+      inputTokens,
+      outputTokens,
+    );
+    return reserved === 'budget' ? null : reserved;
   });
 }
 
@@ -255,31 +303,41 @@ export async function acceptRepositoryAnalysisCallback(
   cipher: LarkTokenCipher,
   resultInput: unknown,
 ) {
-  const parsed = repositoryAnalysisResultSchema.safeParse(resultInput);
+  const parsed = repositoryAnalysisCallbackSchema.safeParse(resultInput);
   if (!parsed.success) return false;
-  const result = { ...parsed.data, usedBudget: { ...parsed.data.usedBudget } };
+  const { generation, ...result } = parsed.data;
   return prisma.$transaction(async (tx) => {
-    // Cancellation takes the Job lock before creating its intent. Use the same
-    // order and only inspect cancellation/claim after the lock is held.
-    const owner = await tx.repositoryAnalysis.findFirst({
-      where: {
-        job: {
-          attempts: { some: { execution: { id: identity.executionId } } },
-        },
-      },
-      select: { jobId: true },
-    });
-    if (!owner) return false;
-    await tx.$queryRaw`SELECT "id" FROM "Job" WHERE "id" = ${owner.jobId} FOR UPDATE`;
-    const current = await getActiveRepositoryAnalysis(
+    const current = await lockActiveRepositoryAnalysis(
       tx,
       identity,
       repositoryId,
-      new Date(),
       true,
     );
     if (!current) return false;
     const { row, execution } = current;
+    const phase = row.supplementPhase;
+    // 旧执行不接受轮次。新执行只有首版已关窗或第二轮已真正取件才能确认纳入。
+    const generated =
+      (phase === 'CLOSED' && generation === 1) ||
+      (phase === 'SECOND_RUNNING' && generation === 2);
+    // 首轮耗尽时限时，工作流只能回传未完成的检查点。以服务端时限为准，不确认该轮消费。
+    const firstTimedOut =
+      phase === 'FIRST_RUNNING' &&
+      row.modelCalls === 1 &&
+      row.startedAt !== null &&
+      Date.now() >=
+        row.startedAt.getTime() + current.budget.timeoutSeconds * 1000;
+    const checkpointOnly =
+      result.status === 'incomplete' &&
+      ((phase === 'OPEN' && row.modelCalls === 0) || firstTimedOut);
+    if (
+      phase === null
+        ? generation !== undefined
+        : !generated &&
+          (generation !== undefined ||
+            (result.status !== 'failed' && !checkpointOnly))
+    )
+      return false;
     if (
       result.repository !== row.repository ||
       result.fixedCommit !== row.fixedCommit ||
@@ -365,6 +423,14 @@ export async function acceptRepositoryAnalysisCallback(
       data: { status: result.status === 'failed' ? 'FAILED' : 'COMPLETED' },
     });
     if (job.count !== 1) return false;
+    if (phase !== null)
+      await settleLarkAnalysisSupplements(
+        tx,
+        row.workspaceId,
+        execution.attempt.job.invocationId,
+        execution.id,
+        generated && result.status !== 'failed',
+      );
     const claim = await tx.executionCallbackClaim.updateMany({
       where: {
         executionId: execution.id,
@@ -428,6 +494,7 @@ export async function acceptRepositoryAnalysisCallback(
       where: { id: row.id },
       data: {
         resultStatus: result.status,
+        ...(phase !== null && { supplementPhase: 'CLOSED' }),
         reportEncrypted: cipher.encrypt(text, analysisAAD(row, 'report')),
         checkpointEncrypted:
           result.status === 'incomplete'
@@ -453,7 +520,7 @@ export async function acceptRepositoryAnalysisCallback(
         actorId: row.actorId,
         jobId: row.jobId,
         action: 'lark.repository_analysis_result',
-        metadata: { status: result.status },
+        metadata: { status: result.status, ...(generation && { generation }) },
       },
     });
     return true;

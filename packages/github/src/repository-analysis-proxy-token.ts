@@ -1,3 +1,7 @@
+import {
+  type RepositoryAnalysisGeneration,
+  repositoryAnalysisGenerationSchema,
+} from '@deepauto/contracts';
 import { jwtVerify, SignJWT } from 'jose';
 import { z } from 'zod';
 
@@ -5,6 +9,7 @@ const schema = z.object({
   analysis_execution_id: z.string().trim().min(1),
   run_id: z.string().regex(/^[1-9]\d*$/),
   run_attempt: z.number().int().positive(),
+  generation: repositoryAnalysisGenerationSchema.optional(),
   capability: z.literal('repository.analyze.v1'),
 });
 
@@ -12,6 +17,7 @@ export async function issueRepositoryAnalysisProxyToken(input: {
   executionId: string;
   runId: bigint;
   runAttempt: number;
+  generation?: RepositoryAnalysisGeneration;
   secret: string;
   expiresAt: Date;
   now?: Date;
@@ -20,6 +26,7 @@ export async function issueRepositoryAnalysisProxyToken(input: {
     analysis_execution_id: input.executionId,
     run_id: String(input.runId),
     run_attempt: input.runAttempt,
+    generation: input.generation,
     capability: 'repository.analyze.v1',
   });
   const now = input.now ?? new Date();

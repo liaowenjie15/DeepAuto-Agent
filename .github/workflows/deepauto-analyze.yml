@@ -52,7 +52,7 @@ jobs:
           const { value } = await oidcResponse.json();
           const response = await fetch(`${gateway}/github/actions/analyses/${encodeURIComponent(process.env.DEEPAUTO_ANALYSIS_EXECUTION_ID)}/bootstrap`, {
             method: 'POST', redirect: 'error', headers: { authorization: `Bearer ${value}`, 'content-type': 'application/json' },
-            body: JSON.stringify({ capability: process.env.DEEPAUTO_BOOTSTRAP_CAPABILITY }),
+            body: JSON.stringify({ capability: process.env.DEEPAUTO_BOOTSTRAP_CAPABILITY, supplementVersion: 1 }),
           });
           if (!response.ok) process.exit(1);
           await writeFile(`${process.env.RUNNER_TEMP}/deepauto-analysis-bootstrap.json`, JSON.stringify(await response.json()), { mode: 0o600 });

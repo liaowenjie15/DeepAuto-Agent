@@ -60,6 +60,15 @@ export type RepositoryAnalysisEvidence = z.infer<
   typeof repositoryAnalysisEvidenceSchema
 >;
 
+export const repositoryAnalysisSupplementVersion = 1;
+export const repositoryAnalysisGenerationSchema = z.union([
+  z.literal(1),
+  z.literal(2),
+]);
+export type RepositoryAnalysisGeneration = z.infer<
+  typeof repositoryAnalysisGenerationSchema
+>;
+
 export const repositoryAnalysisResultSchema = z
   .object({
     version: z.literal('repository-analysis-result.v1'),
@@ -106,6 +115,11 @@ export const repositoryAnalysisResultSchema = z
         });
       }
     }
+  });
+// 轮次只属于受信工作流回调，不写入报告或续接检查点。
+export const repositoryAnalysisCallbackSchema =
+  repositoryAnalysisResultSchema.safeExtend({
+    generation: repositoryAnalysisGenerationSchema.optional(),
   });
 export type RepositoryAnalysisResult = z.infer<
   typeof repositoryAnalysisResultSchema

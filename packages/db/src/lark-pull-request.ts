@@ -30,7 +30,16 @@ export async function createLarkPullRequestJob(
 export async function createAuthorizedLarkJob(
   transaction: Prisma.TransactionClient,
   input: LarkJobInput &
-    ({ mode: 'chat' } | { mode: 'confirmed-plan'; planId: string }),
+    (
+      | { mode: 'chat' }
+      | { mode: 'confirmed-plan'; planId: string }
+      | {
+          mode: 'automation';
+          requestId: string;
+          repository: string;
+          instruction: string;
+        }
+    ),
 ): Promise<{ jobId: string; created: boolean } | null> {
   const capability = resolveExecutionCapability(defaultExecutionCapabilityId);
   if (!allowsExecutionCapabilitySource(capability, 'feishu')) return null;
@@ -44,8 +53,28 @@ export async function createAuthorizedLarkJob(
       larkMessage: {
         appId: input.appId,
         tenantKey: input.tenantKey,
-        processingState: 'CLAIMED',
-        kind: input.mode === 'chat' ? 'CHAT' : 'PLAN_CONTROL',
+        cancelledAt: null,
+        ...(input.mode === 'automation'
+          ? {
+              processingState: 'QUEUED',
+              kind: 'GITHUB_AUTOMATION',
+              chatType: 'GROUP',
+              githubAutomationRequest: {
+                is: {
+                  id: input.requestId,
+                  invocationId: input.invocationId,
+                  workspaceId: input.workspaceId,
+                  actorId: input.actorId,
+                  repositoryId: input.repositoryId,
+                  repository: input.repository,
+                  developmentBaseSha: { not: null },
+                },
+              },
+            }
+          : {
+              processingState: 'CLAIMED',
+              kind: input.mode === 'chat' ? 'CHAT' : 'PLAN_CONTROL',
+            }),
       },
     },
     include: { job: true, larkMessage: true },
@@ -118,15 +147,19 @@ export async function createAuthorizedLarkJob(
       workspaceId: input.workspaceId,
       actorId: input.actorId,
       repositoryId: null,
+      ...(input.mode === 'automation' && { instruction: '' }),
     },
-    data: { repositoryId: input.repositoryId },
+    data: {
+      repositoryId: input.repositoryId,
+      ...(input.mode === 'automation' && { instruction: input.instruction }),
+    },
   });
   if (claimed.count !== 1) return null;
 
   const job = await transaction.job.create({
     data: {
       invocationId: invocation.id,
-      prepareMergeCard: true,
+      prepareMergeCard: input.mode !== 'automation',
       ...invocationJobData(
         invocation.conversationKey,
         idempotencyKey,
@@ -135,6 +168,17 @@ export async function createAuthorizedLarkJob(
     },
     select: { id: true },
   });
+  if (input.mode === 'automation') {
+    await transaction.larkMessage.update({
+      where: {
+        id: invocation.larkMessage.id,
+        kind: 'GITHUB_AUTOMATION',
+        processingState: 'QUEUED',
+        cancelledAt: null,
+      },
+      data: { processingState: 'WAITING_PR', acknowledgement: 'SKIPPED' },
+    });
+  }
   await enqueueInvocationJob(transaction, job.id);
   await transaction.auditEvent.create({
     data: {

@@ -2,8 +2,10 @@ import {
   type ExecutionProgressRequest,
   executionProgressRequestSchema,
   expectedRunTitle,
+  repositoryAnalysisSupplementVersion,
 } from '@deepauto/contracts';
 import {
+  type AnalysisSupplementScope,
   acceptExecutionProgress,
   acceptRepositoryAnalysisCallback,
   consumeExecutionBootstrapCapability,
@@ -12,6 +14,7 @@ import {
   getRepositoryAnalysisBootstrap,
   type LarkTokenCipher,
   type PrismaClient,
+  prepareLarkAnalysisSupplements,
   registerRepositoryAnalysisView,
   reserveRepositoryAnalysisModelCall,
   settleRepositoryAnalysisModelCall,
@@ -31,6 +34,7 @@ import { matchesWorkflowTrustPolicy } from './execution-identity';
 
 export type AnalysisGatewayConfiguration = {
   enabled: boolean;
+  supplements?: AnalysisSupplementScope;
   prisma: PrismaClient;
   cipher: LarkTokenCipher;
   oidcTrustPolicy: GitHubActionsOidcTrustPolicy;
@@ -71,6 +75,10 @@ export function mountRepositoryAnalysisRoutes(
   config: AnalysisGatewayConfiguration,
 ) {
   const policy = config.oidcTrustPolicy;
+  const repository = {
+    repository: policy.repository,
+    repositoryId: policy.repositoryId,
+  };
   if (!matchesWorkflowTrustPolicy('repository.analyze.v1', policy))
     throw new Error('Analysis OIDC policy invalid');
   async function identity(
@@ -125,10 +133,15 @@ export function mountRepositoryAnalysisRoutes(
     if (!config.enabled) return c.notFound();
     const id = await identity(c.req.raw, c.req.param('executionId'), true);
     if (!id) return c.json({ error: 'Analysis unavailable' }, 403);
-    let body: { capability: string };
+    let body: { capability: string; supplementVersion?: number };
     try {
       body = z
-        .object({ capability: z.string().min(43).max(128) })
+        .strictObject({
+          capability: z.string().min(43).max(128),
+          supplementVersion: z
+            .literal(repositoryAnalysisSupplementVersion)
+            .optional(),
+        })
         .parse(await boundedJson(c.req.raw));
     } catch {
       return c.json({ error: 'Invalid request' }, 400);
@@ -152,7 +165,12 @@ export function mountRepositoryAnalysisRoutes(
         id.runId,
         id.runAttempt,
         new Date(),
-        { analysisRepositoryId: policy.repositoryId },
+        {
+          analysisRepositoryId: policy.repositoryId,
+          analysisSupplements:
+            !!config.supplements &&
+            body.supplementVersion === repositoryAnalysisSupplementVersion,
+        },
       ))
     )
       return c.json({ error: 'Analysis unavailable' }, 403);
@@ -177,6 +195,31 @@ export function mountRepositoryAnalysisRoutes(
       });
     },
   );
+  app.post('/github/actions/analyses/:executionId/supplements', async (c) => {
+    if (!config.enabled || !config.supplements) return c.notFound();
+    const id = await identity(c.req.raw, c.req.param('executionId'));
+    if (!id) return c.json({ error: 'Analysis unavailable' }, 403);
+    let request: { action: 'selection' | 'after-first' };
+    try {
+      request = z
+        .strictObject({ action: z.enum(['selection', 'after-first']) })
+        .parse(await boundedJson(c.req.raw));
+    } catch {
+      return c.json({ error: 'Invalid request' }, 400);
+    }
+    const decision = await prepareLarkAnalysisSupplements(
+      config.prisma,
+      id,
+      repository,
+      config.supplements,
+      request.action === 'selection'
+        ? { action: 'selection' }
+        : { action: 'after-first' },
+    );
+    if (!decision || decision.kind === 'generate' || decision.kind === 'budget')
+      return c.json({ error: 'Analysis unavailable' }, 409);
+    return c.json(decision);
+  });
   app.post('/github/actions/analyses/:executionId/codex/session', async (c) => {
     if (!config.enabled) return c.notFound();
     const id = await identity(c.req.raw, c.req.param('executionId'));
@@ -187,6 +230,14 @@ export function mountRepositoryAnalysisRoutes(
       policy.repositoryId,
     );
     if (!current) return c.json({ error: 'Analysis unavailable' }, 403);
+    const phase = current.row.supplementPhase;
+    const generation =
+      phase === 'OPEN' ? 1 : phase === 'SECOND_READY' ? 2 : undefined;
+    if (
+      phase !== null &&
+      (!config.supplements || !generation || !current.row.viewEncrypted)
+    )
+      return c.json({ error: 'Analysis unavailable' }, 409);
     const expiresAt = new Date(
       Math.min(
         Date.now() + 30 * 60_000,
@@ -197,11 +248,13 @@ export function mountRepositoryAnalysisRoutes(
     );
     const accessToken = await issueRepositoryAnalysisProxyToken({
       ...id,
+      generation,
       secret: config.proxy.sessionTokenSecret,
       expiresAt,
     });
     return c.json({
       accessToken,
+      generation,
       model: config.proxy.model,
       expiresAt: expiresAt.toISOString(),
     });
@@ -331,24 +384,75 @@ export function mountRepositoryAnalysisRoutes(
       )
     )
       return c.json({ error: 'Unsafe analysis input' }, 400);
-    const inputTokens =
+    const maxOutput = body.max_output_tokens ?? 2_000;
+    const inputFor = (supplements: string[]) => {
+      if (!supplements.length) return body.input;
+      const original =
+        typeof body.input === 'string'
+          ? [{ role: 'user', content: body.input }]
+          : body.input;
+      return [
+        ...original,
+        {
+          role: 'user',
+          content: JSON.stringify({ supplementalRequirements: supplements }),
+        },
+      ];
+    };
+    const measureInput = (texts: string[]) =>
       Buffer.byteLength(
-        JSON.stringify({ input: body.input, instructions: body.instructions }),
+        JSON.stringify({
+          input: inputFor(texts),
+          instructions: body.instructions,
+        }),
         'utf8',
       ) + 4096;
-    const maxOutput = body.max_output_tokens ?? 2_000;
-    const reservation = await reserveRepositoryAnalysisModelCall(
-      config.prisma,
-      id,
-      policy.repositoryId,
-      inputTokens,
-      maxOutput,
-    );
-    if (!reservation)
-      return c.json(
-        { error: 'Analysis budget exhausted or execution unavailable' },
-        429,
+    let input: ReturnType<typeof inputFor> = body.input;
+    let inputTokens = measureInput([]);
+    let reservationId: string;
+    if (claims.generation !== undefined) {
+      if (!config.supplements)
+        return c.json({ error: 'Analysis unavailable' }, 403);
+      const decision = await prepareLarkAnalysisSupplements(
+        config.prisma,
+        id,
+        repository,
+        config.supplements,
+        {
+          action: 'generate',
+          generation: claims.generation,
+          outputTokens: maxOutput,
+          measureInput,
+        },
       );
+      if (decision?.kind === 'budget') {
+        c.header('x-deepauto-analysis-decision', 'model-budget');
+        return c.json({ error: 'Analysis model budget exhausted' }, 429);
+      }
+      if (decision?.kind === 'final') {
+        c.header('x-deepauto-analysis-decision', 'no-additions');
+        return c.json({ error: 'No eligible additions' }, 409);
+      }
+      if (decision?.kind !== 'generate')
+        return c.json({ error: 'Analysis unavailable' }, 409);
+      input = inputFor(decision.supplements);
+      inputTokens = measureInput(decision.supplements);
+      reservationId = decision.reservationId;
+    } else {
+      const reservation = await reserveRepositoryAnalysisModelCall(
+        config.prisma,
+        id,
+        policy.repositoryId,
+        inputTokens,
+        maxOutput,
+      );
+      if (!reservation)
+        return c.json(
+          { error: 'Analysis budget exhausted or execution unavailable' },
+          429,
+        );
+      reservationId = reservation.id;
+    }
     try {
       const response = await (config.fetch ?? fetch)(
         config.proxy.upstreamResponsesUrl,
@@ -361,7 +465,7 @@ export function mountRepositoryAnalysisRoutes(
           },
           body: JSON.stringify({
             model: config.proxy.model,
-            input: body.input,
+            input,
             instructions: body.instructions,
             stream: body.stream ?? false,
             max_output_tokens: maxOutput,
@@ -422,7 +526,7 @@ export function mountRepositoryAnalysisRoutes(
           actual.success &&
           (await settleRepositoryAnalysisModelCall(
             config.prisma,
-            reservation.id,
+            reservationId,
             {
               inputTokens: actual.data.input_tokens,
               outputTokens: actual.data.output_tokens,

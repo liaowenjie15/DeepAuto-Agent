@@ -8,6 +8,7 @@ const larkMessageSchema = z.object({
   eventId: z.string().trim().min(1),
   messageId: z.string().trim().min(1),
   rootMessageId: z.string().trim().min(1).optional(),
+  parentMessageId: z.string().trim().min(1).optional(),
   chatId: z.string().trim().min(1),
   chatType: z.enum(['p2p', 'group']),
   senderOpenId: z.string().trim().min(1),
@@ -22,16 +23,24 @@ const larkMessageSchema = z.object({
 
 export function normalizeLarkMessage(
   payload: unknown,
-  input: { workspaceId: string; botOpenId: string },
+  input: {
+    workspaceId: string;
+    botOpenId: string;
+    feedbackCandidateGroups?: ReadonlySet<string>;
+  },
 ): InboundInvocation | null {
   const parsed = larkMessageSchema.safeParse(payload);
   if (!parsed.success) return null;
 
   const message = parsed.data;
   if (message.senderType === 'bot') return null;
+  // 只有 Gateway 可以显式接收候选根消息，实际反馈群由授权后的数据库配置决定。
   if (
     message.chatType === 'group' &&
-    !message.mentionedOpenIds.includes(input.botOpenId)
+    !message.mentionedOpenIds.includes(input.botOpenId) &&
+    (message.rootMessageId ||
+      message.parentMessageId ||
+      !input.feedbackCandidateGroups?.has(message.chatId))
   ) {
     return null;
   }

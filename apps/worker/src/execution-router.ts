@@ -9,8 +9,11 @@ import {
   resolveStoredExecution,
   type StoredExecutionPolicy,
 } from '@deepauto/contracts';
-import type { ExecutionBinding } from '@deepauto/db';
-import type { GitHubActionsExecutor } from '@deepauto/runner-manager';
+import { type ExecutionBinding, matchesDevelopmentTarget } from '@deepauto/db';
+import type {
+  ExecutorExecutionState,
+  GitHubActionsExecutor,
+} from '@deepauto/runner-manager';
 
 export type ExecutionAdapter = Pick<
   GitHubActionsExecutor,
@@ -32,6 +35,9 @@ export type ExecutionRouter = {
   forQueuedJob(plan: Extract<ExecutionPlan, { ok: true }>): Route;
   forBoundExecution(binding: ExecutionBinding): Route | null;
   forControl(binding: ExecutionBinding): Route | null;
+  forFeedbackRun(
+    binding: ExecutionBinding,
+  ): (() => Promise<ExecutorExecutionState>) | null;
 };
 
 export function isGitHubCodeAnchor(
@@ -50,29 +56,52 @@ function noStoredPolicy(binding: StoredExecutionPolicy) {
   );
 }
 
-function boundProfile(binding: ExecutionBinding): ExecutionProfile | null {
+function boundProfile(
+  binding: ExecutionBinding,
+  purpose: 'active' | 'feedback',
+): ExecutionProfile | null {
   const { attempt, externalRunId, externalRunAttempt } = binding;
   const { job } = attempt;
   const { invocation, repositoryAnalysis, planConfirmation } = job;
   const { source, larkMessage, repositoryId } = invocation;
+  const historical = purpose === 'feedback' && binding.status !== 'RUNNING';
+  if (historical) {
+    // 先前失败的尝试可能已有后继，不能拿后继的状态或轮次覆盖原运行。
+    const terminal = binding.status === 'TIMED_OUT' ? 'FAILED' : binding.status;
+    if (
+      attempt.status !== terminal ||
+      attempt.number > job.currentAttemptNumber ||
+      (attempt.number < job.currentAttemptNumber && terminal !== 'FAILED') ||
+      (attempt.number === job.currentAttemptNumber &&
+        job.status !== terminal &&
+        !(terminal === 'FAILED' && job.status === 'QUEUED'))
+    )
+      return null;
+  } else if (
+    binding.status !== 'RUNNING' ||
+    attempt.status !== 'RUNNING' ||
+    job.status !== 'RUNNING' ||
+    job.cancelledAt !== null ||
+    attempt.number !== job.currentAttemptNumber
+  )
+    return null;
   if (
     !binding.id ||
     !externalRunId ||
     externalRunId <= 0n ||
     externalRunId > BigInt(Number.MAX_SAFE_INTEGER) ||
-    binding.status !== 'RUNNING' ||
-    attempt.status !== 'RUNNING' ||
-    job.status !== 'RUNNING' ||
-    job.cancelledAt !== null ||
     binding.attemptId !== attempt.id ||
     attempt.jobId !== job.id ||
     attempt.number < 1 ||
-    attempt.number !== job.currentAttemptNumber ||
     invocation.id !== job.invocationId ||
     !invocation.workspaceId ||
     !invocation.actorId ||
     !repositoryId ||
-    invocation.githubAutomationRequest ||
+    (invocation.githubAutomationRequest &&
+      (source !== 'FEISHU' ||
+        larkMessage?.kind !== 'GITHUB_AUTOMATION' ||
+        binding.capabilityId !== defaultExecutionCapabilityId ||
+        purpose === 'feedback')) ||
     !job.conversationKey ||
     job.conversationKey !== invocation.conversationKey
   )
@@ -141,7 +170,9 @@ function boundProfile(binding: ExecutionBinding): ExecutionProfile | null {
       if (comment)
         return comment.workspaceId === invocation.workspaceId &&
           comment.repositoryId === repositoryId &&
-          comment.state === 'WAITING_PR' &&
+          (comment.state === 'WAITING_PR' ||
+            (historical &&
+              ['COMPLETED', 'FAILED', 'UNKNOWN'].includes(comment.state))) &&
           comment.authorizationId &&
           comment.confirmationId &&
           planConfirmation?.confirmationInvocationId ===
@@ -149,6 +180,19 @@ function boundProfile(binding: ExecutionBinding): ExecutionProfile | null {
           planConfirmation.actorId === invocation.actorId
           ? profile
           : null;
+      if (larkMessage?.kind === 'GITHUB_AUTOMATION') {
+        const request = invocation.githubAutomationRequest;
+        return !planConfirmation &&
+          larkMessage.chatType === 'GROUP' &&
+          request &&
+          matchesDevelopmentTarget(request, {
+            ...invocation,
+            invocationId: invocation.id,
+            messageId: larkMessage.id,
+          })
+          ? profile
+          : null;
+      }
       if (larkMessage?.kind === 'CHAT' && !planConfirmation) return profile;
       return larkMessage?.kind === 'PLAN_EXECUTION' &&
         planConfirmation?.confirmationInvocationId === invocation.id &&
@@ -200,8 +244,11 @@ export function createExecutionRouter(
   if (directory.size !== executionProfiles.length)
     throw new Error('INVALID_EXECUTION_DIRECTORY');
 
-  const forBoundExecution = (binding: ExecutionBinding) => {
-    const profile = boundProfile(binding);
+  const resolve = (
+    binding: ExecutionBinding,
+    purpose: 'active' | 'feedback',
+  ) => {
+    const profile = boundProfile(binding, purpose);
     const route = profile && directory.get(profile.id);
     const repositoryId = binding.attempt.job.invocation.repositoryId;
     return route &&
@@ -210,6 +257,8 @@ export function createExecutionRouter(
       ? route
       : null;
   };
+  const forBoundExecution = (binding: ExecutionBinding) =>
+    resolve(binding, 'active');
 
   return Object.freeze({
     forQueuedJob(plan: Extract<ExecutionPlan, { ok: true }>) {
@@ -220,5 +269,27 @@ export function createExecutionRouter(
     },
     forBoundExecution,
     forControl: forBoundExecution,
+    forFeedbackRun(binding: ExecutionBinding) {
+      const route = resolve(binding, 'feedback');
+      const { id: executionId, externalRunId, externalRunAttempt } = binding;
+      if (
+        !route ||
+        !externalRunId ||
+        !externalRunAttempt ||
+        !['code', 'REPOSITORY_ANALYSIS'].includes(route.profile.identity)
+      )
+        return null;
+      // 调查只拿到已经绑定的查询，不能向它注入另一个运行编号或执行控制操作。
+      return async () => {
+        const result = await route.executor.getStatus({
+          executionId,
+          externalRunId,
+          externalRunAttempt,
+        });
+        if (result.externalRunId !== externalRunId)
+          throw new Error('Feedback run identity mismatch');
+        return result.state;
+      };
+    },
   });
 }

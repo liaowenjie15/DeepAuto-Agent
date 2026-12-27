@@ -5,7 +5,10 @@ import {
   type PlanBase,
   preparePlanExecution,
 } from './conversation-plan';
-import { cancelConversationExecutionTarget } from './execution-user-control';
+import {
+  cancelConversationExecutionTarget,
+  managedLarkTasks,
+} from './execution-user-control';
 import type { Prisma, PrismaClient } from './generated/prisma/client';
 import { parseLarkTaskControlCommand } from './lark-task-control-command';
 import type { LarkTokenCipher } from './lark-token-cipher';
@@ -333,8 +336,8 @@ export async function processLarkTaskControl(
         where: { id: messageId },
         include: { invocation: true, taskControl: true },
       });
+      if (!message.taskControl || message.taskControl.finishedAt) return;
       const { invocation, taskControl: request } = message;
-      if (!request || request.finishedAt) return;
       // Lock the current identity while authorizing and applying the command.
       // It also serializes per-member rate accounting across worker processes.
       const members = await tx.$queryRaw<Array<{ role: string }>>`
@@ -364,7 +367,7 @@ export async function processLarkTaskControl(
         queued = false,
       ) {
         await tx.taskControlRequest.update({
-          where: { id: request!.id },
+          where: { id: request.id },
           data: {
             outcome,
             finishedAt: now,
@@ -386,8 +389,8 @@ export async function processLarkTaskControl(
             actorId: invocation.actorId,
             action: 'lark.task_control',
             metadata: {
-              action: request!.action,
-              scope: request!.scope,
+              action: request.action,
+              scope: request.scope,
               outcome,
             },
           },
@@ -504,16 +507,7 @@ export async function processLarkTaskControl(
         appId: configuration.appId,
         tenantKey: configuration.tenantKey,
         chatId: message.chatId,
-        kind: {
-          in: [
-            'CHAT',
-            'CONVERSATION',
-            'PLAN_EXECUTION',
-            'REPOSITORY_ANALYSIS',
-            'ATTACHMENT',
-            'ARTIFACT_CONTROL',
-          ],
-        },
+        ...managedLarkTasks,
         invocation: {
           source: 'FEISHU',
           workspaceId: configuration.workspaceId,
@@ -599,7 +593,8 @@ export async function processLarkTaskControl(
           select: taskSelect,
         });
       }
-      if (!tasks.length) {
+      const [target] = tasks;
+      if (!target) {
         await finish(
           'not_found',
           command.publicTaskId
@@ -619,7 +614,6 @@ export async function processLarkTaskControl(
         );
         return;
       }
-      const target = tasks[0]!;
       if (command.action === 'task') {
         let text = taskLine(target, now);
         const repositoryId = target.invocation.repositoryId;

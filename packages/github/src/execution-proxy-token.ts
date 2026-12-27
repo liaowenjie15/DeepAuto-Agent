@@ -1,3 +1,4 @@
+import { codexFeishuGenerationSchema } from '@deepauto/contracts';
 import { jwtVerify, SignJWT } from 'jose';
 import { z } from 'zod';
 
@@ -13,21 +14,29 @@ const officeRunSchema = boundRunSchema.extend({
   attemptId: z.string().min(1).max(128),
 });
 
+// 旧问答凭证没有生成轮次。新版必须同时绑定 Attempt 和生成轮次。
+const feishuRunSchema = z.union([
+  boundRunSchema.strict(),
+  officeRunSchema.extend({ generation: codexFeishuGenerationSchema }).strict(),
+]);
+
 const issueInputSchema = z.object({
   executionId: z.string().trim().min(1),
   expiresAt: z.date(),
   secret: z.string().min(32),
   now: z.date().optional(),
   smokeRun: boundRunSchema.optional(),
-  feishuRun: boundRunSchema.optional(),
+  feishuRun: feishuRunSchema.optional(),
   officeRun: officeRunSchema.optional(),
+  codeRun: officeRunSchema.optional(),
 });
 
 const claimsSchema = z.object({
   execution_id: z.string().trim().min(1),
   smoke_run: boundRunSchema.optional(),
-  feishu_run: boundRunSchema.optional(),
+  feishu_run: feishuRunSchema.optional(),
   office_run: officeRunSchema.optional(),
+  code_run: officeRunSchema.optional(),
 });
 
 export type ExecutionProxyTokenClaims = z.infer<typeof claimsSchema>;
@@ -42,13 +51,18 @@ export async function issueExecutionProxyToken(input: {
   secret: string;
   now?: Date;
   smokeRun?: z.input<typeof boundRunSchema>;
-  feishuRun?: z.input<typeof boundRunSchema>;
+  feishuRun?: z.input<typeof feishuRunSchema>;
   officeRun?: z.input<typeof officeRunSchema>;
+  codeRun?: z.input<typeof officeRunSchema>;
 }): Promise<string> {
   const parsed = issueInputSchema.parse(input);
   if (
-    [parsed.smokeRun, parsed.feishuRun, parsed.officeRun].filter(Boolean)
-      .length > 1
+    [
+      parsed.smokeRun,
+      parsed.feishuRun,
+      parsed.officeRun,
+      parsed.codeRun,
+    ].filter(Boolean).length > 1
   )
     throw new Error('Execution proxy token has multiple workflow bindings');
   const now = parsed.now ?? new Date();
@@ -61,6 +75,7 @@ export async function issueExecutionProxyToken(input: {
     ...(parsed.smokeRun ? { smoke_run: parsed.smokeRun } : {}),
     ...(parsed.feishuRun ? { feishu_run: parsed.feishuRun } : {}),
     ...(parsed.officeRun ? { office_run: parsed.officeRun } : {}),
+    ...(parsed.codeRun ? { code_run: parsed.codeRun } : {}),
   })
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setIssuer(issuer)
@@ -86,8 +101,12 @@ export async function verifyExecutionProxyToken(
   const claims = claimsSchema.parse(payload);
   if (
     payload.sub !== claims.execution_id ||
-    [claims.smoke_run, claims.feishu_run, claims.office_run].filter(Boolean)
-      .length > 1
+    [
+      claims.smoke_run,
+      claims.feishu_run,
+      claims.office_run,
+      claims.code_run,
+    ].filter(Boolean).length > 1
   ) {
     throw new Error('Execution proxy token subject does not match execution');
   }

@@ -40,7 +40,19 @@ async function read(path) {
   return response.json();
 }
 
-if (mode === 'prepare' && target && !bootstrap.commentDelivery) fail();
+if (
+  mode === 'prepare' &&
+  target &&
+  !bootstrap.commentDelivery &&
+  bootstrap.codeSupplementVersion !== 1
+)
+  fail();
+if (
+  mode === 'prepare' &&
+  bootstrap.commentDelivery &&
+  bootstrap.codeSupplementVersion
+)
+  fail();
 if (mode === 'authorize') {
   const authorization = JSON.parse(
     readFileSync(join(state, 'comment-delivery.json'), 'utf8'),

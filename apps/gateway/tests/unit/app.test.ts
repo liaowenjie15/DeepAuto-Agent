@@ -9,6 +9,8 @@ import {
   type SmokeProxyResponse,
 } from '../../src/app';
 
+import { injectCodeBatches } from '../../src/code-task-routes';
+
 const rawBody = JSON.stringify({ action: 'created' });
 const signature = `sha256=${createHmac('sha256', 'secret')
   .update(rawBody)
@@ -642,6 +644,9 @@ function questionFixture(profile: 'smoke' | 'feishu') {
         callbacks++;
         return { accepted: true };
       },
+      async prepareLarkCodexQuestion() {
+        return { kind: 'legacy' };
+      },
     },
   };
   const token = (run = boundRun) =>
@@ -678,6 +683,136 @@ function questionFixture(profile: 'smoke' | 'feishu') {
 }
 
 const safeProxyErrorBody = '{"error":"Codex upstream is unavailable"}';
+
+test('飞书问答只在工作流声明支持且试点已启用时协商补充，身份范围取自服务端', async () => {
+  const pilot = { memberId: 'owner', groupChatId: 'group' };
+  for (const [enabled, version] of [
+    [true, 1],
+    [true, undefined],
+    [false, 1],
+    [true, 2],
+  ] as const) {
+    const fixture = questionFixture('feishu');
+    const { codexFeishu, executionService } = fixture.configuration;
+    if (!codexFeishu || !executionService) throw new Error('缺少合成配置');
+    if (enabled) codexFeishu.supplementPilot = pilot;
+    const calls: unknown[] = [];
+    executionService.consumeExecutionBootstrapCapability = async (...args) => {
+      calls.push(args[7]);
+      return true;
+    };
+    const app = createGatewayApp(fixture.configuration);
+    const response = await app.request(
+      '/github/actions/executions/synthetic/bootstrap',
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer synthetic' },
+        body: JSON.stringify({
+          capability: 'x'.repeat(43),
+          supplementVersion: version,
+          supplementPilot: { memberId: 'other', groupChatId: 'other' },
+        }),
+      },
+    );
+    if (version === 2) {
+      expect(response.status).toBe(400);
+      expect(calls).toHaveLength(0);
+      continue;
+    }
+    const negotiated = enabled && version === 1;
+    expect(response.status).toBe(200);
+    expect(calls).toEqual([negotiated ? pilot : undefined]);
+    expect(await response.json()).toEqual({
+      executionId: 'synthetic',
+      attemptId: 'attempt',
+      instruction: codexSmokeInstruction('synthetic-1'),
+      ...(negotiated && { supplementVersion: 1 }),
+    });
+  }
+});
+
+test('飞书新会话只向上游交付受信输入，拒绝错轮凭证、错误尝试和伪造补充', async () => {
+  const fixture = questionFixture('feishu');
+  const { codexFeishu, executionService } = fixture.configuration;
+  if (!codexFeishu || !executionService) throw new Error('缺少合成配置');
+  const pilot = { memberId: 'owner', groupChatId: 'group' };
+  codexFeishu.supplementPilot = pilot;
+  let next = 1;
+  const supplements = ['按步骤说明', '补充边界情况'];
+  fixture.change({ instruction: '合成原问题' });
+  executionService.prepareLarkCodexQuestion = async (_db, request) => {
+    expect(request).toMatchObject({
+      executionId: 'synthetic',
+      attemptId: 'attempt',
+      pilot,
+      run: { externalRunId: 73n, externalRunAttempt: 1 },
+    });
+    if (request.action === 'session') return { kind: 'session', generation: 1 };
+    if (request.action === 'after-first')
+      return { kind: 'session', generation: 2 };
+    if (request.generation !== next) return null;
+    expect(request.fitsInput(supplements)).toBe(true);
+    expect(request.fitsInput(['字'.repeat(400_000)])).toBe(false);
+    return { kind: 'generate', supplements: supplements.slice(0, next++) };
+  };
+  const app = createGatewayApp(fixture.configuration);
+  const session = (body?: object) =>
+    app.request('/github/actions/executions/synthetic/codex/session', {
+      method: 'POST',
+      headers: { authorization: 'Bearer synthetic' },
+      body: body && JSON.stringify(body),
+    });
+  const model = (access: string) =>
+    app.request('/codex/proxy/v1/responses', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${access}` },
+      body: JSON.stringify({
+        input: '伪造补充',
+        generation: 2,
+        tools: [{}],
+        store: true,
+      }),
+    });
+  const afterFirst = { attemptId: 'attempt', completedGeneration: 1 };
+  for (const invalid of [
+    { ...afterFirst, attemptId: 'other' },
+    { ...afterFirst, supplements },
+    { generation: 2 },
+  ])
+    expect((await session(invalid)).status).toBe(400);
+  expect((await model(await fixture.token())).status).toBe(403);
+  for (const generation of [1, 2]) {
+    const response = await session(generation === 1 ? undefined : afterFirst);
+    expect(response.status).toBe(200);
+    const value: unknown = await response.json();
+    expect(value).toMatchObject({ generation });
+    expect(JSON.stringify(value)).not.toContain(supplements[0]);
+    if (
+      !value ||
+      typeof value !== 'object' ||
+      !('accessToken' in value) ||
+      typeof value.accessToken !== 'string'
+    )
+      throw new Error('缺少合成会话');
+    expect((await model(value.accessToken)).status).toBe(200);
+    expect((await model(value.accessToken)).status).toBe(403);
+    expect(JSON.parse(String(fixture.calls.at(-1)?.body))).toEqual({
+      model: 'fixture-model',
+      store: false,
+      tools: [],
+      stream: false,
+      input: ['合成原问题', ...supplements.slice(0, generation)].map(
+        (text) => ({
+          role: 'user',
+          content: [{ type: 'input_text', text }],
+        }),
+      ),
+    });
+    fixture.change({ upstream: Response.json({ id: 'next' }) });
+  }
+  expect(fixture.calls).toHaveLength(2);
+  expect(fixture.events).toHaveLength(0);
+});
 
 for (const profile of ['smoke', 'feishu'] as const) {
   test(`D05 ${profile} rechecks expiration and active execution after bounded body reading`, async () => {
@@ -1086,4 +1221,39 @@ test('P2-E01/E02: matching audience alone cannot authorize a different workflow'
   expect(fixture.counts()).toEqual({ consumes: 0, callbacks: 0 });
   expect(fixture.checks).toHaveLength(0);
   expect(fixture.calls).toHaveLength(0);
+});
+
+test('工具和收尾标记只会替换为本次执行的用户数据，拒绝错批和重复标记', () => {
+  const marker = 'DEEPAUTO_CODE_BATCH_' + 'a'.repeat(64);
+  const next = 'DEEPAUTO_CODE_BATCH_' + 'b'.repeat(64);
+  const batches = [
+    { marker, supplements: ['合成文字'] },
+    { marker: next, supplements: ['第二批'] },
+  ];
+  const message = (role: string, text: string) => ({
+    type: 'message',
+    role,
+    content: [{ type: 'input_text', text }],
+  });
+  const post = message('developer', marker);
+  const stop = message(
+    'user',
+    '<hook_prompt hook_run_id="stop:1:/synthetic/config.toml">' +
+      next +
+      '</hook_prompt>',
+  );
+  expect(injectCodeBatches([post, stop], batches)).toEqual({
+    latest: true,
+    messages: batches.map(({ supplements }) =>
+      message('user', JSON.stringify({ supplements })),
+    ),
+  });
+  expect(injectCodeBatches([post], batches)?.latest).toBe(false);
+  expect(injectCodeBatches([post], [])).toBeNull();
+  expect(injectCodeBatches([post, post], batches)).toBeNull();
+  expect(injectCodeBatches([stop, post], batches)).toBeNull();
+  expect(injectCodeBatches([stop], batches)?.latest).toBe(true);
+  expect(injectCodeBatches([message('user', marker)], batches)?.latest).toBe(
+    false,
+  );
 });

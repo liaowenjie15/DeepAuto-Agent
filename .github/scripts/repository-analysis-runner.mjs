@@ -56,11 +56,13 @@ function parseTree(bytes) {
   });
 }
 let request; let checkpoint; let budgetExhausted = false;
+let generation; let callbackStarted = false; let secondStarted = false;
 let inventory = new Map(); let reasons = [];
 const progress = (attemptId, phase, sequence) => post('progress', { schemaVersion: 1, attemptId, phase, sequence }).catch(() => undefined);
 try {
   const bootstrap = JSON.parse(await readFile(join(process.env.RUNNER_TEMP, 'deepauto-analysis-bootstrap.json'), 'utf8'));
   request = bootstrap.request; checkpoint = bootstrap.checkpoint;
+  const supportsSupplements = bootstrap.supplementVersion === 1;
   await progress(bootstrap.attemptId, 'EXECUTING', 1);
   if (request.repository !== repository || !/^[a-f0-9]{40}$/.test(request.commit) || request.ref !== 'main') throw new Error('Analysis target mismatch');
   const budget = request.budget;
@@ -95,6 +97,13 @@ try {
     [/上下文|对话|确认/, ['conversation', 'plan']], [/回调/, ['callback', 'execution-service']],
   ]) if (pattern.test(request.question)) terms.push(...aliases);
 
+  if (supportsSupplements) {
+    const selection = await post('supplements', { action: 'selection' });
+    if (selection.kind !== 'selection' || !Array.isArray(selection.terms) ||
+        selection.terms.length > 64 || selection.terms.some(term => typeof term !== 'string' || !/^[a-z][a-z0-9_-]{2,63}$/.test(term)))
+      throw new Error('Analysis selection unavailable');
+    terms.push(...selection.terms);
+  }
   entries = entries.sort((a, b) => {
     const score = item => terms.reduce((sum, term) => sum + (item.path.toLowerCase().includes(term.toLowerCase()) ? 4 : 0), /^(apps|packages)\//.test(item.path) ? 2 : item.path === 'README.md' ? 1 : 0);
     return score(b) - score(a) || a.path.localeCompare(b.path);
@@ -125,61 +134,101 @@ try {
   await progress(bootstrap.attemptId, 'CHECKING', 2);
   let result = { status: 'incomplete', safeSummary: checkpoint?.safeSummary ?? '当前受控材料不足以完成分析，请缩小问题范围后继续。', evidence: checkpoint?.evidence ?? [], uncoveredReasons: reasons };
   if (source.length && Date.now() < deadline - 15_000) {
-    const modelSession = await post('codex/session', {});
     const bridge = join(root, 'bridge'); await mkdir(bridge); await chmod(bridge, 0o755);
-    server = http.createServer(async (incoming, outgoing) => {
-      try {
-        if (incoming.method !== 'POST' || incoming.url !== '/v1/responses') { outgoing.writeHead(404).end(); return; }
-        let body = ''; for await (const chunk of incoming) { body += chunk.toString('utf8'); if (Buffer.byteLength(body) > 300_000) throw new Error('budget'); }
-        const parsed = JSON.parse(body);
-        // Model has no tools. Reject rather than silently execute an unexpected tool profile.
-        if (parsed.tools?.length) { outgoing.writeHead(403).end(); return; }
-        parsed.max_output_tokens = Math.min(2000, budget.maxOutputTokens - usage.outputTokens);
-        const response = await fetch(`${gateway}/codex/analysis-proxy/v1/responses`, { method: 'POST',
-          redirect: 'error', headers: { authorization: `Bearer ${modelSession.accessToken}`, 'content-type': 'application/json' },
-          body: JSON.stringify(parsed), signal: AbortSignal.timeout(Math.min(120_000, Math.max(1, deadline - Date.now()))) });
-        if (response.status === 429) budgetExhausted = true;
-        usage.inputTokens += Number(response.headers.get('x-deepauto-input-reserved') ?? 0);
-        usage.outputTokens += Number(response.headers.get('x-deepauto-output-reserved') ?? 0);
-        outgoing.writeHead(response.status, { 'content-type': response.headers.get('content-type') ?? 'application/json' });
-        if (response.body) for await (const chunk of response.body) outgoing.write(chunk);
-        outgoing.end();
-      } catch { if (!outgoing.headersSent) outgoing.writeHead(502); outgoing.end(); }
-    });
-    await new Promise(done => server.listen(join(bridge, 'proxy.sock'), done)); await chmod(join(bridge, 'proxy.sock'), 0o666);
     const instructions = await readFile('.github/prompts/repository-analysis-v1.md', 'utf8');
+    // 固定本次已登记的材料。补充正文只经 Gateway 合并，不写入工作流参数、文件或日志。
     const prompt = `${instructions}\n${JSON.stringify({ question: request.question, fixedCommit: request.commit, checkpoint, source })}`;
-    container = `deepauto-analysis-${executionId}`;
-    let output; try { output = await run('docker', ['run', '--rm', '--name', container, '--network', 'none', '--read-only',
-      '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit', '128', '--memory', '1g', '--cpus', '2',
-      '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m,mode=1777', '--mount', `type=bind,src=${bridge},dst=/bridge,readonly`,
-      '-i', 'deepauto-analysis-model:local'], { input: prompt, limit: 100_000, timeout: Math.max(1, deadline - Date.now()) }); } catch (error) {
-      if (!budgetExhausted && Date.now() < deadline) throw error;
-      budgetExhausted = true;
-    }
-    if (output) {
-    result = JSON.parse(output.toString('utf8'));
-    if (!['completed', 'incomplete', 'failed'].includes(result.status) || typeof result.safeSummary !== 'string' ||
-      !Array.isArray(result.evidence) || !Array.isArray(result.uncoveredReasons) || sensitive(JSON.stringify(result)) ||
-      result.evidence.some(item => !(checkpoint?.evidence ?? []).some(previous => JSON.stringify(previous) === JSON.stringify(item)) && (!inventory.has(item.path) || !Number.isInteger(item.startLine) ||
-        !Number.isInteger(item.endLine) || item.startLine < 1 || item.endLine < item.startLine || item.endLine > inventory.get(item.path)))) throw new Error('Analysis evidence invalid');
-    if (result.status === 'completed' && result.evidence.length === 0) throw new Error('Analysis evidence missing');
-    result.uncoveredReasons.push(...reasons);
+    const generate = async round => {
+      const modelSession = await post('codex/session', {});
+      if (supportsSupplements && modelSession.generation !== round) throw new Error('Analysis generation mismatch');
+      let decision;
+      server = http.createServer(async (incoming, outgoing) => {
+        try {
+          if (incoming.method !== 'POST' || incoming.url !== '/v1/responses') { outgoing.writeHead(404).end(); return; }
+          let body = ''; for await (const chunk of incoming) { body += chunk.toString('utf8'); if (Buffer.byteLength(body) > 300_000) throw new Error('budget'); }
+          const parsed = JSON.parse(body);
+          if (parsed.tools?.length) { outgoing.writeHead(403).end(); return; }
+          parsed.max_output_tokens = Math.min(2000, budget.maxOutputTokens - usage.outputTokens);
+          const response = await fetch(`${gateway}/codex/analysis-proxy/v1/responses`, { method: 'POST',
+            redirect: 'error', headers: { authorization: `Bearer ${modelSession.accessToken}`, 'content-type': 'application/json' },
+            body: JSON.stringify(parsed), signal: AbortSignal.timeout(Math.min(120_000, Math.max(1, deadline - Date.now()))) });
+          const reason = response.headers.get('x-deepauto-analysis-decision');
+          if (response.status === 429 && (reason === 'model-budget' || !supportsSupplements)) decision = 'budget';
+          if (response.status === 409 && round === 2 && reason === 'no-additions') decision = 'final';
+          usage.inputTokens += Number(response.headers.get('x-deepauto-input-reserved') ?? 0);
+          usage.outputTokens += Number(response.headers.get('x-deepauto-output-reserved') ?? 0);
+          outgoing.writeHead(response.status, { 'content-type': response.headers.get('content-type') ?? 'application/json' });
+          if (response.body) for await (const chunk of response.body) outgoing.write(chunk);
+          outgoing.end();
+        } catch { if (!outgoing.headersSent) outgoing.writeHead(502); outgoing.end(); }
+      });
+      const socket = join(bridge, 'proxy.sock');
+      await new Promise((done, reject) => server.once('error', reject).listen(socket, done));
+      await chmod(socket, 0o666);
+      container = `deepauto-analysis-${executionId}`;
+      let output;
+      try {
+        output = await run('docker', ['run', '--rm', '--name', container, '--network', 'none', '--read-only',
+          '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit', '128', '--memory', '1g', '--cpus', '2',
+          '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m,mode=1777', '--mount', `type=bind,src=${bridge},dst=/bridge,readonly`,
+          '-i', 'deepauto-analysis-model:local'], { input: prompt, limit: 100_000, timeout: Math.max(1, deadline - Date.now()) });
+      } catch (error) {
+        // 仅接受网关明确的调用前决定。上游失败、超时和缺少响应都不能回退成第一版。
+        if (decision && Date.now() < deadline) return { decision };
+        throw error;
+      } finally {
+        await new Promise(done => server.close(done));
+        server = undefined;
+      }
+      if (decision) throw new Error('Analysis result contradicts proxy decision');
+      const parsed = JSON.parse(output.toString('utf8'));
+      const { status, safeSummary, evidence, uncoveredReasons } = parsed;
+      const valid = (text, max) => typeof text === 'string' && text.trim().length > 0 && text.length <= max;
+      if (!['completed', 'incomplete', 'failed'].includes(status) || !valid(safeSummary, 4000) ||
+          !Array.isArray(evidence) || evidence.length > 100 || !Array.isArray(uncoveredReasons) ||
+          uncoveredReasons.length > 50 || uncoveredReasons.some(reason => !valid(reason, 1000)) ||
+          sensitive(JSON.stringify(parsed)) ||
+          evidence.some(item => !valid(item.reason, 1000) || (!(checkpoint?.evidence ?? []).some(previous => JSON.stringify(previous) === JSON.stringify(item)) &&
+            (!inventory.has(item.path) || !Number.isInteger(item.startLine) || !Number.isInteger(item.endLine) ||
+             item.startLine < 1 || item.endLine < item.startLine || item.endLine > inventory.get(item.path)))) ||
+          (status === 'completed' && !evidence.length) || (status === 'incomplete' && !uncoveredReasons.length))
+        throw new Error('Analysis evidence invalid');
+      return { report: { status, safeSummary, evidence, uncoveredReasons: [...uncoveredReasons, ...reasons] } };
+    };
+    const first = await generate(1);
+    if (first.decision === 'budget') budgetExhausted = true;
+    else {
+      result = first.report;
+      if (supportsSupplements && result.status !== 'failed') {
+        const next = await post('supplements', { action: 'after-first' });
+        if (next.kind !== 'final' && next.kind !== 'second') throw new Error('Invalid analysis decision');
+        generation = 1;
+        if (next.kind === 'second') {
+          secondStarted = true;
+          const second = await generate(2);
+          if (second.report) {
+            result = second.report;
+            generation = result.status === 'failed' ? undefined : 2;
+          } else if (second.decision !== 'budget' && second.decision !== 'final') throw new Error('Analysis generation unavailable');
+        }
+      }
     }
   }
-  if (budgetExhausted) { result.status = 'incomplete'; result.uncoveredReasons.push('本段预算已到收尾阈值；未检查文件将在明确续接后继续。'); }
+  if (budgetExhausted && result.status !== 'failed') { result.status = 'incomplete'; result.uncoveredReasons.push('本段预算已到收尾阈值；未检查文件将在明确续接后继续。'); }
   result.uncoveredReasons = [...new Set(result.uncoveredReasons)].slice(0, 50);
   await progress(bootstrap.attemptId, 'DELIVERING', 3);
   const reportText = [`# Repository analysis`, `Commit: ${request.commit}`, `Status: ${result.status}`, result.safeSummary,
     ...result.evidence.map(item => `${item.path}:${item.startLine}-${item.endLine} ${item.reason}`), ...result.uncoveredReasons].join('\n\n');
   // Artifact upload is independent of the analysis result. Never retry the
   // model/callback because an optional file registration was unavailable.
-  await uploadTaskReport(Buffer.from(reportText, 'utf8'), { executionId, gateway }).catch(() => undefined);
-  await post('callback', { ...result, version: 'repository-analysis-result.v1', repository,
+  if (!bootstrap.feedback && result.status !== 'failed')
+    await uploadTaskReport(Buffer.from(reportText, 'utf8'), { executionId, gateway }).catch(() => undefined);
+  callbackStarted = true;
+  await post('callback', { ...result, version: 'repository-analysis-result.v1', generation, repository,
     fixedCommit: request.commit, completedAt: new Date().toISOString(), inspectedScope: [...new Set([...(checkpoint?.inspectedScope ?? []), ...inventory.keys()])].slice(0,600), usedBudget: usage });
 } catch {
-  if (request?.commit) {
-    const timedOut = Number.isFinite(deadline) && Date.now() >= deadline;
+  if (request?.commit && !callbackStarted) {
+    const timedOut = !secondStarted && Number.isFinite(deadline) && Date.now() >= deadline;
     if (timedOut) await post('view', { files: [...inventory].map(([path, lines]) => ({ path, lines })), sourceBytes: usage.sourceBytes, toolCalls: usage.toolCalls, softLimitReached: true, visitedPathHashes: attempted }).catch(() => undefined);
     await post('callback', { version: 'repository-analysis-result.v1', status: timedOut ? 'incomplete' : 'failed',
       safeSummary: timedOut ? (checkpoint?.safeSummary ?? '本段达到时间上限，当前材料尚不足以形成可验证结论。') : '只读分析未能生成经过验证的报告。',

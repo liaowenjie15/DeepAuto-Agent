@@ -1,11 +1,14 @@
+import { createHash, randomBytes } from 'node:crypto';
 import {
   codexFeishuPilotTextSchema,
   codexFeishuRunAttempt,
   codexSmokeInstruction,
   codexSmokeReferenceFromSourceEvent,
   codexSmokeRepositoryId,
+  codexSmokeRunAttempt,
 } from '@deepauto/contracts';
 import {
+  type BootstrapScope,
   type ExecutionRunIdentity,
   executionWorkflowScope,
   type FeishuExecutionScope,
@@ -17,6 +20,11 @@ import {
   type Prisma,
   type PrismaClient,
 } from './generated/prisma/client';
+import {
+  developmentTargetSelect,
+  matchesDevelopmentTarget,
+} from './github-automation';
+import type { CodexSupplementPilot } from './lark-codex-supplement';
 import type { LarkTokenCipher } from './lark-token-cipher';
 
 export type ExecutionBootstrap = {
@@ -26,6 +34,7 @@ export type ExecutionBootstrap = {
   smokeReference?: string;
   planBase?: { ref: string; sha: string };
   commentDelivery?: true;
+  codeSupplementVersion?: 1;
   pullRequestTarget?: {
     number: number;
     headRef: string;
@@ -65,6 +74,195 @@ export async function canAccessFeishuExecution(
   return Boolean(member && repository);
 }
 
+export type ExecutionBootstrapCapability = {
+  value: string;
+  hash: string;
+};
+
+export function createExecutionBootstrapCapability(): ExecutionBootstrapCapability {
+  const value = randomBytes(32).toString('base64url');
+  return { value, hash: hashExecutionBootstrapCapability(value) };
+}
+
+export function hashExecutionBootstrapCapability(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+export async function consumeExecutionBootstrapCapability(
+  prisma: PrismaClient,
+  executionId: string,
+  capability: string,
+  externalRunId: bigint,
+  externalRunAttempt: number,
+  now = new Date(),
+  scope?: BootstrapScope,
+  supplementPilot?: CodexSupplementPilot,
+): Promise<boolean> {
+  const feishu = typeof scope === 'object' && 'feishu' in scope;
+  const smoke = typeof scope === 'object' && 'smokeWorkspaceId' in scope;
+  if (
+    (supplementPilot && (!feishu || scope.feishu.office)) ||
+    (smoke && externalRunAttempt !== codexSmokeRunAttempt) ||
+    (feishu && externalRunAttempt !== codexFeishuRunAttempt)
+  )
+    return false;
+  const capabilityHash = hashExecutionBootstrapCapability(capability);
+  const where = executionWorkflowScope(scope);
+  const activeClaim = {
+    status: 'RUNNING' as const,
+    callbackClaim: { usedAt: null, expiresAt: { gt: now } },
+    cancellationRequest: { is: null },
+    AND: [
+      where,
+      {
+        attempt: {
+          status: AttemptStatus.RUNNING,
+          job: { status: JobStatus.RUNNING, cancelledAt: null },
+        },
+      },
+    ],
+  };
+  return prisma.$transaction(async (transaction) => {
+    const unclaimed = {
+      id: executionId,
+      ...activeClaim,
+      ...(!scope || (typeof scope === 'object' && 'codeRepositoryId' in scope)
+        ? { capabilityId: 'repository.change-pr.v1' }
+        : {}),
+      externalRunId: null,
+      bootstrapCapabilityHash: capabilityHash,
+      bootstrapUsedAt: null,
+      bootstrapExpiresAt: { gt: now },
+    };
+    if (feishu) {
+      const candidate = await transaction.execution.findFirst({
+        where: unclaimed,
+        select: {
+          attempt: {
+            select: {
+              job: {
+                select: {
+                  invocation: {
+                    select: {
+                      actorId: true,
+                      larkMessage: {
+                        select: {
+                          senderOpenId: true,
+                          chatType: true,
+                          chatId: true,
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+      if (
+        !candidate ||
+        !(await canAccessFeishuExecution(
+          transaction,
+          scope.feishu,
+          candidate.attempt.job.invocation,
+        ))
+      )
+        return false;
+      const { actorId, larkMessage } = candidate.attempt.job.invocation;
+      if (
+        supplementPilot &&
+        (actorId !== supplementPilot.memberId ||
+          !larkMessage ||
+          (larkMessage.chatType === 'GROUP' &&
+            larkMessage.chatId !== supplementPilot.groupChatId))
+      )
+        return false;
+    }
+    // 协议只在首次绑定 Run 时协商。历史任务没有派发时核实的绑定版本，不能补开窗口。
+    const codeBaseSha =
+      typeof scope === 'object' && 'codeRepositoryId' in scope
+        ? scope.codeBaseSha
+        : undefined;
+    const code =
+      codeBaseSha &&
+      (await transaction.execution.findFirst({
+        where: {
+          ...unclaimed,
+          codeBindingId: { not: null },
+          codeBindingVersion: { gt: 0 },
+          codeSupplementPhase: null,
+        },
+        select: { id: true },
+      }));
+    const consumed = await transaction.execution.updateMany({
+      where: {
+        ...unclaimed,
+        ...(!code && {
+          NOT: {
+            attempt: {
+              job: {
+                invocation: {
+                  githubAutomationRequest: {
+                    is: { developmentBaseSha: { not: null } },
+                  },
+                },
+              },
+            },
+          },
+        }),
+      },
+      data: {
+        externalRunId,
+        externalRunAttempt,
+        ...(supplementPilot && { codexSupplementPhase: 'OPEN' }),
+        ...(code && { codeSupplementPhase: 'OPEN', codeBaseSha }),
+        bootstrapCapabilityHash: null,
+        bootstrapUsedAt: now,
+      },
+    });
+    if (consumed.count === 1) {
+      // 仅首次绑定能协商分析补充协议。同一运行重复领取不能重新开窗或升级旧协议。
+      if (
+        typeof scope === 'object' &&
+        'analysisRepositoryId' in scope &&
+        scope.analysisSupplements
+      ) {
+        const opened = await transaction.repositoryAnalysis.updateMany({
+          where: {
+            repositoryId: scope.analysisRepositoryId,
+            supplementPhase: null,
+            startedAt: null,
+            finishedAt: null,
+            job: {
+              capabilityId: 'repository.analyze.v1',
+              attempts: { some: { execution: { id: executionId } } },
+            },
+          },
+          data: { supplementPhase: 'OPEN' },
+        });
+        if (opened.count !== 1)
+          throw new Error('ANALYSIS_SUPPLEMENT_BINDING_CHANGED');
+      }
+      return true;
+    }
+    // 问答和已协商代码补充的引导仅限首次领取。其他历史协议允许原 Run 重新取件。
+    if (smoke || feishu) return false;
+
+    const execution = await transaction.execution.findFirst({
+      where: {
+        id: executionId,
+        ...activeClaim,
+        codeSupplementPhase: null,
+        externalRunId,
+        externalRunAttempt,
+      },
+      select: { id: true },
+    });
+    return execution !== null;
+  });
+}
+
 export async function getActiveExecutionBootstrap(
   prisma: PrismaClient,
   executionId: string,
@@ -98,6 +296,10 @@ export async function getActiveExecutionBootstrap(
     select: {
       id: true,
       attemptId: true,
+      codeSupplementPhase: true,
+      codeBaseSha: true,
+      codeBindingId: true,
+      codeBindingVersion: true,
       attempt: {
         select: {
           job: {
@@ -137,7 +339,20 @@ export async function getActiveExecutionBootstrap(
                   workspaceId: true,
                   sourceEventId: true,
                   actorId: true,
-                  larkMessage: { select: { senderOpenId: true } },
+                  larkMessage: {
+                    select: { id: true, kind: true, senderOpenId: true },
+                  },
+                  githubAutomationRequest: {
+                    select: {
+                      ...developmentTargetSelect,
+                      authorizationSnapshot: {
+                        select: {
+                          githubIdentityBindingId: true,
+                          bindingVersion: true,
+                        },
+                      },
+                    },
+                  },
                 },
               },
               planConfirmation: {
@@ -195,6 +410,43 @@ export async function getActiveExecutionBootstrap(
   }
   const doc = job.invocation.larkDocComment;
   let pullRequestTarget: ExecutionBootstrap['pullRequestTarget'];
+  const development = job.invocation.githubAutomationRequest;
+  const message = job.invocation.larkMessage;
+  if (development) {
+    if (
+      doc ||
+      job.planConfirmation ||
+      message?.kind !== 'GITHUB_AUTOMATION' ||
+      !execution.codeSupplementPhase ||
+      development.authorizationSnapshot.githubIdentityBindingId !==
+        execution.codeBindingId ||
+      development.authorizationSnapshot.bindingVersion !==
+        execution.codeBindingVersion ||
+      !matchesDevelopmentTarget(development, {
+        ...job.invocation,
+        invocationId: job.invocation.id,
+        messageId: message.id,
+      })
+    )
+      return null;
+    if (development.pullRequestNumber !== null) {
+      if (!development.headRef || !development.headSha) return null;
+      pullRequestTarget = {
+        number: development.pullRequestNumber,
+        headRef: development.headRef,
+        headSha: development.headSha,
+        repositoryId: development.repositoryId,
+      };
+    }
+  }
+  if (
+    execution.codeSupplementPhase &&
+    (doc ||
+      !execution.codeBaseSha ||
+      !message ||
+      (message.kind === 'GITHUB_AUTOMATION' && !development))
+  )
+    return null;
   if (doc) {
     const grant = doc.authorization;
     const confirmation = job.planConfirmation;
@@ -284,6 +536,10 @@ export async function getActiveExecutionBootstrap(
     executionId: execution.id,
     attemptId: execution.attemptId,
     ...(doc ? { commentDelivery: true as const } : {}),
+    ...(execution.codeSupplementPhase && { codeSupplementVersion: 1 as const }),
+    ...(development?.developmentBaseSha && {
+      planBase: { ref: 'main', sha: development.developmentBaseSha },
+    }),
     ...(pullRequestTarget ? { pullRequestTarget } : {}),
     instruction,
     ...(job.planConfirmation

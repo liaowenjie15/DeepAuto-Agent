@@ -9,6 +9,11 @@ import {
   lockGitHubCommentAuthority,
 } from './authorization';
 import type { Prisma } from './generated/prisma/client';
+import {
+  developmentTargetSelect,
+  matchesDevelopmentTarget,
+} from './github-automation';
+import { feedbackRepositoryAuthority } from './lark-feedback';
 
 // Shared by preflight and the re-read under the Job row lock. No instructions,
 // callback material, access tokens or provider responses are needed here.
@@ -33,7 +38,25 @@ const queuedExecutionSelect = {
       sourceEventId: true,
       repositoryId: true,
       anchor: true,
-      githubAutomationRequest: { select: { id: true } },
+      githubAutomationRequest: {
+        select: {
+          ...developmentTargetSelect,
+          authorizationSnapshot: {
+            select: {
+              source: true,
+              actorId: true,
+              workspaceId: true,
+              repository: true,
+              repositoryId: true,
+              githubIdentityBindingId: true,
+              bindingVersion: true,
+              githubUserId: true,
+              permission: true,
+              expiresAt: true,
+            },
+          },
+        },
+      },
       larkDocComment: {
         select: {
           workspaceId: true,
@@ -90,6 +113,7 @@ const queuedExecutionSelect = {
   repositoryAnalysis: {
     select: {
       id: true,
+      feedbackAuthorizationId: true,
       jobId: true,
       workspaceId: true,
       actorId: true,
@@ -167,7 +191,10 @@ type ExecutionAuthority = {
 // The same live facts must still authorize this Job when it is claimed.
 // A GitHub-originated Job never borrows a Feishu OAuth identity.
 export async function getQueuedExecutionAuthority(
-  db: Pick<Prisma.TransactionClient, 'workspaceMember' | 'workspaceRepository'>,
+  db: Pick<
+    Prisma.TransactionClient,
+    'workspaceMember' | 'workspaceRepository' | '$queryRaw'
+  >,
   job: QueuedExecutionJob,
 ): Promise<ExecutionAuthority | null> {
   const { workspaceId, repositoryId, source, actorId, larkMessage } =
@@ -180,6 +207,11 @@ export async function getQueuedExecutionAuthority(
     select: { id: true },
   });
   if (!repository) return null;
+  const analysis = job.repositoryAnalysis;
+  const feedback =
+    larkMessage?.contextSource === 'FEEDBACK' ||
+    analysis?.feedbackAuthorizationId != null;
+  if (feedback && source !== 'FEISHU') return null;
   if (source === 'INTERNAL') return { repository: repository.id };
   const code = job.capabilityId === defaultExecutionCapabilityId;
   const feishu = source === 'FEISHU';
@@ -211,6 +243,40 @@ export async function getQueuedExecutionAuthority(
     repository: repository.id,
     memberId: actorId,
   };
+  if (feedback) {
+    if (
+      !feishu ||
+      job.capabilityId !== 'repository.analyze.v1' ||
+      larkMessage?.kind !== 'REPOSITORY_ANALYSIS' ||
+      larkMessage.chatType !== 'GROUP' ||
+      larkMessage.contextSource !== 'FEEDBACK' ||
+      !analysis?.feedbackAuthorizationId ||
+      job.invocation.anchor !== 'MESSAGE' ||
+      analysis.actorId !== actorId ||
+      analysis.workspaceId !== workspaceId ||
+      analysis.repositoryId !== repositoryId ||
+      analysis.jobId !== job.id ||
+      analysis.appId !== larkMessage.appId ||
+      analysis.tenantKey !== larkMessage.tenantKey ||
+      analysis.senderOpenId !== larkMessage.senderOpenId ||
+      analysis.conversationKey !== job.conversationKey
+    )
+      return null;
+    const binding = await feedbackRepositoryAuthority(
+      db,
+      {
+        workspaceId,
+        actorId,
+        senderOpenId: larkMessage.senderOpenId,
+        messageId: larkMessage.id,
+        repositoryId,
+        repository: analysis.repository,
+        authorizationId: analysis.feedbackAuthorizationId,
+      },
+      'dispatch',
+    );
+    return binding ? { ...authority, ...binding } : null;
+  }
   if (!code) {
     const member = await db.workspaceMember.findFirst({
       where,
@@ -257,6 +323,38 @@ export async function getQueuedExecutionAuthority(
     binding.githubUserId !== member.githubUserId
   )
     return null;
+  const request = job.invocation.githubAutomationRequest;
+  if (request) {
+    const grant = request.authorizationSnapshot;
+    if (
+      !code ||
+      !feishu ||
+      !larkMessage ||
+      larkMessage.kind !== 'GITHUB_AUTOMATION' ||
+      larkMessage.chatType !== 'GROUP' ||
+      comment ||
+      job.planConfirmation ||
+      job.repositoryAnalysis ||
+      !matchesDevelopmentTarget(request, {
+        workspaceId,
+        actorId,
+        repositoryId,
+        invocationId: job.invocationId,
+        messageId: larkMessage.id,
+      }) ||
+      grant.source !== 'FEISHU_OAUTH' ||
+      grant.workspaceId !== workspaceId ||
+      grant.actorId !== actorId ||
+      grant.repository !== request.repository ||
+      grant.repositoryId !== repositoryId ||
+      grant.bindingVersion !== binding.version ||
+      grant.githubIdentityBindingId !== binding.id ||
+      grant.githubUserId !== binding.githubUserId ||
+      grant.expiresAt <= new Date() ||
+      !['WRITE', 'MAINTAIN', 'ADMIN'].includes(grant.permission)
+    )
+      return null;
+  } else if (larkMessage?.kind === 'GITHUB_AUTOMATION') return null;
   if (comment) {
     const grant = comment.authorization;
     if (

@@ -4,11 +4,77 @@ import {
   baseRequestTarget,
   deferredBaseWrite,
   isBaseDraftFollowup,
+  parseFeedbackBaseLink,
   parseLarkBaseFieldRequest,
   safeBaseModelData,
 } from '../../src/lark-base-request';
 
 const table = 'https://workspace.feishu.cn/base/base12345?table=tbl123456';
+const task = `${table}&record=rec123456`;
+const share = 'https://workspace.feishu.cn/record/share12345';
+
+test('反馈按记录去重，富文本重复链接和视图切换不重复定位', () => {
+  const target = {
+    appToken: 'base12345',
+    tableId: 'tbl123456',
+    recordId: 'rec123456',
+  };
+  expect(
+    parseFeedbackBaseLink(`查看（${task}），${task}&view=vew54321。`),
+  ).toMatchObject({ target });
+  expect(parseFeedbackBaseLink(`${share} ${share}?from=copy ${task}`)).toEqual({
+    target,
+    shareToken: 'share12345',
+  });
+  expect(parseFeedbackBaseLink(`${task} ${table}&record=rec987654`)).toBe(
+    'ambiguous',
+  );
+  expect(
+    parseFeedbackBaseLink(`${task} ${task.replace('tbl123456', 'tbl987654')}`),
+  ).toBe('ambiguous');
+  expect(
+    parseFeedbackBaseLink(`${task} ${task.replace('base12345', 'base98765')}`),
+  ).toBe('ambiguous');
+  expect(parseFeedbackBaseLink(`${share} ${share}2`)).toBe('ambiguous');
+  expect(
+    parseFeedbackBaseLink('https://github.com/base/tools/actions/runs/7'),
+  ).toBeUndefined();
+  expect(parseFeedbackBaseLink('多维表格导入失败')).toBeUndefined();
+  expect(
+    parseFeedbackBaseLink('https://example.test/record/123'),
+  ).toBeUndefined();
+  expect(
+    parseFeedbackBaseLink(`https://example.test/?next=${task}`),
+  ).toBeUndefined();
+  expect(
+    baseRequestTarget(`${task} ${table}&record=rec987654`).target?.tableId,
+  ).toBe('tbl123456');
+});
+
+test.each([
+  table,
+  `${table}&view=vew123456`,
+  'https://workspace.feishu.cn/base/base12345',
+  'https://workspace.feishu.cn/share/base/view/share12345',
+  'https://workspace.feishu.cn/record/',
+  `${share}?record=rec123456`,
+  `${task}&record=rec123456`,
+  `${task}&table=tbl987654`,
+  task.replace('rec123456', 'tbl123456'),
+  task.replace('tbl123456', 'rec123456'),
+  task.replace('https:', 'http:'),
+  task.replace('https://', ''),
+  task.replace('https:', 'ftp:'),
+  task.replace('workspace.feishu.cn', 'example.test'),
+  task.replace('workspace.', 'user@workspace.'),
+  task.replace('feishu.cn', 'feishu.cn.invalid'),
+  task.replace('feishu.cn', 'feishu.cn:9000'),
+  task.replace('/base/', '/base/../base/'),
+  task.replace('/base/', '/wiki/'),
+  `${task}#record=rec987654`,
+])('不把缺失、歧义或不可信的链接当作单条任务记录 %s', (value) => {
+  expect(parseFeedbackBaseLink(value)).toBe('invalid');
+});
 
 test.each([
   '给这张表新增三个文本字段',
