@@ -16,6 +16,10 @@ import {
 import type { ConversationScope } from './conversation-context';
 import type { Prisma, PrismaClient } from './generated/prisma/client';
 import { enqueueInvocationJob, invocationJobData } from './invocation-service';
+import {
+  authorizeLarkFeedback,
+  feedbackRepositoryAuthority,
+} from './lark-feedback';
 import type { LarkTokenCipher } from './lark-token-cipher';
 import { containsUnsafeAnalysisContent } from './repository-analysis-safety';
 
@@ -73,8 +77,13 @@ export async function authorizeAnalysisMessage(
   config: RepositoryAnalysisConfiguration,
   scope: ConversationScope,
   invocationId: string,
+  feedbackAuthorizationId?: string,
 ) {
-  if (!config.enabled) return null;
+  if (
+    !config.enabled ||
+    (feedbackAuthorizationId !== undefined && !feedbackAuthorizationId.trim())
+  )
+    return null;
   const member = await tx.workspaceMember.findFirst({
     where: {
       id: scope.actorId,
@@ -92,15 +101,18 @@ export async function authorizeAnalysisMessage(
       tenantKey: scope.tenantKey,
       senderOpenId: scope.senderOpenId,
       processingState: 'CLAIMED',
-      kind: {
-        in: [
-          'CHAT',
-          'CONVERSATION',
-          'REPOSITORY_ANALYSIS',
-          'ATTACHMENT',
-          'ARTIFACT_CONTROL',
-        ],
-      },
+      contextSource: feedbackAuthorizationId ? 'FEEDBACK' : { not: 'FEEDBACK' },
+      kind: feedbackAuthorizationId
+        ? 'FEEDBACK'
+        : {
+            in: [
+              'CHAT',
+              'CONVERSATION',
+              'REPOSITORY_ANALYSIS',
+              'ATTACHMENT',
+              'ARTIFACT_CONTROL',
+            ],
+          },
       invocation: {
         source: 'FEISHU',
         workspaceId: scope.workspaceId,
@@ -116,6 +128,26 @@ export async function authorizeAnalysisMessage(
       !config.allowedGroupChatIds.includes(message.chatId))
   )
     return null;
+  if (
+    feedbackAuthorizationId &&
+    (!(await authorizeLarkFeedback(
+      tx,
+      { ...scope, allowedGroupChatIds: config.allowedGroupChatIds },
+      message.id,
+    )) ||
+      !(await feedbackRepositoryAuthority(
+        tx,
+        {
+          ...scope,
+          repository: config.repository,
+          repositoryId: config.repositoryId,
+          messageId: message.id,
+          authorizationId: feedbackAuthorizationId,
+        },
+        'admit',
+      )))
+  )
+    return null;
   const repository = await tx.workspaceRepository.findFirst({
     where: {
       workspaceId: scope.workspaceId,
@@ -125,6 +157,8 @@ export async function authorizeAnalysisMessage(
     select: { id: true },
   });
   if (!repository) return null;
+  // 反馈仅在最终创建分析任务的事务中绑定仓库，额度不足时仍是原群消息调查。
+  if (feedbackAuthorizationId) return message;
   const bound = await tx.invocation.updateMany({
     where: {
       id: invocationId,
@@ -139,6 +173,16 @@ export async function authorizeAnalysisMessage(
   return bound.count === 1 ? message : null;
 }
 
+export function isSafeAnalysisQuestion(question: string) {
+  return (
+    Buffer.byteLength(question) <= 8_000 &&
+    question.trim().length > 0 &&
+    !containsUnsafeAnalysisContent(question) &&
+    classifyConversationSource(question) !== 'RESOURCE_BOUND' &&
+    !/https?:\/\/|(?:^|\s)(?:\/Users\/|\/home\/|file:\/\/)/i.test(question)
+  );
+}
+
 export async function createLarkRepositoryAnalysis(
   prisma: PrismaClient,
   config: RepositoryAnalysisConfiguration,
@@ -147,19 +191,22 @@ export async function createLarkRepositoryAnalysis(
   question: string,
   budget: RepositoryAnalysisBudget,
   parentPublicId?: string,
+  feedbackAuthorizationId?: string,
 ) {
   if (
+    (feedbackAuthorizationId !== undefined && parentPublicId !== undefined) ||
     !isCurrentRepositoryAnalysisBudget(budget) ||
-    (!parentPublicId &&
-      (Buffer.byteLength(question) > 8_000 ||
-        question.trim().length === 0 ||
-        containsUnsafeAnalysisContent(question) ||
-        classifyConversationSource(question) === 'RESOURCE_BOUND' ||
-        /https?:\/\/|(?:^|\s)(?:\/Users\/|\/home\/|file:\/\/)/i.test(question)))
+    (!parentPublicId && !isSafeAnalysisQuestion(question))
   )
     return null;
   const authorized = await prisma.$transaction((tx) =>
-    authorizeAnalysisMessage(tx, config, scope, invocationId),
+    authorizeAnalysisMessage(
+      tx,
+      config,
+      scope,
+      invocationId,
+      feedbackAuthorizationId,
+    ),
   );
   if (!authorized) return null;
   // Identity and repository admission precede provider metadata requests.
@@ -178,7 +225,13 @@ export async function createLarkRepositoryAnalysis(
   if (prior) return { publicId: prior.publicId, created: false };
   if (
     !parentPublicId &&
-    !(await reserveRepositoryMetadataQuery(prisma, config, scope, invocationId))
+    !(await reserveRepositoryMetadataQuery(
+      prisma,
+      config,
+      scope,
+      invocationId,
+      feedbackAuthorizationId,
+    ))
   )
     return null;
   const base = parentPublicId ? null : await config.readBase();
@@ -190,6 +243,7 @@ export async function createLarkRepositoryAnalysis(
       config,
       scope,
       invocationId,
+      feedbackAuthorizationId,
     );
     if (!message) return null;
     const existing = await tx.repositoryAnalysis.findFirst({
@@ -209,6 +263,7 @@ export async function createLarkRepositoryAnalysis(
       ? await tx.repositoryAnalysis.findFirst({
           where: {
             publicId: parentPublicId,
+            feedbackAuthorizationId: null,
             workspaceId: scope.workspaceId,
             actorId: scope.actorId,
             appId: scope.appId,
@@ -286,6 +341,7 @@ export async function createLarkRepositoryAnalysis(
     let request: RepositoryAnalysisRequest;
     let checkpoint: string | undefined;
     if (parent) {
+      if (!parent.checkpointEncrypted) return null;
       const previous = repositoryAnalysisRequestSchema.parse(
         JSON.parse(
           config.cipher.decrypt(
@@ -297,7 +353,7 @@ export async function createLarkRepositoryAnalysis(
       const state = repositoryAnalysisCheckpointSchema.parse(
         JSON.parse(
           config.cipher.decrypt(
-            parent.checkpointEncrypted!,
+            parent.checkpointEncrypted,
             analysisAAD(parent, 'checkpoint'),
           ),
         ),
@@ -395,6 +451,8 @@ export async function createLarkRepositoryAnalysis(
       data: {
         id,
         ...row,
+        feedbackAuthorizationId,
+        receiptState: feedbackAuthorizationId ? 'SKIPPED' : 'PENDING',
         repositoryId: config.repositoryId,
         repository: config.repository,
         fixedCommit: request.commit,
@@ -414,8 +472,20 @@ export async function createLarkRepositoryAnalysis(
       },
     });
     await tx.larkMessage.update({
-      where: { id: message.id },
-      data: { kind: 'REPOSITORY_ANALYSIS' },
+      where: { id: message.id, processingState: 'CLAIMED' },
+      data: {
+        kind: 'REPOSITORY_ANALYSIS',
+        ...(feedbackAuthorizationId && {
+          processingState: 'WAITING_ANALYSIS' as const,
+          notifications: {
+            create: {
+              workspaceId: scope.workspaceId,
+              kind: 'FEEDBACK_CARD',
+              version: '2',
+            },
+          },
+        }),
+      },
     });
     await enqueueInvocationJob(tx, job.id);
     await tx.auditEvent.create({
@@ -445,6 +515,7 @@ export async function queryLarkRepositoryAnalysis(
     const row = await tx.repositoryAnalysis.findFirst({
       where: {
         publicId,
+        feedbackAuthorizationId: null,
         workspaceId: scope.workspaceId,
         actorId: scope.actorId,
         appId: scope.appId,
@@ -524,6 +595,7 @@ export async function claimRepositoryAnalysisReceipt(
         tenantKey: config.tenantKey,
         repository: config.repository,
         receiptState: 'PENDING',
+        feedbackAuthorizationId: null,
       },
       orderBy: { createdAt: 'asc' },
       take: 5,
@@ -615,10 +687,19 @@ export async function reserveRepositoryMetadataQuery(
   config: RepositoryAnalysisConfiguration,
   scope: ConversationScope,
   invocationId: string,
+  feedbackAuthorizationId?: string,
 ) {
   return prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT "id" FROM "Workspace" WHERE "id" = ${scope.workspaceId} FOR UPDATE`;
-    if (!(await authorizeAnalysisMessage(tx, config, scope, invocationId)))
+    if (
+      !(await authorizeAnalysisMessage(
+        tx,
+        config,
+        scope,
+        invocationId,
+        feedbackAuthorizationId,
+      ))
+    )
       return false;
     const day = new Date();
     day.setUTCHours(0, 0, 0, 0);
@@ -666,6 +747,7 @@ export async function loadRepositoryAnalysisDiscussion(
     const row = await tx.repositoryAnalysis.findFirst({
       where: {
         publicId,
+        feedbackAuthorizationId: null,
         workspaceId: scope.workspaceId,
         actorId: scope.actorId,
         appId: scope.appId,
@@ -678,10 +760,10 @@ export async function loadRepositoryAnalysisDiscussion(
         reportEncrypted: { not: null },
       },
     });
-    if (!row) return null;
+    if (!row?.reportEncrypted) return null;
     const report = repositoryAnalysisResultSchema.parse(
       JSON.parse(
-        config.cipher.decrypt(row.reportEncrypted!, analysisAAD(row, 'report')),
+        config.cipher.decrypt(row.reportEncrypted, analysisAAD(row, 'report')),
       ),
     );
     const reference = {

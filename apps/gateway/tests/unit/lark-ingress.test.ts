@@ -1,5 +1,9 @@
 import { expect, mock, test } from 'bun:test';
-import { LarkMessageAdmissionRejected } from '@deepauto/db';
+import {
+  createLarkTokenCipher,
+  LarkMessageAdmissionRejected,
+  PrismaClient,
+} from '@deepauto/db';
 import { parseLarkSdkMessage as parseFeishuEvent } from '@deepauto/lark';
 import {
   type AdmittedFeishuCodex,
@@ -22,8 +26,12 @@ const authorizeInboundInvocation = mock(async () => ({
   sourceEventId: 'cli_test_app:tenant_test:om_message',
   receivedAt: '2026-11-07T00:00:00.000Z',
 }));
-const createOrGetLarkMessage = mock(async () => ({
+const createOrGetLarkMessage = mock<
+  LarkIngressDependencies['createOrGetLarkMessage']
+>(async () => ({
   invocationId: 'invocation-1',
+  larkMessageId: 'message-1',
+  kind: 'CHAT',
   created: true,
 }));
 const parseLarkSdkMessage = mock(() => ({
@@ -46,12 +54,19 @@ const parseLarkSdkMessage = mock(() => ({
     messageId: 'om_message',
   },
   chatType: 'p2p' as const,
+  messageType: 'text' as const,
+  mentionedBot: false,
   senderOpenId: 'ou_user',
 }));
 
 const dependencies: LarkIngressDependencies = {
+  getLarkFeedbackChatId: async () => null,
+  recordLarkFeedback: async () => {
+    throw new Error('Unexpected feedback route');
+  },
   authorizeInboundInvocation: authorizeInboundInvocation as never,
-  createOrGetLarkMessage: createOrGetLarkMessage as never,
+  createOrGetLarkMessage,
+  resolveLarkActiveTask: async () => ({ kind: 'NEW', reason: 'NO_REPLY' }),
   getActiveGitHubIdentityBinding: mock() as never,
   createGitHubAuthorizationSnapshot: mock() as never,
   createOrGetGitHubAutomationRequest: mock() as never,
@@ -91,7 +106,16 @@ test('routes ordinary mentions and task controls separately from GitHub automati
   const repository = 'liaowenjie15/DeepAuto-Agent';
   const prUrl = `https://github.com/${repository}/pull/7`;
   const client = { replyStatusCard: mock(async () => 'status-card-reply') };
-  const createMessage = mock();
+  const createMessage = mock<LarkIngressDependencies['createOrGetLarkMessage']>(
+    async (_db, input) => ({
+      invocationId: input.authorized.sourceEventId,
+      larkMessageId: input.anchor.messageId,
+      kind: input.authorized.instruction.startsWith('/')
+        ? 'TASK_CONTROL'
+        : 'CONVERSATION',
+      created: true,
+    }),
+  );
   const parseTarget = mock();
   const lookupBinding = mock();
   const ingress = createLarkIngress(
@@ -119,7 +143,7 @@ test('routes ordinary mentions and task controls separately from GitHub automati
         actorId: 'member-1',
         memberRole: 'MEMBER',
       }),
-      createOrGetLarkMessage: createMessage as never,
+      createOrGetLarkMessage: createMessage,
       getActiveGitHubIdentityBinding: lookupBinding as never,
       parseGitHubAutomationTarget: parseTarget as never,
       parseLarkSdkMessage: parseFeishuEvent,
@@ -189,6 +213,226 @@ function feishuGroupMention(messageId: string, instruction: string) {
     },
   };
 }
+
+function offlineClient() {
+  return new PrismaClient({
+    adapter: {
+      provider: 'postgres',
+      adapterName: 'offline',
+      async connect() {
+        throw new Error('No database access');
+      },
+    },
+  });
+}
+
+test('只观察首次入库的普通消息，保留回复关系且不向用户发送追加回执', async () => {
+  const observe = mock<LarkIngressDependencies['resolveLarkActiveTask']>(
+    async () => ({
+      kind: 'APPEND',
+      reason: 'REPLY',
+      targetInvocationId: 'prior',
+      targetMessageId: 'prior-message',
+      round: null,
+    }),
+  );
+  const client = {
+    react: mock(),
+    reply: mock(),
+    replyCard: mock(),
+    replyStatusCard: mock(),
+    updateStatusCard: mock(),
+    start: mock(),
+    close: mock(),
+  };
+  const seen = new Set<string>();
+  const persist = mock<LarkIngressDependencies['createOrGetLarkMessage']>(
+    async (_db, { anchor, chatType }) => {
+      const id = anchor.messageId;
+      const created = !seen.has(id);
+      seen.add(id);
+      return {
+        created,
+        invocationId: `request-${id}`,
+        larkMessageId: `stored-${id}`,
+        kind:
+          id === 'control'
+            ? 'TASK_CONTROL'
+            : id === 'analysis'
+              ? 'REPOSITORY_ANALYSIS'
+              : id === 'attachment'
+                ? 'ATTACHMENT'
+                : chatType === 'p2p'
+                  ? 'CHAT'
+                  : 'CONVERSATION',
+      };
+    },
+  );
+  const ingress = createLarkIngress(
+    offlineClient(),
+    {
+      appId: 'cli_test_app',
+      tenantKey: 'tenant_test',
+      workspaceId: 'workspace-1',
+      botOpenId: 'ou_bot',
+      allowedGroupChatIds: ['chat-allowed'],
+      attachmentsEnabled: true,
+      codexPilot: {
+        memberId: 'member-1',
+        groupChatId: 'chat-allowed',
+        texts: ['合成原问题'],
+      },
+      client,
+    },
+    {
+      ...dependencies,
+      parseLarkSdkMessage: parseFeishuEvent,
+      authorizeInboundInvocation: async (_db, invocation) => ({
+        ...invocation,
+        actorId: 'member-2',
+        memberRole: 'MEMBER',
+      }),
+      createOrGetLarkMessage: persist,
+      resolveLarkActiveTask: observe,
+    },
+  );
+  const event = feishuGroupMention('followup', '合成补充');
+  const reply = {
+    ...event.message,
+    root_id: 'thread',
+    parent_id: 'card',
+    message_type: 'post',
+    content: JSON.stringify({
+      zh_cn: { content: [[{ tag: 'text', text: '合成补充' }]] },
+    }),
+  };
+  await ingress.handle({ ...event, message: { ...reply, mentions: [] } });
+  expect(persist).not.toHaveBeenCalled();
+  await ingress.handle({ ...event, message: reply });
+  await ingress.handle({ ...event, message: reply });
+  expect(persist.mock.calls[0]?.[1].chatReply).toMatchObject({
+    allowedGroupChatIds: ['chat-allowed'],
+    codexPilot: { memberId: 'member-1', groupChatId: 'chat-allowed' },
+    rootMessageId: 'thread',
+    parentMessageId: 'card',
+  });
+  for (const [id, instruction] of [
+    ['control', '/cancel'],
+    ['analysis', '/analyze 合成问题'],
+    ['attachment', '/attachment'],
+  ] as const) {
+    const dedicated = feishuGroupMention(id, instruction);
+    await ingress.handle({
+      ...dedicated,
+      message: { ...dedicated.message, root_id: 'thread' },
+    });
+  }
+  expect(observe).toHaveBeenCalledTimes(1);
+  const observed = observe.mock.calls[0]?.[1];
+  expect(observed).toMatchObject({
+    invocationId: 'request-followup',
+    larkMessageId: 'stored-followup',
+    actorId: 'member-2',
+    senderOpenId: 'ou_user',
+    conversationKey: 'feishu:cli_test_app:tenant_test:chat-allowed:thread',
+    parentMessageId: 'card',
+    rootMessageId: 'thread',
+  });
+  expect(JSON.stringify(observed)).not.toContain('合成补充');
+  observe.mockRejectedValueOnce(new Error('synthetic observation failure'));
+  await ingress.handle({
+    ...event,
+    message: {
+      ...event.message,
+      message_id: 'direct',
+      chat_type: 'p2p',
+      mentions: [],
+      parent_id: 'original',
+    },
+  });
+  expect(observe).toHaveBeenCalledTimes(2);
+  expect(observe.mock.calls[1]?.[1].parentMessageId).toBe('original');
+  expect(persist).toHaveBeenCalledTimes(6);
+  expect(persist.mock.calls.at(-1)?.[1].chatReply?.parentMessageId).toBe(
+    'original',
+  );
+  persist.mockResolvedValueOnce({
+    kind: 'SUPPLEMENT',
+    created: true,
+    invocationId: 'supplement',
+    larkMessageId: 'supplement-message',
+  });
+  await ingress.handle({
+    ...event,
+    message: { ...reply, message_id: 'supplement' },
+  });
+  expect(observe).toHaveBeenCalledTimes(2);
+  expect(client.react).not.toHaveBeenCalled();
+  expect(client.reply).not.toHaveBeenCalled();
+  expect(client.replyStatusCard).not.toHaveBeenCalled();
+});
+
+test('只有目标反馈群的未提及根消息向受理事务传递首次摘要与加密器', async () => {
+  const prisma = offlineClient();
+  const cipher = createLarkTokenCipher(Buffer.alloc(32, 13).toString('base64'));
+  const record = mock<LarkIngressDependencies['recordLarkFeedback']>(
+    async () => undefined,
+  );
+  const ordinary = mock<LarkIngressDependencies['createOrGetLarkMessage']>();
+  const ingress = (attachmentCipher?: typeof cipher) =>
+    createLarkIngress(
+      prisma,
+      {
+        appId: 'cli_test_app',
+        tenantKey: 'tenant_test',
+        workspaceId: 'workspace-1',
+        botOpenId: 'ou_bot',
+        allowedGroupChatIds: ['chat-allowed', 'chat-other'],
+        attachmentCipher,
+        client: {
+          react: mock(),
+          reply: mock(),
+          replyCard: mock(),
+          replyStatusCard: mock(),
+          updateStatusCard: mock(),
+          start: mock(),
+          close: mock(),
+        },
+      },
+      {
+        ...dependencies,
+        parseLarkSdkMessage: parseFeishuEvent,
+        authorizeInboundInvocation: async (_db, invocation) => ({
+          ...invocation,
+          actorId: 'member-1',
+          memberRole: 'MEMBER',
+        }),
+        getLarkFeedbackChatId: async () => 'chat-allowed',
+        recordLarkFeedback: record,
+        createOrGetLarkMessage: ordinary,
+      },
+    );
+  const event = feishuGroupMention('feedback', '列表未刷新');
+  const message = {
+    ...event.message,
+    mentions: [],
+    content: JSON.stringify({ text: '列表未刷新' }),
+  };
+  await ingress().handle({ ...event, message });
+  const configured = ingress(cipher);
+  await configured.handle({
+    ...event,
+    message: { ...message, chat_id: 'chat-other' },
+  });
+  expect(record).not.toHaveBeenCalled();
+  await configured.handle({ ...event, message });
+  expect(record).toHaveBeenCalledTimes(1);
+  expect(record.mock.calls[0]?.[1].feedbackContentDigest).toMatch(
+    /^[a-f0-9]{64}$/,
+  );
+  expect(record.mock.calls[0]?.[1].cipher).toBe(cipher);
+  expect(ordinary).not.toHaveBeenCalled();
+});
 
 test('admits distinct exact Codex texts across a group thread and private chat', async () => {
   const texts = ['合成问题甲，附带逗号', '合成问题乙', '合成问题丙'] as const;
@@ -381,6 +625,7 @@ test('requires a current user-specific GitHub OAuth binding before queueing an a
       },
     },
     {
+      ...dependencies,
       authorizeInboundInvocation: authorize as never,
       createOrGetLarkMessage: mock(async () => ({
         kind: 'GITHUB_AUTOMATION',
@@ -446,6 +691,8 @@ test('stores a single bounded automation request after binding and current write
       messageId: 'om-automation-2',
     },
     chatType: 'group' as const,
+    messageType: 'text' as const,
+    mentionedBot: true,
     senderOpenId: 'ou_user',
   }));
   const authorize = mock(async () => ({
@@ -476,6 +723,7 @@ test('stores a single bounded automation request after binding and current write
       },
     },
     {
+      ...dependencies,
       authorizeInboundInvocation: authorize as never,
       createOrGetLarkMessage: createMessage as never,
       getActiveGitHubIdentityBinding: mock(async () => ({
@@ -542,6 +790,7 @@ test('reserves the legacy route for a P2P GitHub target without queueing a task'
       },
     },
     {
+      ...dependencies,
       authorizeInboundInvocation: mock(async () => ({
         source: 'feishu' as const,
         workspaceId: 'workspace-1',
@@ -571,6 +820,8 @@ test('reserves the legacy route for a P2P GitHub target without queueing a task'
           messageId: 'om-direct-github',
         },
         chatType: 'p2p' as const,
+        messageType: 'text' as const,
+        mentionedBot: false,
         senderOpenId: 'ou_user',
       })) as never,
     },
@@ -615,6 +866,7 @@ test('does not admit a GitHub task outside the group allowlist', async () => {
       },
     },
     {
+      ...dependencies,
       authorizeInboundInvocation: authorize as never,
       createOrGetLarkMessage: createMessage as never,
       getActiveGitHubIdentityBinding: mock() as never,
@@ -633,6 +885,8 @@ test('does not admit a GitHub task outside the group allowlist', async () => {
           messageId: 'om-other-github',
         },
         chatType: 'group' as const,
+        messageType: 'text' as const,
+        mentionedBot: true,
         senderOpenId: 'ou_user',
       })) as never,
     },
@@ -694,6 +948,7 @@ test('returns stable rejection receipts for malformed first-phase group targets'
         },
       },
       {
+        ...dependencies,
         authorizeInboundInvocation: mock(async () => ({
           source: 'feishu' as const,
           workspaceId: 'workspace-1',
@@ -722,6 +977,8 @@ test('returns stable rejection receipts for malformed first-phase group targets'
             messageId: `om-${eventId}`,
           },
           chatType: 'group' as const,
+          messageType: 'text' as const,
+          mentionedBot: true,
           senderOpenId: 'ou_user',
         })) as never,
       },
@@ -771,6 +1028,7 @@ test('reserves the legacy route without queueing when the GitHub snapshot is den
       },
     },
     {
+      ...dependencies,
       authorizeInboundInvocation: mock(async () => ({
         source: 'feishu' as const,
         workspaceId: 'workspace-1',
@@ -801,6 +1059,8 @@ test('reserves the legacy route without queueing when the GitHub snapshot is den
           messageId: 'om-denied',
         },
         chatType: 'group' as const,
+        messageType: 'text' as const,
+        mentionedBot: true,
         senderOpenId: 'ou_user',
       })) as never,
     },
@@ -856,6 +1116,7 @@ test('uses the idempotent acceptance receipt when a repeated message reuses its 
       },
     },
     {
+      ...dependencies,
       authorizeInboundInvocation: mock(async () => ({
         source: 'feishu' as const,
         workspaceId: 'workspace-1',
@@ -892,6 +1153,8 @@ test('uses the idempotent acceptance receipt when a repeated message reuses its 
           messageId: 'om-repeat',
         },
         chatType: 'group' as const,
+        messageType: 'text' as const,
+        mentionedBot: true,
         senderOpenId: 'ou_user',
       })) as never,
     },

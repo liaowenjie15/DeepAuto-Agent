@@ -23,7 +23,8 @@ export type GitHubAutomationTargetParseResult =
         | 'missing_instruction';
     };
 
-const urlPattern = /https:\/\/github\.com\/[^\s<>()[\]{}]+/giu;
+const urlPattern = /https:\/\/github\.com\/[^\s<>()[\]{}，。；！？、]+/giu;
+const anyUrl = /<?https?:\/\/[^\s<>()[\]{}，。；！？、]+>?/giu;
 const githubContext = /\b(?:github|pr|pull requests?)\b|拉取请求|合并请求/iu;
 const requestPrefix =
   /^(?:(?:请(?:你|帮我)?|帮我|帮忙|麻烦(?:你|帮我)?|能否|能不能|可以(?:帮我)?|please\b|(?:can|could|would) you\b)[\s，,]*)+/iu;
@@ -51,16 +52,21 @@ function primaryGitHubRequest(instruction: string): string {
   );
 }
 
-export function isGitHubAutomationRequest(instruction: string): boolean {
-  const primaryRequest = primaryGitHubRequest(instruction);
+function actionText(primaryRequest: string) {
   const request = primaryRequest
-    .replace(/<?https?:\/\/[^\s<>()[\]{}]+>?/giu, ' ')
+    .replace(anyUrl, ' ')
     .replace(/^[\s:：,，;；]+/u, '')
     .replace(requestPrefix, '');
   const action = request.replace(
     /^(?:这|该)(?:个|条)?\s*(?:PR|拉取请求|合并请求)\s*/iu,
     '',
   );
+  return { request, action };
+}
+
+export function isGitHubAutomationRequest(instruction: string): boolean {
+  const primaryRequest = primaryGitHubRequest(instruction);
+  const { request, action } = actionText(primaryRequest);
   const explicitGitHubContext = githubContext.test(request);
   if (!explicitGitHubContext && !primaryRequest.match(urlPattern)) return false;
 
@@ -92,7 +98,17 @@ function parseTargetUrl(
   } catch {
     return null;
   }
-  if (url.protocol !== 'https:' || url.hostname !== 'github.com') return null;
+  if (
+    url.protocol !== 'https:' ||
+    url.hostname !== 'github.com' ||
+    url.username ||
+    url.password ||
+    url.port ||
+    !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\/pull\/[1-9]\d*)?\/?(?:[?#].*)?$/iu.test(
+      value,
+    )
+  )
+    return null;
   const parts = url.pathname.split('/').filter(Boolean);
   if (parts.length === 2 && !url.search && !url.hash) {
     return { repository: `${parts[0]}/${parts[1]}`, kind: 'NEW_PULL_REQUEST' };
@@ -101,7 +117,9 @@ function parseTargetUrl(
     parts.length === 4 &&
     parts[2] === 'pull' &&
     /^\d+$/.test(parts[3] ?? '') &&
-    Number(parts[3]) > 0
+    Number.isSafeInteger(Number(parts[3])) &&
+    Number(parts[3]) > 0 &&
+    Number(parts[3]) <= 2147483647
   ) {
     return {
       repository: `${parts[0]}/${parts[1]}`,
@@ -119,7 +137,11 @@ export function parseGitHubAutomationTarget(
   const urls = [...instruction.matchAll(urlPattern)].map((match) =>
     withoutTrailingPunctuation(match[0]),
   );
-  if (urls.length > 1) return { ok: false, reason: 'ambiguous_url' };
+  if (
+    urls.length > 1 ||
+    (urls.length && (instruction.match(anyUrl)?.length ?? 0) > 1)
+  )
+    return { ok: false, reason: 'ambiguous_url' };
   if (!primaryGitHubRequest(instruction).match(urlPattern)) {
     return { ok: false, reason: 'missing_url' };
   }
@@ -128,6 +150,7 @@ export function parseGitHubAutomationTarget(
   if (target.repository !== allowedRepository)
     return { ok: false, reason: 'wrong_repository' };
   const naturalLanguage = instruction
+    .replace(`<${urls[0]}>`, ' ')
     .replace(urls[0] ?? '', ' ')
     .replace(/\s+/gu, ' ')
     .trim();
@@ -135,5 +158,87 @@ export function parseGitHubAutomationTarget(
   return {
     ok: true,
     target: { ...target, instruction: naturalLanguage },
+  };
+}
+
+// 评审、咨询和发布评论沿用原入口。只有明确的开发动作才可以新建写入任务。
+export function isSeparateGitHubRequest(instruction: string) {
+  const { action } = actionText(primaryGitHubRequest(instruction));
+  return (
+    statusQuestion.test(action) ||
+    readOnlyRequest.test(action) ||
+    readOnlyRequest.test(instruction) ||
+    /(?:不|不要|无需|禁止|请勿|先别)\s*(?:实际|直接)?(?:执行(?:代码)?(?:的)?修改|执行代码|改动?代码|修改代码|动代码|提交|推送|写入)|\b(?:no (?:edits?|code changes?|push)|do not (?:make changes|write))\b/iu.test(
+      action,
+    ) ||
+    feishuResourceAction.test(action) ||
+    /^(?:审查|评审|审核|查看|查询|分析|解释|总结|讨论|批准|合并|发(?:送|表)?评论|(?:review|approve|merge|comment|explain|analyze)\b)/iu.test(
+      action,
+    )
+  );
+}
+
+export function isGitHubDevelopmentRequest(instruction: string) {
+  const primary = primaryGitHubRequest(instruction);
+  const { action } = actionText(primary);
+  if (
+    !primary.match(urlPattern) ||
+    !action ||
+    isSeparateGitHubRequest(instruction) ||
+    /[?？]|(?:如何|怎么|是否|能否|建议|示例|先讨论|仅讨论|只评审|仅评审|不要动代码|方案|思路)|\b(?:review|approve|merge|comment|example)\b|审查|评审|审核|合并|发(?:送|表)?评论|(?:PR|pull request)\s*#?\s*\d+/iu.test(
+      action,
+    )
+  )
+    return false;
+  return /^(?:(?:为|给|把|将|在|按(?:照)?|根据)[^。！？；.!?\n]{1,80})?(?:修复|修一下|修好|修正|改一下|修改|更新|新增|添加|增加|加上|移除|删除|实现|优化|重构|(?:fix|patch|change|update|add|remove|implement|refactor)\b)/iu.test(
+    action,
+  );
+}
+
+export function codeReplyTarget(instruction: string, repository: string) {
+  if (
+    /(?:换(?:到|成|个)?|切换到|转到|改到|改成|另(?:开|建)|另一个|其他)\s*(?:另一个|其他|新的?)?\s*(?:仓库|分支|PR|拉取请求)|(?:切换|改到|改用|推到|推送到|换到)\s*[\w./-]+\s*(?:仓库|分支)|\b(?:switch to|change target|another (?:branch|repo|pr))\b/iu.test(
+      instruction,
+    )
+  )
+    return 'invalid' as const;
+  const urls = instruction.match(urlPattern);
+  const pr = /\b(?:PR|pull request)\s*#?\s*([1-9]\d*)\b/iu;
+  const ref = instruction.match(pr);
+  if (!urls) {
+    if (!ref) return undefined;
+    const detail = instruction.replace(ref[0], ' ').trim();
+    if (
+      pr.test(detail) ||
+      !Number.isSafeInteger(Number(ref[1])) ||
+      Number(ref[1]) > 2147483647
+    )
+      return 'invalid' as const;
+    return {
+      repository,
+      pullRequestNumber: Number(ref[1]),
+      instruction: detail,
+    };
+  }
+  // Actions 运行等只读链接保留各自的入口。
+  if (!urls.some((value) => parseTargetUrl(withoutTrailingPunctuation(value))))
+    return urls.some((value) =>
+      /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:tree|pull)\//iu.test(value),
+    )
+      ? ('invalid' as const)
+      : undefined;
+  if (ref || urls.length !== 1 || instruction.match(anyUrl)?.length !== 1)
+    return 'invalid' as const;
+  const uri = withoutTrailingPunctuation(urls[0] ?? '');
+  const target = parseTargetUrl(uri);
+  if (!target || target.repository !== repository) return 'invalid' as const;
+  return {
+    repository: target.repository,
+    pullRequestNumber:
+      target.kind === 'PULL_REQUEST' ? target.pullRequestNumber : null,
+    instruction: instruction
+      .replace(anyUrl, ' ')
+      .replace(/^[\s:：,，;；]+/u, '')
+      .trim(),
   };
 }

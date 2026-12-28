@@ -4,17 +4,23 @@ import {
   codexFeishuPilotTextSchema,
 } from '@deepauto/contracts';
 import {
+  admittedDevelopmentMessage,
   analysisAAD,
+  authorizeLarkFeedback,
+  type ClaimedLarkMessage,
   type ConversationConfiguration,
   claimLarkCodexCard,
   claimLarkDelivery,
+  claimLarkFeedbackNotice,
   claimNextLarkMessage,
   claimRepositoryAnalysisReceipt,
   finishLarkCodexCard,
   finishLarkDelivery,
+  finishLarkFeedbackNotice,
   finishLarkProcessing,
   finishRepositoryAnalysisReceipt,
   type LarkCodexCardStage,
+  type LarkFeedbackScope,
   larkCodexMessageWhere,
   listPendingLarkCodexCards,
   markStaleLarkCodexCardsUnknown,
@@ -29,6 +35,16 @@ import {
   type LarkChatConfiguration,
   runLarkChatAgent,
 } from './lark-chat-agent';
+import {
+  type FeedbackConfiguration,
+  type FeedbackReceipt,
+  feedbackFailure,
+  feedbackReportCard,
+  feedbackUnknown,
+  investigateFeedback,
+  storedFeedbackCard,
+} from './lark-feedback-investigation';
+import { codeTaskFailure } from './lark-feedback-run';
 import { selectCodexFeishuReaction, selectLarkReaction } from './lark-reaction';
 
 export type LarkChatRuntime = { close(): Promise<void> };
@@ -98,6 +114,93 @@ async function waitForAcknowledgement(
   return Boolean(await waitForLarkDelivery(attempt.then(() => true)));
 }
 
+export async function deliverNextFeedbackNotice(
+  prisma: PrismaClient,
+  scope: LarkFeedbackScope,
+  client: Pick<
+    FeishuClient,
+    'react' | 'replyStatusCard' | 'reply' | 'updateStatusCard'
+  >,
+) {
+  const notice = await claimLarkFeedbackNotice(prisma, scope);
+  if (!notice) return;
+  const { message } = notice;
+  const key = `lark-feedback:${notice.id}`;
+  if (notice.version === '2') {
+    const cardId = message.notifications[0]?.providerMessageId;
+    let sent = false;
+    try {
+      if (cardId)
+        sent = await waitForAcknowledgement(
+          client.updateStatusCard(
+            { ...message, messageId: cardId },
+            {
+              title: '正在核查代码',
+              text: '已受理只读仓库分析，正在核查相关业务逻辑。',
+              status: 'info',
+            },
+          ),
+        );
+    } finally {
+      await finishLarkFeedbackNotice(
+        prisma,
+        scope,
+        notice,
+        sent && cardId ? { sent: cardId } : 'UNKNOWN',
+      );
+    }
+    return;
+  }
+  if (notice.kind === 'FEEDBACK_CARD') {
+    const receipt = {
+      workspaceId: scope.workspaceId,
+      invocationId: message.invocationId,
+      kind: 'acknowledgement' as const,
+    };
+    const anchor = await claimLarkDelivery(prisma, receipt);
+    if (!anchor) {
+      await finishLarkFeedbackNotice(prisma, scope, notice, 'UNKNOWN');
+      return;
+    }
+    // 表情与卡片独立记账。表情回执不确定时保留 UNKNOWN，卡片仍可正常送达。
+    const sent = await waitForAcknowledgement(
+      client.react(anchor, 'OnIt'),
+    ).catch(() => false);
+    await finishLarkDelivery(prisma, { ...receipt, sent });
+  }
+  if (!(await authorizeLarkFeedback(prisma, scope, message.id))) {
+    await finishLarkFeedbackNotice(prisma, scope, notice, 'SKIPPED');
+    return;
+  }
+  let providerId: string | undefined;
+  try {
+    providerId = await waitForLarkDelivery(
+      notice.kind === 'FEEDBACK_LIMIT'
+        ? client.reply(
+            message,
+            '已收到反馈，当前自动调查次数已达到上限，本次暂未启动调查。如需立即处理，请 @ 我并说明调查要求。',
+            key,
+          )
+        : client.replyStatusCard(
+            message,
+            {
+              title: '正在调查反馈',
+              text: '已收到反馈，正在分析问题。',
+              status: 'info',
+            },
+            key,
+          ),
+    );
+  } finally {
+    await finishLarkFeedbackNotice(
+      prisma,
+      scope,
+      notice,
+      providerId ? { sent: providerId } : 'UNKNOWN',
+    );
+  }
+}
+
 const codexCards = {
   QUEUED: { title: '已排队', text: '等待 Codex Runner 领取。', status: 'info' },
   RUNNING: {
@@ -141,6 +244,7 @@ export function startLarkChatRuntime(
   prisma: PrismaClient,
   configuration: (LarkChatConfiguration | LarkDeliveryConfiguration) & {
     repository: string;
+    feedback?: FeedbackConfiguration;
     reactionPilotChatId?: string;
     codexReceipts?: { reactionApiKey?: string };
   },
@@ -154,6 +258,7 @@ export function startLarkChatRuntime(
   let queuedActive: Promise<void> | undefined;
   const reactionPilotChatId = configuration.reactionPilotChatId;
   const codexReceipts = configuration.codexReceipts;
+  const feedback = configuration.feedback;
   const codexWhere = larkCodexMessageWhere(configuration);
   const acknowledgements = new Map<string, Promise<void>>();
 
@@ -183,11 +288,11 @@ export function startLarkChatRuntime(
     );
   }
 
-  async function deliver(
+  async function deliveryMessage(
     invocationId: string,
     workspaceId: string,
-    text: string,
-  ): Promise<void> {
+    receipt: 'acknowledgement' | 'finalReply',
+  ) {
     const message = await prisma.larkMessage.findFirst({
       where: {
         invocationId,
@@ -213,8 +318,45 @@ export function startLarkChatRuntime(
       },
       select: { id: true },
     });
-    if (!member) return;
-    if (message.kind === 'REPOSITORY_ANALYSIS') {
+    if (
+      message.kind === 'SUPPLEMENT' &&
+      (!member ||
+        (message.chatType === 'GROUP' &&
+          !configuration.allowedGroupChatIds?.includes(message.chatId)))
+    ) {
+      await prisma.larkMessage.updateMany({
+        where: {
+          invocationId,
+          appId: configuration.appId,
+          tenantKey: configuration.tenantKey,
+          invocation: { workspaceId },
+          kind: 'SUPPLEMENT',
+          [receipt]: 'PENDING',
+        },
+        data: { [receipt]: 'SKIPPED' },
+      });
+      return;
+    }
+    return member ? message : undefined;
+  }
+
+  async function deliver(
+    invocationId: string,
+    workspaceId: string,
+    text: string,
+  ): Promise<void> {
+    const message = await deliveryMessage(
+      invocationId,
+      workspaceId,
+      'finalReply',
+    );
+    if (!message) return;
+    if (
+      message.kind === 'REPOSITORY_ANALYSIS' ||
+      message.kind === 'GITHUB_AUTOMATION' ||
+      message.kind === 'PLAN_EXECUTION' ||
+      (message.kind === 'CHAT' && message.invocation.repositoryId)
+    ) {
       if (
         message.chatType === 'GROUP' &&
         !configuration.allowedGroupChatIds?.includes(message.chatId)
@@ -279,21 +421,11 @@ export function startLarkChatRuntime(
     invocationId: string,
     workspaceId: string,
   ): Promise<void> {
-    const message = await prisma.larkMessage.findFirst({
-      where: {
-        invocationId,
-        appId: configuration.appId,
-        tenantKey: configuration.tenantKey,
-        invocation: { workspaceId },
-      },
-      select: {
-        senderOpenId: true,
-        kind: true,
-        chatType: true,
-        chatId: true,
-        invocation: { select: { actorId: true } },
-      },
-    });
+    const message = await deliveryMessage(
+      invocationId,
+      workspaceId,
+      'acknowledgement',
+    );
     if (!message) return;
     const isFeishuCodex = message.kind === 'CODEX_FEISHU_QA';
     const isOffice = message.kind === 'CODEX_FEISHU_OFFICE';
@@ -302,17 +434,9 @@ export function startLarkChatRuntime(
       message.chatType === 'GROUP' &&
       message.chatId === reactionPilotChatId &&
       configuration.allowedGroupChatIds?.includes(message.chatId) &&
-      (message.kind === 'CHAT' || message.kind === 'CONVERSATION');
-    const member = await prisma.workspaceMember.findFirst({
-      where: {
-        id: message.invocation.actorId,
-        workspaceId,
-        larkOpenId: message.senderOpenId,
-        active: true,
-      },
-      select: { id: true },
-    });
-    if (!member) return;
+      (message.kind === 'CHAT' ||
+        message.kind === 'CONVERSATION' ||
+        message.kind === 'SUPPLEMENT');
     const anchor = await dependencies.claimLarkDelivery(prisma, {
       workspaceId,
       invocationId,
@@ -323,7 +447,11 @@ export function startLarkChatRuntime(
     try {
       if (useDynamicReaction || isFeishuCodex || isOffice) {
         const invocation = await prisma.invocation.findFirst({
-          where: { id: invocationId, workspaceId, actorId: member.id },
+          where: {
+            id: invocationId,
+            workspaceId,
+            actorId: message.invocation.actorId,
+          },
           select: { instruction: true },
         });
         if (!invocation) return;
@@ -382,8 +510,15 @@ export function startLarkChatRuntime(
         appId: configuration.appId,
         tenantKey: configuration.tenantKey,
         acknowledgement: 'PENDING',
+        contextSource: { not: 'FEEDBACK' },
         kind: {
-          in: ['CHAT', 'CONVERSATION', 'PLAN_EXECUTION', 'REPOSITORY_ANALYSIS'],
+          in: [
+            'CHAT',
+            'CONVERSATION',
+            'PLAN_EXECUTION',
+            'REPOSITORY_ANALYSIS',
+            'SUPPLEMENT',
+          ],
         },
         invocation: { workspaceId: configuration.workspaceId },
       },
@@ -613,14 +748,187 @@ export function startLarkChatRuntime(
     );
   }
 
+  async function processFeedback(
+    message: ClaimedLarkMessage,
+    config: FeedbackConfiguration,
+  ) {
+    let receipt: FeedbackReceipt;
+    let state: 'COMPLETED' | 'FAILED' | 'UNKNOWN';
+    try {
+      const result = await investigateFeedback(prisma, config, message);
+      if ('waitingAnalysis' in result) return;
+      receipt = result;
+      state = result.card.status === 'error' ? 'FAILED' : 'COMPLETED';
+    } catch (error) {
+      await prisma.auditEvent.create({
+        data: {
+          workspaceId: message.workspaceId,
+          actorId: message.actorId,
+          action: 'lark.feedback_processing_unknown',
+          metadata: {
+            invocationId: message.invocationId,
+            category: larkChatFailureCategory(error),
+          },
+        },
+      });
+      state = 'UNKNOWN';
+      receipt = { card: feedbackUnknown };
+    }
+    await dependencies.finishLarkProcessing(prisma, {
+      id: message.id,
+      workspaceId: message.workspaceId,
+      state,
+      finalText: config.cipher.encrypt(
+        JSON.stringify(receipt.run || receipt.base ? receipt : receipt.card),
+        replyContext(message.workspaceId, message.invocationId),
+      ),
+    });
+  }
+
+  async function deliverFeedbackResults(config: FeedbackConfiguration) {
+    // 远端任务和等待状态在同一事务提交。先结算处理状态，再领取唯一终态回执。
+    for (const completed of [true, false]) {
+      await prisma.larkMessage.updateMany({
+        where: {
+          appId: config.appId,
+          tenantKey: config.tenantKey,
+          kind: 'REPOSITORY_ANALYSIS',
+          contextSource: 'FEEDBACK',
+          processingState: 'WAITING_ANALYSIS',
+          invocation: {
+            workspaceId: config.workspaceId,
+            source: 'FEISHU',
+            job: {
+              capabilityId: 'repository.analyze.v1',
+              status: completed ? 'COMPLETED' : { in: ['CANCELLED', 'FAILED'] },
+              repositoryAnalysis: {
+                is: { feedbackAuthorizationId: { not: null } },
+              },
+            },
+          },
+          notifications: {
+            none: {
+              kind: 'FEEDBACK_CARD',
+              version: '2',
+              state: { in: ['PENDING', 'CLAIMED'] },
+            },
+          },
+        },
+        data: {
+          processingState: completed ? 'COMPLETED' : 'FAILED',
+          processingFinishedAt: new Date(),
+        },
+      });
+    }
+    const messages = await prisma.larkMessage.findMany({
+      where: {
+        appId: config.appId,
+        tenantKey: config.tenantKey,
+        contextSource: 'FEEDBACK',
+        invocation: { source: 'FEISHU', workspaceId: config.workspaceId },
+        finalReply: 'PENDING',
+        processingState: { in: ['COMPLETED', 'FAILED', 'UNKNOWN'] },
+      },
+      orderBy: { ingressSequence: 'asc' },
+      take: 10,
+      select: {
+        id: true,
+        kind: true,
+        invocationId: true,
+        processingState: true,
+        finalText: true,
+        notifications: {
+          where: {
+            workspaceId: config.workspaceId,
+            kind: 'FEEDBACK_CARD',
+            version: '1',
+            state: 'SENT',
+          },
+          select: { providerMessageId: true },
+        },
+      },
+    });
+    for (const message of messages) {
+      const cardId = message.notifications[0]?.providerMessageId;
+      if (
+        !cardId ||
+        !(await authorizeLarkFeedback(prisma, config, message.id))
+      ) {
+        await prisma.larkMessage.updateMany({
+          where: { id: message.id, finalReply: 'PENDING' },
+          data: { finalReply: 'SKIPPED' },
+        });
+        continue;
+      }
+      const receipt = {
+        workspaceId: config.workspaceId,
+        invocationId: message.invocationId,
+        kind: 'finalReply' as const,
+      };
+      const anchor = await dependencies.claimLarkDelivery(prisma, receipt);
+      if (!anchor) continue;
+      let sent = false;
+      let includesReport = false;
+      try {
+        const analysis =
+          message.kind === 'REPOSITORY_ANALYSIS' &&
+          message.processingState === 'COMPLETED'
+            ? await feedbackReportCard(
+                prisma,
+                config,
+                message.id,
+                message.invocationId,
+              )
+            : undefined;
+        includesReport = analysis?.includesReport === true;
+        const card = analysis
+          ? analysis.card
+          : message.finalText
+            ? await storedFeedbackCard(
+                prisma,
+                config,
+                message,
+                openReply(
+                  config.workspaceId,
+                  message.invocationId,
+                  message.finalText,
+                ),
+              )
+            : message.processingState === 'UNKNOWN'
+              ? feedbackUnknown
+              : feedbackFailure;
+        if (!(await authorizeLarkFeedback(prisma, config, message.id)))
+          continue;
+        sent = await waitForAcknowledgement(
+          client.updateStatusCard({ ...anchor, messageId: cardId }, card),
+        );
+      } finally {
+        await dependencies.finishLarkDelivery(prisma, {
+          ...receipt,
+          sent,
+          // 原卡片地址已由通知记录保存。仅实际展示结论才登记分析报告的送达标识。
+          replyMessageId:
+            message.kind !== 'REPOSITORY_ANALYSIS' || includesReport
+              ? cardId
+              : undefined,
+        });
+      }
+    }
+  }
+
   async function processQueued(): Promise<void> {
     // The persisted ACK/final delivery pump also runs without a model provider.
     if (!('responsesUrl' in configuration)) return;
-    const message = await dependencies.claimNextLarkMessage(
-      prisma,
-      configuration,
-    );
+    const message = await dependencies.claimNextLarkMessage(prisma, {
+      ...configuration,
+      feedbackEnabled: Boolean(feedback),
+    });
     if (!message) return;
+    if (message.kind === 'FEEDBACK') {
+      if (!feedback) throw new Error('Feedback runtime unavailable');
+      await processFeedback(message, feedback);
+      return;
+    }
     try {
       const result = await dependencies.runLarkChatAgent(
         prisma,
@@ -730,6 +1038,20 @@ export function startLarkChatRuntime(
   async function processFinals(): Promise<void> {
     const select = {
       id: true,
+      kind: true,
+      supplementState: true,
+      contextSource: true,
+      githubAutomationRequest: { select: { pullRequestNumber: true } },
+      supplementExclusionReason: true,
+      supplementTarget: {
+        select: {
+          id: true,
+          contextSource: true,
+          finalReply: true,
+          finalReplyMessageId: true,
+          processingState: true,
+        },
+      },
       invocationId: true,
       processingState: true,
       senderOpenId: true,
@@ -757,6 +1079,10 @@ export function startLarkChatRuntime(
                   execution: {
                     select: {
                       reason: true,
+                      codeTaskChecks: true,
+                      codeTaskTestAssessment: true,
+                      codeDeliveryClaimedAt: true,
+                      codeSupplementPhase: true,
                       artifacts: {
                         where: { name: 'PULL_REQUEST' },
                         select: { value: true },
@@ -771,11 +1097,13 @@ export function startLarkChatRuntime(
       },
     } as const;
     const scope = {
+      contextSource: { not: 'FEEDBACK' },
       kind: {
         in: [
           'CHAT' as const,
           'CONVERSATION' as const,
           'PLAN_EXECUTION' as const,
+          'GITHUB_AUTOMATION' as const,
           'ATTACHMENT' as const,
           'ARTIFACT_CONTROL' as const,
           'REPOSITORY_ANALYSIS' as const,
@@ -785,16 +1113,42 @@ export function startLarkChatRuntime(
       tenantKey: configuration.tenantKey,
       invocation: { workspaceId: configuration.workspaceId },
       finalReply: 'PENDING' as const,
+      AND: [admittedDevelopmentMessage],
     };
     const terminals = await prisma.larkMessage.findMany({
       where: {
         ...scope,
         kind: {
-          in: ['CHAT', 'CONVERSATION', 'PLAN_EXECUTION', 'REPOSITORY_ANALYSIS'],
+          in: [
+            'GITHUB_AUTOMATION',
+            'CHAT',
+            'CONVERSATION',
+            'PLAN_EXECUTION',
+            'REPOSITORY_ANALYSIS',
+            'SUPPLEMENT',
+          ],
         },
         OR: [
           { processingState: 'COMPLETED', finalText: { not: null } },
           { processingState: { in: ['FAILED', 'UNKNOWN'] } },
+          {
+            kind: 'SUPPLEMENT',
+            processingState: 'RECORDED',
+            supplementState: { in: ['NOT_INCLUDED', 'UNKNOWN'] },
+            OR: [
+              { supplementExclusionReason: null },
+              {
+                supplementExclusionReason: {
+                  in: ['CODE_TARGET', 'CODE_SCOPE'],
+                },
+              },
+              {
+                supplementTarget: {
+                  is: { finalReply: { in: ['SENT', 'SKIPPED', 'UNKNOWN'] } },
+                },
+              },
+            ],
+          },
         ],
       },
       orderBy: { createdAt: 'asc' },
@@ -812,6 +1166,63 @@ export function startLarkChatRuntime(
     });
     const messages = [...terminals, ...pendingPrs];
     for (const message of messages) {
+      if (message.kind === 'SUPPLEMENT') {
+        const target = message.supplementTarget;
+        if (
+          target?.contextSource === 'FEEDBACK' &&
+          (!feedback ||
+            !(await authorizeLarkFeedback(prisma, feedback, target.id)))
+        ) {
+          await prisma.larkMessage.updateMany({
+            where: { ...scope, id: message.id, kind: 'SUPPLEMENT' },
+            data: { finalReply: 'SKIPPED' },
+          });
+          continue;
+        }
+        if (message.contextSource === 'CODE_SUPPLEMENT') {
+          const text =
+            message.supplementExclusionReason === 'CODE_TARGET'
+              ? '这条消息的开发目标与当前任务不一致，未纳入。请另起话题，原任务继续处理。'
+              : message.supplementExclusionReason === 'CODE_SCOPE'
+                ? '无法确认这条补充在已确认的方案范围内，未纳入。请由原发起人重新确认方案。'
+                : message.supplementState === 'UNKNOWN'
+                  ? '无法确认这条补充是否已纳入代码任务，请核对最终结果。'
+                  : '这条补充未纳入本次代码任务，也没有新建任务。';
+          await deliver(
+            message.invocationId,
+            message.invocation.workspaceId,
+            text,
+          );
+          continue;
+        }
+        const budget =
+          message.supplementExclusionReason === 'ANALYSIS_MODEL_BUDGET';
+        if (
+          budget &&
+          (!target ||
+            target.finalReply === 'PENDING' ||
+            target.finalReply === 'CLAIMED')
+        )
+          continue;
+        const delivered =
+          target?.processingState === 'COMPLETED' &&
+          target.finalReply === 'SENT' &&
+          !!target.finalReplyMessageId;
+        if (
+          message.supplementState === 'NOT_INCLUDED' ||
+          message.supplementState === 'UNKNOWN'
+        )
+          await deliver(
+            message.invocationId,
+            message.invocation.workspaceId,
+            budget && delivered
+              ? '本次分析剩余模型额度不足，已交付第一版，这条补充未纳入'
+              : message.supplementState === 'NOT_INCLUDED'
+                ? '这条补充未能纳入本次回答，请重新发送。'
+                : '无法确认这条补充是否已纳入本次回答，请核对最终回复。',
+          );
+        continue;
+      }
       if (message.processingState === 'COMPLETED') {
         if (message.finalText) {
           await deliver(
@@ -840,7 +1251,8 @@ export function startLarkChatRuntime(
             message.invocationId,
           );
         }
-        const artifact = job.attempts[0]?.execution?.artifacts[0]?.value;
+        const execution = job.attempts[0]?.execution;
+        const artifact = execution?.artifacts[0]?.value;
         const prefix = `https://github.com/${configuration.repository}/pull/`;
         const prUrl =
           artifact?.startsWith(prefix) &&
@@ -853,6 +1265,27 @@ export function startLarkChatRuntime(
               ? `PR 已创建：${prUrl}`
               : '代码任务已完成，但没有收到可验证的 PR 链接，请查看执行记录。'
             : `代码任务${job.status === 'CANCELLED' ? '已取消' : '失败'}，未交付 PR。`;
+        if (job.capabilityId === 'repository.change-pr.v1') {
+          const number = message.githubAutomationRequest?.pullRequestNumber;
+          if (job.status === 'COMPLETED' && prUrl && number)
+            text =
+              prUrl === prefix + number
+                ? '已更新原 PR，' + prUrl
+                : '无法核对原 PR 的更新结果，请查看执行记录。';
+          else if (
+            job.status === 'COMPLETED' &&
+            execution?.codeSupplementPhase &&
+            !execution.codeDeliveryClaimedAt &&
+            !artifact
+          )
+            text = '代码任务已完成，没有需要推送的变更。';
+          else if (
+            job.status !== 'COMPLETED' &&
+            execution?.codeSupplementPhase &&
+            (job.status === 'FAILED' || execution.codeDeliveryClaimedAt)
+          )
+            text = codeTaskFailure(execution);
+        }
         if (job.capabilityId === 'repository.analyze.v1') {
           const report = job.repositoryAnalysis;
           const authorized =
@@ -883,11 +1316,12 @@ export function startLarkChatRuntime(
               select: { id: true },
             }));
           if (!authorized) continue;
-          text = report?.reportEncrypted
+          const encrypted = report.reportEncrypted;
+          text = encrypted
             ? (() => {
                 const result = JSON.parse(
                   configuration.cipher.decrypt(
-                    report.reportEncrypted!,
+                    encrypted,
                     analysisAAD(report, 'report'),
                   ),
                 );
@@ -952,7 +1386,15 @@ export function startLarkChatRuntime(
     active = (async () => {
       await dependencies.markStaleLarkDeliveriesUnknown(prisma, {
         kind: {
-          in: ['CHAT', 'CONVERSATION', 'PLAN_EXECUTION', 'REPOSITORY_ANALYSIS'],
+          in: [
+            'CHAT',
+            'CONVERSATION',
+            'SUPPLEMENT',
+            'GITHUB_AUTOMATION',
+            'PLAN_EXECUTION',
+            'REPOSITORY_ANALYSIS',
+            'FEEDBACK',
+          ],
         },
         appId: configuration.appId,
         tenantKey: configuration.tenantKey,
@@ -961,7 +1403,13 @@ export function startLarkChatRuntime(
       });
       await dependencies.markStaleLarkMessagesUnknown(prisma, {
         kind: {
-          in: ['CHAT', 'CONVERSATION', 'PLAN_EXECUTION', 'REPOSITORY_ANALYSIS'],
+          in: [
+            'CHAT',
+            'CONVERSATION',
+            'PLAN_EXECUTION',
+            'REPOSITORY_ANALYSIS',
+            'FEEDBACK',
+          ],
         },
         appId: configuration.appId,
         tenantKey: configuration.tenantKey,
@@ -1020,6 +1468,14 @@ export function startLarkChatRuntime(
         }, 60_000),
       ]
     : [];
+  const stopFeedbackPumps = feedback
+    ? [
+        startReceiptPump(() =>
+          deliverNextFeedbackNotice(prisma, feedback, client),
+        ),
+        startReceiptPump(() => deliverFeedbackResults(feedback)),
+      ]
+    : [];
   async function tickQueued(): Promise<void> {
     if (stopped || queuedActive) return;
     queuedActive = processQueued();
@@ -1035,7 +1491,9 @@ export function startLarkChatRuntime(
     async close() {
       stopped = true;
       clearInterval(timer);
-      await Promise.all(stopCodexPumps.map((stop) => stop()));
+      await Promise.all(
+        [...stopCodexPumps, ...stopFeedbackPumps].map((stop) => stop()),
+      );
       await active;
       await queuedActive;
       client.close();

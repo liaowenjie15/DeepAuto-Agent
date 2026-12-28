@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { resolveQueuedExecution } from '@deepauto/contracts';
+import {
+  type ExecutionProfile,
+  resolveQueuedExecution,
+} from '@deepauto/contracts';
 import {
   acceptExecutionCallback,
   beginJobAttempt,
@@ -107,6 +110,19 @@ export function toExecutionStatus(
   status: CliHarnessResult['status'],
 ): ExecutionStatus {
   return executionStatusByHarnessStatus[status];
+}
+
+// 反馈的只读分析同样要求原发起人当前具备仓库权限，且不能切换为代码执行。
+export async function hasQueuedRepositoryPermission(
+  identity: ExecutionProfile['identity'],
+  contextSource: string | undefined,
+  reader: GitHubRepositoryPermissionReader | undefined,
+  target: Parameters<typeof hasGitHubCodePermission>[1],
+) {
+  if (contextSource === 'FEEDBACK') {
+    if (identity !== 'REPOSITORY_ANALYSIS') return false;
+  } else if (identity !== 'code') return true;
+  return hasGitHubCodePermission(reader, target);
 }
 
 function assertCallbackTtl(value: number): void {
@@ -283,13 +299,17 @@ export async function executeQueuedGitHubActionsJob(
     );
     if (!authority) return await reject('EXECUTION_AUTHORITY_DENIED');
     if (
-      profile.identity === 'code' &&
-      !(await hasGitHubCodePermission(dependencies.codePermissionReader, {
-        repository: dependencies.configuredRepository,
-        repositoryId,
-        githubUserId: authority.githubUserId,
-        githubLogin: authority.githubLogin,
-      }))
+      !(await hasQueuedRepositoryPermission(
+        profile.identity,
+        job.invocation.larkMessage?.contextSource,
+        dependencies.codePermissionReader,
+        {
+          repository: dependencies.configuredRepository,
+          repositoryId,
+          githubUserId: authority.githubUserId,
+          githubLogin: authority.githubLogin,
+        },
+      ))
     )
       return await reject('REPOSITORY_PERMISSION_DENIED');
 

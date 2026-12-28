@@ -1,6 +1,6 @@
-import { createHash, randomBytes } from 'node:crypto';
 import {
   type CodexFeishuCallback,
+  type CodexFeishuGeneration,
   type CodexSmokeCallback,
   codexFeishuCallbackSchema,
   codexFeishuCapabilityId,
@@ -25,13 +25,10 @@ import {
   observedExecutionWhere,
   recordMissingExecutionResult,
 } from './execution-binding';
-import { canAccessFeishuExecution } from './execution-bootstrap';
 import {
-  type BootstrapScope,
   codeExecutionCapabilityWhere,
   type ExecutionRunIdentity,
   executionBindingWhere,
-  executionWorkflowScope,
   type FeishuExecutionScope,
   runWorkflowScope,
 } from './execution-scope';
@@ -48,14 +45,20 @@ import {
   type PrismaClient,
 } from './generated/prisma/client';
 import { beginJobAttemptInTransaction } from './job-lifecycle';
+import { settleCodeTask } from './lark-code-supplement';
+import { settleLarkCodexSupplements } from './lark-codex-supplement';
 import {
   type QueuedExecutionPreflight,
   verifyClaimedExecution,
 } from './queued-execution';
 
 export {
+  consumeExecutionBootstrapCapability,
+  createExecutionBootstrapCapability,
   type ExecutionBootstrap,
+  type ExecutionBootstrapCapability,
   getActiveExecutionBootstrap,
+  hashExecutionBootstrapCapability,
 } from './execution-bootstrap';
 export {
   codeExecutionCapabilityWhere,
@@ -91,6 +94,8 @@ export type ExecutionCallbackResult = {
 };
 
 type CallbackAcceptanceOptions = {
+  codeRepository?: string;
+  generation?: CodexFeishuGeneration;
   executionId?: string;
   externalRunId?: bigint;
   externalRunAttempt?: number | null;
@@ -126,20 +131,6 @@ export type ActiveBoundExecution = {
   actorId: string;
 };
 
-export type ExecutionBootstrapCapability = {
-  value: string;
-  hash: string;
-};
-
-export function createExecutionBootstrapCapability(): ExecutionBootstrapCapability {
-  const value = randomBytes(32).toString('base64url');
-  return { value, hash: hashExecutionBootstrapCapability(value) };
-}
-
-export function hashExecutionBootstrapCapability(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
 export async function recordExecutionExternalRun(
   prisma: PrismaClient,
   executionId: string,
@@ -174,106 +165,6 @@ export async function bindExecutionToExternalRun(
     select: { id: true },
   });
   return execution !== null;
-}
-
-export async function consumeExecutionBootstrapCapability(
-  prisma: PrismaClient,
-  executionId: string,
-  capability: string,
-  externalRunId: bigint,
-  externalRunAttempt: number,
-  now = new Date(),
-  scope?: BootstrapScope,
-): Promise<boolean> {
-  const feishu = typeof scope === 'object' && 'feishu' in scope;
-  const smoke = typeof scope === 'object' && 'smokeWorkspaceId' in scope;
-  if (
-    (smoke && externalRunAttempt !== codexSmokeRunAttempt) ||
-    (feishu && externalRunAttempt !== codexFeishuRunAttempt)
-  )
-    return false;
-  const capabilityHash = hashExecutionBootstrapCapability(capability);
-  const where = executionWorkflowScope(scope);
-  const activeClaim = {
-    status: 'RUNNING' as const,
-    callbackClaim: { usedAt: null, expiresAt: { gt: now } },
-    cancellationRequest: { is: null },
-    AND: [
-      where,
-      {
-        attempt: {
-          status: AttemptStatus.RUNNING,
-          job: { status: JobStatus.RUNNING, cancelledAt: null },
-        },
-      },
-    ],
-  };
-  return prisma.$transaction(async (transaction) => {
-    const unclaimed = {
-      id: executionId,
-      ...activeClaim,
-      ...(!scope || (typeof scope === 'object' && 'codeRepositoryId' in scope)
-        ? { capabilityId: 'repository.change-pr.v1' }
-        : {}),
-      externalRunId: null,
-      bootstrapCapabilityHash: capabilityHash,
-      bootstrapUsedAt: null,
-      bootstrapExpiresAt: { gt: now },
-    };
-    if (feishu) {
-      const candidate = await transaction.execution.findFirst({
-        where: unclaimed,
-        select: {
-          attempt: {
-            select: {
-              job: {
-                select: {
-                  invocation: {
-                    select: {
-                      actorId: true,
-                      larkMessage: { select: { senderOpenId: true } },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-      });
-      if (
-        !candidate ||
-        !(await canAccessFeishuExecution(
-          transaction,
-          scope.feishu,
-          candidate.attempt.job.invocation,
-        ))
-      )
-        return false;
-    }
-    const consumed = await transaction.execution.updateMany({
-      where: unclaimed,
-      data: {
-        externalRunId,
-        externalRunAttempt,
-        bootstrapCapabilityHash: null,
-        bootstrapUsedAt: now,
-      },
-    });
-    if (consumed.count === 1) return true;
-    // Question bootstraps are single-use even when the same Run repeats the request.
-    if (smoke || feishu) return false;
-
-    const execution = await transaction.execution.findFirst({
-      where: {
-        id: executionId,
-        ...activeClaim,
-        externalRunId,
-        externalRunAttempt,
-      },
-      select: { id: true },
-    });
-    return execution !== null;
-  });
 }
 
 export type ExecutionCallbackByExecutionIdInput =
@@ -497,8 +388,26 @@ export async function startQueuedJobExecution(
       input,
     );
     const data = executionStartData({ ...input, capabilitySnapshot }, now);
+    const { invocation } = input.expectedJob;
+    const code =
+      capabilitySnapshot.id === 'repository.change-pr.v1' &&
+      invocation.source === 'FEISHU' &&
+      invocation.anchor === 'MESSAGE' &&
+      invocation.larkMessage &&
+      ['CHAT', 'PLAN_EXECUTION', 'GITHUB_AUTOMATION'].includes(
+        invocation.larkMessage.kind,
+      );
+    if (code && (!input.authority.bindingId || !input.authority.bindingVersion))
+      throw new Error('CODE_AUTHORITY_UNAVAILABLE');
     return transaction.execution.create({
-      data: { ...data, attemptId: attempt.id },
+      data: {
+        ...data,
+        attemptId: attempt.id,
+        ...(code && {
+          codeBindingId: input.authority.bindingId,
+          codeBindingVersion: input.authority.bindingVersion,
+        }),
+      },
       include: { callbackClaim: true },
     });
   });
@@ -696,6 +605,7 @@ export async function acceptCodexFeishuCallback(
   const callback = codexFeishuCallbackSchema.parse({
     attemptId: input.attemptId,
     result: input.result,
+    generation: input.generation,
   });
   return acceptCodexQuestionCallback(
     prisma,
@@ -800,6 +710,7 @@ function acceptCodexQuestionCallback(
         ? callback.result.answerText
         : undefined),
     input.officeDeliveryInvocationId,
+    'generation' in callback ? callback.generation : undefined,
   );
 }
 
@@ -809,6 +720,7 @@ async function acceptWorkflowCallback(
   run?: ExecutionRunIdentity,
   answerText?: string,
   officeDeliveryInvocationId?: string,
+  generation?: CodexFeishuGeneration,
 ): Promise<ExecutionCallbackResult> {
   const now = input.now ?? new Date();
   const capabilityWhere = runWorkflowScope(run);
@@ -862,7 +774,9 @@ async function acceptWorkflowCallback(
     externalRunId: run?.externalRunId,
     externalRunAttempt: run?.externalRunAttempt,
     capabilityWhere,
+    codeRepository: run?.codeRepository,
     answerText,
+    generation,
     rejectCancellation: Boolean(run?.feishu),
     officeDeliveryInvocationId,
   };
@@ -956,6 +870,7 @@ async function acceptExecutionCallbackWithOptions(
         attemptId: true,
         externalRunId: true,
         capabilityId: true,
+        codeSupplementPhase: true,
       },
     });
 
@@ -969,6 +884,7 @@ async function acceptExecutionCallbackWithOptions(
     // lost, however, we cannot prove the first run had no side effects.
     const retryable =
       result.retryable &&
+      !execution.codeSupplementPhase &&
       !options.expiredCallback &&
       execution.capabilityId !== codexSmokeCapabilityId &&
       !isFeishuCodexCapability(execution.capabilityId);
@@ -978,7 +894,13 @@ async function acceptExecutionCallbackWithOptions(
         execution.capabilityId === 'repository.change-pr.v1') &&
       attempt.number <= maximumAutomaticRetries;
     let cancellationRequested = false;
-    if (options.rejectCancellation || mayRetry) {
+    const codexQuestion = execution.capabilityId === codexFeishuCapabilityId;
+    if (
+      options.rejectCancellation ||
+      mayRetry ||
+      codexQuestion ||
+      execution.codeSupplementPhase
+    ) {
       // Cancellation takes the Job row lock before writing its intent.
       // A code failure eligible for retry must not use a pre-lock observation.
       const activeJobs = await transaction.$queryRaw<Array<{ id: string }>>`
@@ -996,6 +918,31 @@ async function acceptExecutionCallbackWithOptions(
       if (options.rejectCancellation && cancellationRequested)
         return { accepted: false };
     }
+    if (
+      execution.codeSupplementPhase &&
+      ((cancellationRequested && result.status === 'COMPLETED') ||
+        !(await settleCodeTask(
+          transaction,
+          execution.id,
+          result,
+          options.codeRepository,
+        )))
+    )
+      return { accepted: false };
+    if (
+      codexQuestion &&
+      !(await settleLarkCodexSupplements(
+        transaction,
+        execution.id,
+        options.expiredCallback
+          ? 'reconciled'
+          : result.status === 'COMPLETED'
+            ? 'completed'
+            : 'failed',
+        options.generation,
+      ))
+    )
+      return { accepted: false };
     if (
       options.rejectCancellation &&
       execution.capabilityId === codexFeishuOfficeCapabilityId
@@ -1022,7 +969,12 @@ async function acceptExecutionCallbackWithOptions(
         cancelledAt: result.status === 'CANCELLED' ? now : undefined,
       },
     });
-    if (updatedJob.count !== 1) return { accepted: false };
+    if (updatedJob.count !== 1) {
+      // 此处问答已持有 Job 行锁并结算补充。状态冲突必须连同补充一起回滚。
+      if (codexQuestion || execution.codeSupplementPhase)
+        throw new Error('CODEX_JOB_TRANSITION_LOST');
+      return { accepted: false };
+    }
 
     if (options.officeDeliveryInvocationId) {
       const delivery = await transaction.larkMessage.updateMany({

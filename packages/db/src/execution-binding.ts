@@ -1,4 +1,5 @@
 import { type ExecutionStatus, Prisma } from './generated/prisma/client';
+import { developmentTargetSelect } from './github-automation';
 
 const storedPolicy = {
   capabilityId: true,
@@ -45,8 +46,8 @@ export const executionBindingSelect = {
               repositoryId: true,
               source: true,
               anchor: true,
-              githubAutomationRequest: { select: { id: true } },
-              larkMessage: { select: { kind: true } },
+              githubAutomationRequest: { select: developmentTargetSelect },
+              larkMessage: { select: { id: true, kind: true, chatType: true } },
               larkDocComment: {
                 select: {
                   workspaceId: true,
@@ -80,6 +81,29 @@ export async function recordMissingExecutionResult(
   const { workspaceId, actorId, repositoryId } = job.invocation;
   if (binding.capabilityId === 'repository.analyze.v1') {
     if (!repositoryId) throw new Error('INVALID_ANALYSIS_BINDING');
+    const open = await tx.repositoryAnalysis.findFirst({
+      where: {
+        jobId: job.id,
+        workspaceId,
+        actorId,
+        repositoryId,
+        supplementPhase: { not: null },
+      },
+      select: { id: true },
+    });
+    if (open) {
+      // 飞书归属模块初始化时依赖上方的执行字段，延迟加载以避免循环初始化。
+      const { settleLarkAnalysisSupplements } = await import(
+        './lark-task-supplement'
+      );
+      await settleLarkAnalysisSupplements(
+        tx,
+        workspaceId,
+        job.invocationId,
+        binding.id,
+        false,
+      );
+    }
     const closed = await tx.repositoryAnalysis.updateMany({
       where: {
         jobId: job.id,
@@ -94,6 +118,7 @@ export async function recordMissingExecutionResult(
       data: {
         finishedAt: now,
         resultStatus: status === 'CANCELLED' ? null : 'failed',
+        ...(open && { supplementPhase: 'CLOSED' }),
       },
     });
     if (closed.count !== 1) throw new Error('INVALID_ANALYSIS_BINDING');
@@ -151,7 +176,7 @@ export function observedExecutionWhere(
           conversationKey: invocation.conversationKey,
           larkMessage: { is: invocation.larkMessage },
           larkDocComment: { is: invocation.larkDocComment },
-          githubAutomationRequest: { is: null },
+          githubAutomationRequest: { is: invocation.githubAutomationRequest },
         },
       },
     },

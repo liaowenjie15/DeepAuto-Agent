@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { type BaseOperation, requestForBaseOperation } from './base-operations';
+import {
+  type BaseOperation,
+  baseId,
+  baseTableId,
+  requestForBaseOperation,
+} from './base-operations';
 
 const apiResponse = z.object({
   code: z.number(),
@@ -12,6 +17,34 @@ const tenantTokenResponse = z.object({
 });
 const tokenPart = z.string().regex(/^[A-Za-z0-9_-]{8,128}$/);
 const fieldValues = z.record(z.string().min(1).max(128), z.unknown());
+
+export const feedbackBaseTarget = z.strictObject({
+  appToken: baseId,
+  tableId: baseTableId,
+  recordId: z.string().regex(/^rec[A-Za-z0-9_-]{5,125}$/),
+});
+export type FeedbackBaseTarget = z.infer<typeof feedbackBaseTarget>;
+const recordShareMeta = z.object({
+  record_share_token: baseId.optional(),
+  base_token: baseId,
+  table_id: baseTableId,
+  record_id: feedbackBaseTarget.shape.recordId,
+});
+const feedbackRecord = z.object({
+  record: z.object({
+    record_id: feedbackBaseTarget.shape.recordId,
+    fields: z.object({ 'GitHub Actions 链接': z.unknown().optional() }),
+  }),
+});
+const actionsField = z.union([
+  z.string(),
+  z
+    .strictObject({
+      link: z.string().trim().min(1),
+      text: z.string().optional(),
+    })
+    .transform(({ link }) => link),
+]);
 
 export class LarkDataRejectedError extends Error {
   readonly larkCode: number;
@@ -201,6 +234,7 @@ export function createLarkDataClient(configuration: {
       'https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal',
       {
         method: 'POST',
+        redirect: 'error',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           app_id: configuration.appId,
@@ -245,6 +279,51 @@ export function createLarkDataClient(configuration: {
   }
 
   return {
+    // 反馈调查只向 Worker 提供单条定位和关联线索，不进入普通聊天的通用数据工具。
+    feedbackBase: {
+      async resolveShare(
+        shareToken: string,
+      ): Promise<FeedbackBaseTarget | null> {
+        const token = baseId.parse(shareToken);
+        const meta = recordShareMeta.safeParse(
+          await executeRequest(
+            { path: `/base/v3/record_share/${token}/meta`, method: 'GET' },
+            await botAccessToken(),
+          ),
+        );
+        if (
+          !meta.success ||
+          (meta.data.record_share_token !== undefined &&
+            meta.data.record_share_token !== token)
+        )
+          return null;
+        return {
+          appToken: meta.data.base_token,
+          tableId: meta.data.table_id,
+          recordId: meta.data.record_id,
+        };
+      },
+      async getRecord(target: FeedbackBaseTarget) {
+        const { appToken, tableId, recordId } =
+          feedbackBaseTarget.parse(target);
+        const result = feedbackRecord.safeParse(
+          await executeRequest(
+            {
+              path: `/bitable/v1/apps/${appToken}/tables/${tableId}/records/${recordId}`,
+              method: 'GET',
+            },
+            await botAccessToken(),
+          ),
+        );
+        if (!result.success || result.data.record.record_id !== recordId)
+          return null;
+        const value = result.data.record.fields['GitHub Actions 链接'];
+        if (value === undefined || value === null) return { actionsLink: null };
+        const field = actionsField.safeParse(value);
+        if (!field.success) return 'invalid' as const;
+        return { actionsLink: field.data.trim() || null };
+      },
+    },
     async canEditBase(
       appToken: string,
       userAccessToken: string,

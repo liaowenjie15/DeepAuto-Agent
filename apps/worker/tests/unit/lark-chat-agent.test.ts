@@ -1,4 +1,5 @@
 import { beforeEach, expect, mock, test } from 'bun:test';
+import { MockLanguageModelV4 } from 'ai/test';
 import type {
   LarkChatConfiguration,
   LarkChatInput,
@@ -9,6 +10,7 @@ let capturedInstructions = '';
 let capturedPrompt = '';
 let capturedToolNames: string[] = [];
 let failAfterTool = false;
+let interrupted = false;
 let agentGenerateCount = 0;
 let dataResult: unknown = { content: '私人文档正文' };
 let auditFailureAction: string | undefined;
@@ -39,12 +41,21 @@ const {
   claimLarkToolWrite,
   finishLarkToolWrite,
   getLarkBaseFieldWriteCheckpoint,
+  isLarkChatSupplementText,
   larkBaseCreateAction,
   larkBaseFieldCreateAction,
   larkDocumentPermissionScope,
 } = await import('@deepauto/db');
 
+const openSupplements = mock<
+  typeof import('@deepauto/db').openLarkChatSupplements
+>(async () => {});
+const advanceSupplements = mock<
+  typeof import('@deepauto/db').advanceLarkChatSupplements
+>(async () => []);
+
 mock.module('@deepauto/db', () => ({
+  advanceLarkChatSupplements: advanceSupplements,
   authorizeLarkGroupBaseWrite,
   claimLarkToolWrite,
   consumeLarkWriteConfirmation: mock(),
@@ -53,9 +64,11 @@ mock.module('@deepauto/db', () => ({
   finishLarkToolWrite,
   getLarkBaseFieldWriteCheckpoint,
   getLarkUserAccessToken,
+  isLarkChatSupplementText,
   larkBaseCreateAction,
   larkBaseFieldCreateAction,
   larkDocumentPermissionScope,
+  openLarkChatSupplements: openSupplements,
   requestLarkWriteConfirmation: mock(),
 }));
 
@@ -124,31 +137,45 @@ mock.module('@deepauto/lark', () => ({
   },
 }));
 
-class TestToolLoopAgent {
-  constructor(input: {
-    instructions: string;
-    tools: Record<string, unknown>;
-  }) {
-    capturedInstructions = input.instructions;
-    capturedToolNames = Object.keys(input.tools);
-  }
-
-  async generate(input: { prompt: string }): Promise<{ text: string }> {
+// 保留 SDK 的真实步骤循环，只替换模型适配器，以覆盖单步文字回答后的追加。
+const model = new MockLanguageModelV4({
+  doGenerate: async ({ prompt, tools }) => {
     agentGenerateCount += 1;
-    capturedPrompt = input.prompt;
+    capturedInstructions = JSON.stringify(
+      prompt.filter(({ role }) => role === 'system'),
+    );
+    capturedPrompt = JSON.stringify(
+      prompt.filter(({ role }) => role === 'user'),
+    );
+    capturedToolNames = tools?.map(({ name }) => name) ?? [];
     if (failAfterTool) throw new Error('model final response failed');
-    return { text: '模型摘要' };
-  }
-}
-
-mock.module('ai', () => ({
-  ToolLoopAgent: TestToolLoopAgent,
-  isStepCount: mock(),
-  tool: <T>(definition: T) => definition,
-}));
+    return {
+      content: [
+        {
+          type: 'text',
+          text: agentGenerateCount === 1 ? '模型摘要' : '合并回答',
+        },
+      ],
+      finishReason: {
+        unified: interrupted ? 'interrupted' : 'stop',
+        raw: undefined,
+      },
+      usage: {
+        inputTokens: {
+          total: 10,
+          noCache: 10,
+          cacheRead: undefined,
+          cacheWrite: undefined,
+        },
+        outputTokens: { total: 5, text: 5, reasoning: undefined },
+      },
+      warnings: [],
+    };
+  },
+});
 
 mock.module('@ai-sdk/openai', () => ({
-  createOpenAI: mock(() => () => ({})),
+  createOpenAI: mock(() => () => model),
 }));
 
 const { runLarkChatAgent } = await import('../../src/lark-chat-agent');
@@ -191,7 +218,12 @@ beforeEach(() => {
   capturedPrompt = '';
   capturedToolNames = [];
   failAfterTool = false;
+  interrupted = false;
   agentGenerateCount = 0;
+  model.doGenerateCalls.length = 0;
+  openSupplements.mockClear();
+  advanceSupplements.mockReset();
+  advanceSupplements.mockResolvedValue([]);
   dataResult = { content: '私人文档正文' };
   auditFailureAction = undefined;
   wikiResolution = { node: { obj_type: 'docx', obj_token: 'doc123456' } };
@@ -199,6 +231,119 @@ beforeEach(() => {
   getLarkUserAccessToken.mockClear();
   createLarkOAuthState.mockClear();
   auditCreate.mockClear();
+});
+
+test('群聊和私聊按入站顺序合并多条补充，只有下一步回答完成才确认，整个过程不提供工具', async () => {
+  for (const chatType of ['group', 'p2p'] as const) {
+    const start = model.doGenerateCalls.length;
+    advanceSupplements.mockResolvedValueOnce([
+      { id: 'first', instruction: '本金一千元' },
+      { id: 'second', instruction: '请用表格展示' },
+    ]);
+    const result = await runLarkChatAgent(
+      prisma,
+      {
+        ...configuration,
+        allowedGroupChatIds: ['chat-1'],
+      },
+      { ...input, chatType, chatId: 'chat-1', instruction: '解释一下复利' },
+    );
+    expect(result.text).toBe('合并回答');
+    expect(model.doGenerateCalls).toHaveLength(start + 2);
+    expect(openSupplements.mock.calls.at(-1)?.[1]).toMatchObject({
+      chatType,
+      invocationId: input.invocationId,
+      actorId: input.actorId,
+    });
+    expect(
+      advanceSupplements.mock.calls.slice(-2).map((call) => call[2].consumed),
+    ).toEqual([[], ['first', 'second']]);
+    expect(JSON.stringify(model.doGenerateCalls[start]?.prompt)).not.toContain(
+      '本金一千元',
+    );
+    expect(capturedPrompt).toContain('解释一下复利');
+    expect(capturedPrompt).toContain('本金一千元');
+    expect(capturedPrompt).toContain('请用表格展示');
+    expect(capturedPrompt.indexOf('本金一千元')).toBeLessThan(
+      capturedPrompt.indexOf('请用表格展示'),
+    );
+    for (const call of model.doGenerateCalls.slice(start))
+      expect(call.tools ?? []).toHaveLength(0);
+  }
+});
+
+test('持续追加沿用五步预算，最后一步只确认消费，不再取件', async () => {
+  let next = 0;
+  advanceSupplements.mockImplementation(async (_db, _scope, step) =>
+    step.canContinue
+      ? [{ id: String(++next), instruction: '补充合成示例' }]
+      : [],
+  );
+  await runLarkChatAgent(prisma, configuration, {
+    ...input,
+    chatId: 'chat-1',
+    instruction: '解释一下复利',
+  });
+  expect(agentGenerateCount).toBe(5);
+  expect(next).toBe(4);
+  expect(advanceSupplements.mock.calls.at(-1)?.[2]).toEqual({
+    consumed: ['4'],
+    canContinue: false,
+  });
+});
+
+test('模型已收到补充但请求失败时不确认消费，数据库回调错误也不能被 SDK 当成成功', async () => {
+  const question = { ...input, chatId: 'chat-1', instruction: '解释一下复利' };
+  advanceSupplements.mockImplementationOnce(async () => {
+    failAfterTool = true;
+    return [{ id: 'pending', instruction: '请举例' }];
+  });
+  await expect(
+    runLarkChatAgent(prisma, configuration, question),
+  ).rejects.toThrow('model final response failed');
+  expect(
+    advanceSupplements.mock.calls.some((call) => call[2].consumed?.length),
+  ).toBe(false);
+  expect(advanceSupplements.mock.calls.at(-1)?.[2]).toEqual({
+    notDelivered: [],
+    canContinue: false,
+  });
+  failAfterTool = false;
+  advanceSupplements.mockRejectedValueOnce(
+    new Error('supplement audit failed'),
+  );
+  await expect(
+    runLarkChatAgent(prisma, configuration, question),
+  ).rejects.toThrow('supplement audit failed');
+});
+
+test('模型补答中断时不能把草稿当成最终答案或确认消费', async () => {
+  advanceSupplements.mockImplementationOnce(async () => {
+    interrupted = true;
+    return [{ id: 'partial', instruction: '请举例' }];
+  });
+  await expect(
+    runLarkChatAgent(prisma, configuration, {
+      ...input,
+      chatId: 'chat-1',
+      instruction: '解释一下复利',
+    }),
+  ).rejects.toThrow('LARK_CHAT_ANSWER_INCOMPLETE');
+  expect(advanceSupplements.mock.calls.at(-1)?.[2]).toEqual({
+    consumed: [],
+    canContinue: false,
+  });
+});
+
+test('私人文档结果与显式代码操作不会开放补充窗口', async () => {
+  await runLarkChatAgent(prisma, configuration, { ...input, chatId: 'chat-1' });
+  await runLarkChatAgent(prisma, configuration, {
+    ...input,
+    chatId: 'chat-1',
+    instruction: '帮我创建 PR',
+  });
+  expect(openSupplements).not.toHaveBeenCalled();
+  expect(capturedToolNames).toContain('openPullRequest');
 });
 
 test('leaves group PR admission to the Gateway when GitHub automation is enabled', async () => {

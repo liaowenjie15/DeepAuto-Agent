@@ -123,3 +123,19 @@ it('rejects merges and production deployment', () => {
     '.github/workflows/deepauto-execute.yml: must not deploy production infrastructure',
   );
 });
+
+it('交付必须先通过检查、核对变更并领取授权', () => {
+  const workflow = readFileSync(executionWorkflowPath, 'utf8');
+  for (const guard of [
+    `"$CHECKS_OUTCOME" == 'success'`,
+    '"$CHECKS_DIGEST" == "$(sha256sum',
+    `elif [[ "$validation_ok" != 'true' ]]`,
+    '[[ "$checked_diff" != "$committed_diff" ]]',
+    '! authorize_delivery',
+  ]) {
+    const root = fixture(workflow.replace(guard, 'false'));
+    expect(inspectWorkflowBoundary(root)).toContain(
+      '.github/workflows/deepauto-execute.yml: both PR paths require successful postflight before delivery',
+    );
+  }
+});

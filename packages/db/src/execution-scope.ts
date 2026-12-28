@@ -10,6 +10,7 @@ export type ExecutionRunIdentity = {
   externalRunId: bigint;
   externalRunAttempt: number;
   codeRepositoryId?: string;
+  codeRepository?: string;
   smokeWorkspaceId?: string;
   feishu?: FeishuExecutionScope;
 };
@@ -23,12 +24,38 @@ export type FeishuExecutionScope = {
 
 export type BootstrapScope =
   | 'repository.analyze.v1'
-  | { analysisRepositoryId: string }
-  | { codeRepositoryId: string }
+  | { analysisRepositoryId: string; analysisSupplements?: boolean }
+  | { codeRepositoryId: string; codeBaseSha?: string }
   | { smokeWorkspaceId: string }
   | { feishu: FeishuExecutionScope };
 
-export const codeExecutionCapabilityWhere: Prisma.ExecutionWhereInput = {
+const developmentJob = {
+  capabilityId: 'repository.change-pr.v1',
+  planConfirmation: { is: null },
+  repositoryAnalysis: { is: null },
+  invocation: {
+    source: 'FEISHU',
+    anchor: 'MESSAGE',
+    larkDocComment: { is: null },
+    larkMessage: {
+      is: {
+        kind: 'GITHUB_AUTOMATION',
+        chatType: 'GROUP',
+        processingState: 'WAITING_PR',
+        githubAutomationRequest: { is: { developmentBaseSha: { not: null } } },
+      },
+    },
+    githubAutomationRequest: {
+      is: {
+        developmentBaseSha: { not: null },
+        larkMessageId: { not: null },
+        authorizationSnapshot: { is: { source: 'FEISHU_OAUTH' } },
+      },
+    },
+  },
+} satisfies Prisma.JobWhereInput;
+
+const originalCodeCapabilityWhere: Prisma.ExecutionWhereInput = {
   AND: [
     {
       OR: [
@@ -113,6 +140,16 @@ export const codeExecutionCapabilityWhere: Prisma.ExecutionWhereInput = {
   ],
 };
 
+export const codeExecutionCapabilityWhere: Prisma.ExecutionWhereInput = {
+  OR: [
+    originalCodeCapabilityWhere,
+    {
+      capabilityId: 'repository.change-pr.v1',
+      attempt: { job: developmentJob },
+    },
+  ],
+};
+
 // Only historical code may reach the null-ID compatibility path. The router
 // additionally requires a current Attempt, code anchor, policy and Run binding.
 export const executionBindingWhere: Prisma.ExecutionWhereInput = {
@@ -160,6 +197,7 @@ export function executionWorkflowScope(
             job: {
               invocation: { repositoryId: scope.codeRepositoryId },
               OR: [
+                developmentJob,
                 {
                   capabilityId: 'repository.change-pr.v1',
                   planConfirmation: {

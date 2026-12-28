@@ -21,8 +21,11 @@ import {
   createGitHubAppRepositoryPermissionReader,
   createGitHubAppWorkflowController,
   createGitHubInstallationAccessToken,
+  createGitHubMergeProvider,
   createGitHubOAuthProvider,
+  createGitHubRepositoryBaseReader,
   type GitHubAppCredentials,
+  hasGitHubCodePermission,
 } from '@deepauto/github';
 import {
   createFeishuClient,
@@ -608,6 +611,9 @@ export function parseGatewayConfiguration(
       parsed.data,
       githubAppCredentials,
     );
+    const githubCodePermissionReader = githubAppCredentials
+      ? createGitHubAppRepositoryPermissionReader(githubAppCredentials)
+      : undefined;
     const lark = requireCompleteGroup({
       appId: parsed.data.LARK_APP_ID,
       appSecret: parsed.data.LARK_APP_SECRET,
@@ -727,9 +733,45 @@ export function parseGatewayConfiguration(
         githubWorkspaceId: parsed.data.GITHUB_WORKSPACE_ID,
         githubBotMention: parsed.data.GITHUB_BOT_MENTION,
         githubBotUserId: parsed.data.GITHUB_BOT_USER_ID,
+        codeTasks:
+          githubActions && lark && githubCodePermissionReader && codexProxy
+            ? {
+                workspaceId: lark.workspaceId,
+                appId: lark.appId,
+                tenantKey: lark.tenantKey,
+                allowedGroupChatIds,
+                repository: githubActions.oidcTrustPolicy.repository,
+                repositoryId: githubActions.oidcTrustPolicy.repositoryId,
+                hasPermission: (identity) =>
+                  hasGitHubCodePermission(githubCodePermissionReader, identity),
+              }
+            : undefined,
         githubAutomation:
           githubAutomation && githubAppCredentials
             ? {
+                development:
+                  githubActions &&
+                  lark &&
+                  codexProxy &&
+                  githubActions.oidcTrustPolicy.repository ===
+                    githubAutomation.repository &&
+                  githubActions.oidcTrustPolicy.repositoryId ===
+                    githubAutomation.repositoryId
+                    ? {
+                        readBase: createGitHubRepositoryBaseReader(
+                          githubAppCredentials,
+                          githubAutomation.repository,
+                          githubAutomation.repositoryId,
+                        ),
+                        inspectEditable: createGitHubMergeProvider(
+                          githubAppCredentials,
+                          {
+                            repository: githubAutomation.repository,
+                            repositoryId: githubAutomation.repositoryId,
+                          },
+                        ).inspectEditable,
+                      }
+                    : undefined,
                 repository: githubAutomation.repository,
                 repositoryId: githubAutomation.repositoryId,
                 permissionReader:
@@ -750,9 +792,7 @@ export function parseGatewayConfiguration(
         githubPullRequestInspector: githubAppCredentials
           ? createGitHubAppPullRequestInspector(githubAppCredentials)
           : undefined,
-        githubCodePermissionReader: githubAppCredentials
-          ? createGitHubAppRepositoryPermissionReader(githubAppCredentials)
-          : undefined,
+        githubCodePermissionReader,
         githubPullRequestReviewReader: githubAppCredentials
           ? createGitHubAppPullRequestReviewReader(githubAppCredentials)
           : undefined,
@@ -763,6 +803,17 @@ export function parseGatewayConfiguration(
             ? {
                 enabled:
                   parsed.data.LARK_REPOSITORY_ANALYSIS_ENABLED === 'true',
+                supplements: githubCodePermissionReader && {
+                  workspaceId: lark.workspaceId,
+                  appId: lark.appId,
+                  tenantKey: lark.tenantKey,
+                  allowedGroupChatIds,
+                  hasPermission: (identity) =>
+                    hasGitHubCodePermission(
+                      githubCodePermissionReader,
+                      identity,
+                    ),
+                },
                 cipher: createLarkTokenCipher(lark.encryptionKey),
                 oidcTrustPolicy: workflowTrustPolicy(
                   'repository.analyze.v1',
@@ -796,7 +847,13 @@ export function parseGatewayConfiguration(
           : undefined,
         codexProxy,
         codexSmoke,
-        codexFeishu,
+        codexFeishu: codexFeishu && {
+          ...codexFeishu,
+          supplementPilot: codexPilot && {
+            memberId: codexPilot.memberId,
+            groupChatId: codexPilot.groupChatId,
+          },
+        },
         codexFeishuOffice,
         pilotAdmission,
         larkOAuth: lark
@@ -841,6 +898,8 @@ export async function startGatewayRuntime(
 ): Promise<GatewayRuntime> {
   const prisma = dependencies.prisma ?? configuration.appConfiguration.prisma;
   const larkConfiguration = configuration.lark;
+  const analysis = configuration.appConfiguration.repositoryAnalysis;
+  const code = configuration.appConfiguration.codeTasks;
   let ownedRedis: ReturnType<typeof createRedisConnection> | undefined;
   let larkLeader: LarkIngressLeader | undefined;
   let closed = false;
@@ -879,6 +938,18 @@ export async function startGatewayRuntime(
                 prisma,
                 {
                   ...larkConfiguration,
+                  repositoryAnalysisEnabled: analysis?.enabled,
+                  codeRepository: code && {
+                    repository: code.repository,
+                    repositoryId: code.repositoryId,
+                  },
+                  analysisRepository:
+                    analysis?.enabled && analysis.supplements
+                      ? {
+                          repository: analysis.oidcTrustPolicy.repository,
+                          repositoryId: analysis.oidcTrustPolicy.repositoryId,
+                        }
+                      : undefined,
                   client: createFeishuClient(larkConfiguration),
                   office:
                     office && officeOperations

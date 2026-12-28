@@ -56,6 +56,41 @@ const workflowRunSchema = z.object({
   run_attempt: z.number().int().positive().optional(),
 });
 
+const runAttemptLookup = workflowRunLookupSchema.required().extend({
+  repository: repositorySchema.regex(/^[\w-]+\/(?!\.{1,2}$)[\w.-]+$/),
+});
+const jobStep = z.object({
+  number: z.number().int().positive(),
+  name: z.string().min(1).max(1024),
+  status: z.enum(['queued', 'in_progress', 'completed']),
+  conclusion: z.string().nullable(),
+});
+const attemptJobs = z.object({
+  total_count: z.number().int().nonnegative(),
+  jobs: z
+    .array(
+      z.object({
+        id: z.number().int().positive(),
+        run_id: z.number().int().positive(),
+        run_attempt: z.number().int().positive(),
+        name: z.string().min(1).max(1024),
+        status: z.enum([
+          'queued',
+          'in_progress',
+          'completed',
+          'waiting',
+          'requested',
+          'pending',
+        ]),
+        conclusion: z.string().nullable(),
+        steps: z.array(jobStep).max(256).optional(),
+      }),
+    )
+    .max(100),
+});
+
+export type GitHubWorkflowJob = z.infer<typeof attemptJobs>['jobs'][number];
+
 export type GitHubAppCredentials = z.infer<typeof appCredentialsSchema>;
 export type GitHubAppInstallationPermissions = z.input<
   typeof installationPermissionsSchema
@@ -265,6 +300,54 @@ export async function getGitHubWorkflowRun(
     ...(workflowRun.run_attempt === undefined
       ? {}
       : { runAttempt: workflowRun.run_attempt }),
+  };
+}
+
+// 调查仅允许读取已绑定的具体轮次。重跑之后 latest 可能属于另一轮。
+export function createGitHubAppRunJobsReader(
+  credentials: GitHubAppCredentials,
+  options: GitHubAppClientOptions = {},
+) {
+  return async (
+    input: z.input<typeof runAttemptLookup>,
+  ): Promise<GitHubWorkflowJob[]> => {
+    const { repository, runId, runAttempt } = runAttemptLookup.parse(input);
+    const access = await createGitHubInstallationAccessToken(
+      credentials,
+      repository,
+      options,
+      { actions: 'read' },
+    );
+    const request = options.fetch ?? fetch;
+    const response = await request(
+      `${apiUrl(options)}/repos/${repository}/actions/runs/${runId}/attempts/${runAttempt}/jobs?per_page=100`,
+      {
+        redirect: 'error',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${access.token}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+      },
+    );
+    if (!response.ok)
+      throw failGitHubRequest(response, 'workflow attempt jobs');
+    const { jobs, total_count } = attemptJobs.parse(await response.json());
+    // 三个受控工作流均在一页内。不能把截断的响应或重复编号视作完整证据。
+    if (
+      total_count !== jobs.length ||
+      new Set(jobs.map((job) => job.id)).size !== jobs.length ||
+      jobs.some(
+        (job) =>
+          job.run_id !== runId ||
+          job.run_attempt !== runAttempt ||
+          (job.steps &&
+            new Set(job.steps.map((step) => step.number)).size !==
+              job.steps.length),
+      )
+    )
+      throw new Error('Workflow attempt jobs could not be verified');
+    return jobs;
   };
 }
 

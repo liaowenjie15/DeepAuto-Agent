@@ -57,15 +57,16 @@ const reportSchema = z.strictObject({
   markdown: z.string().min(1).max(16_000),
 });
 
-export function startLarkAttachmentRuntime(
+type AttachmentDependencies = {
+  resources?: LarkMessageResourceClient;
+  storage?: PrivateArtifactStorage;
+  inspect?: typeof inspectInboundAttachment;
+};
+
+export function createLarkAttachmentReader(
   prisma: PrismaClient,
   config: AttachmentRuntimeConfiguration,
-  client: FeishuClient,
-  dependencies: {
-    resources?: LarkMessageResourceClient;
-    storage?: PrivateArtifactStorage;
-    inspect?: typeof inspectInboundAttachment;
-  } = {},
+  dependencies: AttachmentDependencies = {},
 ) {
   const resources =
     dependencies.resources ?? createLarkMessageResourceClient(config);
@@ -73,78 +74,11 @@ export function startLarkAttachmentRuntime(
     dependencies.storage ??
     new PrivateArtifactStorage(config.policy.storageRoot, config.cipher);
   const inspect = dependencies.inspect ?? inspectInboundAttachment;
-  let lastMaintenance = 0;
-  let maintenance: Promise<void> | undefined;
-  let stopped = false;
-  let work: Promise<void> | undefined;
-  let deliveries: Promise<void> | undefined;
   const authorized = (messageId: string, claimed = true) =>
     prisma.$transaction((tx) =>
       authorizeAttachmentMessage(tx, config, messageId, claimed),
     );
 
-  async function registerReport(
-    messageId: string,
-    text: string,
-    producerKey: string,
-    sourceAnalysisId?: string,
-  ) {
-    if (unsafeAttachmentText(text))
-      throw new Error('Artifact content rejected');
-    const id = randomUUID();
-    const message = await authorized(messageId);
-    if (!message) return null;
-    const bytes = Buffer.from(text, 'utf8');
-    if (bytes.length > config.policy.artifactMaxBytes)
-      throw new Error('Artifact exceeds budget');
-    const objectKey = randomUUID();
-    const registered = await registerTaskArtifact(prisma, config, {
-      id,
-      messageId,
-      objectKey,
-      producerKey,
-      sourceAnalysisId,
-      staging: true,
-      manifest: {
-        version: 'task-artifact.v1',
-        name: 'DeepAuto-report.md',
-        mediaType: 'text/markdown',
-        size: bytes.length,
-        sha256: createHash('sha256').update(bytes).digest('hex'),
-      },
-    });
-    if (!registered || !registered.created)
-      return registered?.artifact.state === 'READY'
-        ? registered.artifact
-        : null;
-    try {
-      await storage.put(
-        bytes,
-        attachmentObjectContext(
-          {
-            workspaceId: config.workspaceId,
-            actorId: message.invocation.actorId,
-            id,
-          },
-          'artifact',
-        ),
-        objectKey,
-      );
-      if (!(await authorized(messageId)))
-        throw new Error('Artifact authorization changed');
-      return await prisma.taskArtifact.update({
-        where: { id },
-        data: { state: 'READY' },
-      });
-    } catch (error) {
-      await storage.remove(objectKey).catch(() => undefined);
-      await prisma.taskArtifact.updateMany({
-        where: { id, state: 'STAGING', workspaceId: config.workspaceId },
-        data: { state: 'UNKNOWN', held: true },
-      });
-      throw error;
-    }
-  }
   async function prepare(messageId: string, publicId?: string) {
     let selected = await resolveAttachmentInput(
       prisma,
@@ -215,6 +149,147 @@ export function startLarkAttachmentRuntime(
     );
     return selected;
   }
+
+  async function modelInput(
+    selected: NonNullable<Awaited<ReturnType<typeof prepare>>>,
+    question: string,
+  ) {
+    const parts: Array<
+      | { type: 'text'; text: string }
+      | {
+          type: 'file';
+          data: { type: 'data'; data: Buffer };
+          mediaType: string;
+        }
+    > = [];
+    let textBytes = Buffer.byteLength(question);
+    let imagePixels = 0;
+    for (const row of selected.attachments) {
+      if (
+        row.state !== 'READY' ||
+        !row.objectKey ||
+        !row.sha256 ||
+        !row.size ||
+        !row.detectedType
+      )
+        throw new Error('Attachment is not ready');
+      const bytes = await storage.get(
+        {
+          objectKey: row.objectKey,
+          size: row.size,
+          sha256: row.sha256,
+        },
+        attachmentObjectContext(row, 'inbound'),
+      );
+      if (row.detectedType.startsWith('image/')) {
+        if (bytes.length < 24) throw new Error('Image object rejected');
+        imagePixels += bytes.readUInt32BE(16) * bytes.readUInt32BE(20);
+        parts.push({
+          type: 'text',
+          text: 'This layout contains only locally checked, redrawn text. All original pixels were masked. Do not infer colors, icons, people, or unrecognized content.',
+        });
+        parts.push({
+          type: 'file',
+          data: { type: 'data', data: bytes },
+          mediaType: row.detectedType,
+        });
+      } else {
+        const content = new TextDecoder('utf-8', {
+          fatal: true,
+        }).decode(bytes);
+        textBytes += bytes.length;
+        if (unsafeAttachmentText(content))
+          throw new Error('Attachment content rejected');
+        parts.push({
+          type: 'text',
+          text: JSON.stringify(
+            selected.message.contextSource === 'FEEDBACK'
+              ? { content }
+              : { attachment: row.publicId, content },
+          ),
+        });
+      }
+    }
+    return { parts, textBytes, imagePixels };
+  }
+
+  return { resources, storage, authorized, prepare, modelInput };
+}
+
+export function startLarkAttachmentRuntime(
+  prisma: PrismaClient,
+  config: AttachmentRuntimeConfiguration,
+  client: FeishuClient,
+  dependencies: AttachmentDependencies = {},
+) {
+  const reader = createLarkAttachmentReader(prisma, config, dependencies);
+  const { resources, storage, authorized, prepare, modelInput } = reader;
+  let lastMaintenance = 0;
+  let maintenance: Promise<void> | undefined;
+  let stopped = false;
+  let work: Promise<void> | undefined;
+  let deliveries: Promise<void> | undefined;
+  async function registerReport(
+    messageId: string,
+    text: string,
+    producerKey: string,
+    sourceAnalysisId?: string,
+  ) {
+    if (unsafeAttachmentText(text))
+      throw new Error('Artifact content rejected');
+    const id = randomUUID();
+    const message = await authorized(messageId);
+    if (!message) return null;
+    const bytes = Buffer.from(text, 'utf8');
+    if (bytes.length > config.policy.artifactMaxBytes)
+      throw new Error('Artifact exceeds budget');
+    const objectKey = randomUUID();
+    const registered = await registerTaskArtifact(prisma, config, {
+      id,
+      messageId,
+      objectKey,
+      producerKey,
+      sourceAnalysisId,
+      staging: true,
+      manifest: {
+        version: 'task-artifact.v1',
+        name: 'DeepAuto-report.md',
+        mediaType: 'text/markdown',
+        size: bytes.length,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+      },
+    });
+    if (!registered) return null;
+    if (!registered.created)
+      return registered.artifact.state === 'READY' ? registered.artifact : null;
+    try {
+      await storage.put(
+        bytes,
+        attachmentObjectContext(
+          {
+            workspaceId: config.workspaceId,
+            actorId: message.invocation.actorId,
+            id,
+          },
+          'artifact',
+        ),
+        objectKey,
+      );
+      if (!(await authorized(messageId)))
+        throw new Error('Artifact authorization changed');
+      return await prisma.taskArtifact.update({
+        where: { id },
+        data: { state: 'READY' },
+      });
+    } catch (error) {
+      await storage.remove(objectKey).catch(() => undefined);
+      await prisma.taskArtifact.updateMany({
+        where: { id, state: 'STAGING', workspaceId: config.workspaceId },
+        data: { state: 'UNKNOWN', held: true },
+      });
+      throw error;
+    }
+  }
   async function process() {
     const message = await claimNextAttachmentMessage(prisma, config);
     if (!message) return;
@@ -230,22 +305,22 @@ export function startLarkAttachmentRuntime(
       );
       const attachmentCommand =
         /^\/attachment\s+(F_[a-f0-9]{32})\s+(.+)$/isu.exec(instruction);
-      if (artifactCommand) {
+      if (artifactCommand?.[1]) {
         const artifact = await queueArtifactDelivery(
           prisma,
           config,
           message.id,
-          artifactCommand[1]!,
+          artifactCommand[1],
         );
         text = artifact
           ? `产物 ${artifact.publicId} 已进入独立交付流程；以飞书实际收到的文件为准。`
           : '产物不可用、超出配额、投递待核验或当前成员无权访问。';
-      } else if (exportCommand) {
+      } else if (exportCommand?.[1]) {
         const analysis = await getAnalysisForArtifact(
           prisma,
           config,
           message.id,
-          exportCommand[1]!,
+          exportCommand[1],
         );
         if (!analysis) text = '分析报告不可用或当前成员无权访问。';
         else {
@@ -272,7 +347,7 @@ export function startLarkAttachmentRuntime(
         const publicId = attachmentCommand?.[1];
         const selected = await prepare(message.id, publicId);
         if (
-          !selected ||
+          !selected?.attachments[0] ||
           selected.attachments.some(
             (row) =>
               row.state !== 'READY' ||
@@ -291,7 +366,7 @@ export function startLarkAttachmentRuntime(
             question === '已发送附件，请确认接收。' ||
             !question.replace(/@_user_\d+/g, '').trim()
           ) {
-            text = `附件已校验接收：${ids}，原始附件保留 7 天。请使用 /attachment ${selected.attachments[0]!.publicId} <问题> 明确处理要求。`;
+            text = `附件已校验接收：${ids}，原始附件保留 7 天。请使用 /attachment ${selected.attachments[0].publicId} <问题> 明确处理要求。`;
           } else if (
             Buffer.byteLength(question) > 2_000 ||
             unsafeAttachmentText(question) ||
@@ -311,50 +386,10 @@ export function startLarkAttachmentRuntime(
             text =
               '附件已过期、权限或状态变化、回合已处理或工作区模型预算用尽；未读取附件进入模型。';
           } else {
-            const parts: Array<
-              | { type: 'text'; text: string }
-              | {
-                  type: 'file';
-                  data: { type: 'data'; data: Buffer };
-                  mediaType: string;
-                }
-            > = [];
-            let textBytes = Buffer.byteLength(question);
-            let imagePixels = 0;
-            for (const row of selected.attachments) {
-              const bytes = await storage.get(
-                {
-                  objectKey: row.objectKey!,
-                  size: row.size!,
-                  sha256: row.sha256!,
-                },
-                attachmentObjectContext(row, 'inbound'),
-              );
-              if (row.detectedType?.startsWith('image/')) {
-                if (bytes.length < 24) throw new Error('Image object rejected');
-                imagePixels += bytes.readUInt32BE(16) * bytes.readUInt32BE(20);
-                parts.push({
-                  type: 'text',
-                  text: '以下图片是本地已检查文字及其位置重绘的布局视图，全部原始像素已遮蔽；不能据此判断原图颜色、图标、人物或未识别内容。',
-                });
-                parts.push({
-                  type: 'file',
-                  data: { type: 'data', data: bytes },
-                  mediaType: row.detectedType,
-                });
-              } else {
-                const content = new TextDecoder('utf-8', {
-                  fatal: true,
-                }).decode(bytes);
-                textBytes += bytes.length;
-                if (unsafeAttachmentText(content))
-                  throw new Error('Attachment content rejected');
-                parts.push({
-                  type: 'text',
-                  text: JSON.stringify({ attachment: row.publicId, content }),
-                });
-              }
-            }
+            const { parts, textBytes, imagePixels } = await modelInput(
+              selected,
+              question,
+            );
             if (imagePixels > 4_000_000) {
               text =
                 '附件已接收，但图片总像素超过本次模型预算（400万像素），请裁出需要分析的截图区域；本次未向模型传输图片。';
@@ -625,6 +660,7 @@ export function startLarkAttachmentRuntime(
   const timer = setInterval(tick, 1000);
   tick();
   return {
+    reader,
     async close() {
       stopped = true;
       clearInterval(timer);

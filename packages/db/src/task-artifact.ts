@@ -42,7 +42,7 @@ export async function registerTaskArtifact(
       input.messageId,
       false,
     );
-    if (!message) return null;
+    if (!message || message.contextSource === 'FEEDBACK') return null;
     const existing = await tx.taskArtifact.findUnique({
       where: { producerKey: input.producerKey },
     });
@@ -181,6 +181,7 @@ export async function getAnalysisForArtifact(
     const analysis = await tx.repositoryAnalysis.findFirst({
       where: {
         publicId,
+        feedbackAuthorizationId: null,
         workspaceId: config.workspaceId,
         actorId: message.invocation.actorId,
         appId: config.appId,
@@ -192,11 +193,11 @@ export async function getAnalysisForArtifact(
         reportEncrypted: { not: null },
       },
     });
-    if (!analysis) return null;
+    if (!analysis?.reportEncrypted) return null;
     const report = repositoryAnalysisResultSchema.parse(
       JSON.parse(
         config.cipher.decrypt(
-          analysis.reportEncrypted!,
+          analysis.reportEncrypted,
           analysisAAD(analysis, 'report'),
         ),
       ),

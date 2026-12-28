@@ -36,6 +36,7 @@ enum LarkProcessingState {
   COMPLETED
   FAILED
   UNKNOWN
+  RECORDED
 }
 
 enum LarkChatType {
@@ -55,6 +56,35 @@ enum LarkMessageKind {
   ARTIFACT_CONTROL
   CODEX_FEISHU_QA
   CODEX_FEISHU_OFFICE
+  FEEDBACK
+  SUPPLEMENT
+}
+
+enum LarkSupplementState {
+  PENDING
+  PROCESSING
+  CONSUMED
+  NOT_INCLUDED
+  UNKNOWN
+}
+
+enum CodexSupplementPhase {
+  OPEN
+  FIRST_RUNNING
+  SECOND_READY
+  SECOND_RUNNING
+  CLOSED
+}
+
+enum LarkSupplementExclusionReason {
+  ANALYSIS_MODEL_BUDGET
+  CODE_TARGET
+  CODE_SCOPE
+}
+
+enum CodeSupplementPhase {
+  OPEN
+  CLOSED
 }
 
 enum LarkCodexCardStage {
@@ -203,6 +233,21 @@ model Workspace {
   createdAt DateTime          @default(now())
   members   WorkspaceMember[]
   repositories WorkspaceRepository[]
+  feedbackChats LarkFeedbackChat[]
+}
+
+model LarkFeedbackChat {
+  workspaceId String
+  appId       String
+  tenantKey   String
+  chatId      String
+  windowSeconds Int @default(600)
+  maxInvestigations Int @default(5)
+  windowStartedAt DateTime?
+  windowCount Int @default(0)
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@id([workspaceId, appId, tenantKey])
 }
 
 enum LarkNotificationState {
@@ -327,6 +372,7 @@ model GitHubAuthorizationSnapshot {
   member                WorkspaceMember          @relation(fields: [actorId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
   binding               GitHubIdentityBinding?   @relation(fields: [githubIdentityBindingId], references: [id], onDelete: Restrict)
   automationRequests    GitHubAutomationRequest[]
+  feedbackAnalysis      RepositoryAnalysis?
   docComment            LarkDocComment?
   mergeRequest          PrMergeRequest?
 
@@ -529,6 +575,19 @@ model LarkMessage {
   codexCardMessageId String?
   codexCardClaimedAt DateTime?
   finalText          String?
+  feedbackContentDigestEncrypted String?
+  // 仅本地普通问答开启。空值表示未接入，false 表示已停止接收、正在收尾。
+  acceptingSupplements Boolean?
+  supplementTargetId String?
+  supplementTarget   LarkMessage? @relation("LarkChatSupplements", fields: [supplementTargetId], references: [id], onDelete: NoAction)
+  supplements        LarkMessage[] @relation("LarkChatSupplements")
+  supplementExecutionId String?
+  supplementExecution Execution? @relation(fields: [supplementExecutionId], references: [id], onDelete: NoAction)
+  supplementState    LarkSupplementState?
+  supplementBindingId String?
+  supplementBindingVersion Int?
+  supplementBatch    Int?
+  supplementExclusionReason LarkSupplementExclusionReason?
   processingState    LarkProcessingState @default(QUEUED)
   processingStartedAt DateTime?
   processingFinishedAt DateTime?
@@ -547,6 +606,8 @@ model LarkMessage {
   ingressSequence    BigInt @unique @default(autoincrement())
 
   @@unique([appId, tenantKey, messageId])
+  @@index([supplementTargetId, supplementState, ingressSequence], map: "LarkMessage_supplements_idx")
+  @@index([supplementExecutionId, supplementState, ingressSequence], map: "LarkMessage_codex_supplements_idx")
   @@index([appId, tenantKey, chatId])
   @@index([processingState, processingStartedAt])
   @@index([processingState, createdAt])
@@ -568,6 +629,10 @@ model GitHubAutomationRequest {
   repositoryId             String
   targetKind               GitHubAutomationTargetKind
   pullRequestNumber        Int?
+  // 只有新受理的飞书开发请求固定基准。旧请求、评审与 GitHub 评论不补建任务。
+  developmentBaseSha       String?
+  headRef                  String?
+  headSha                  String?
   state                    GitHubAutomationRequestState @default(QUEUED)
   createdAt                DateTime                     @default(now())
   invocation               Invocation                   @relation(fields: [invocationId], references: [id], onDelete: Cascade)
@@ -706,6 +771,16 @@ model JobAttempt {
 model Execution {
   id              String                    @id @default(cuid())
   attemptId       String                    @unique
+  // 仅协商过补充协议的飞书问答有值。执行结果仍由 status 和回调凭证裁定。
+  codexSupplementPhase CodexSupplementPhase?
+  codeSupplementPhase CodeSupplementPhase?
+  codeSupplementBatch Int @default(0)
+  codeModelBatch      Int @default(0)
+  codeBindingId       String?
+  codeBindingVersion  Int?
+  codeBaseSha         String?
+  codeDeliveryClaimedAt DateTime?
+  codexSupplements LarkMessage[]
   status          ExecutionStatus           @default(RUNNING)
   externalRunId   BigInt?                   @unique
   externalRunAttempt Int?
@@ -844,6 +919,9 @@ model AuditEvent {
 // Report/checkpoint content is encrypted separately from generic artifacts.
 model RepositoryAnalysis {
   id                  String @id @default(cuid())
+  supplementPhase     CodexSupplementPhase?
+  feedbackAuthorizationId String? @unique
+  feedbackAuthorization GitHubAuthorizationSnapshot? @relation(fields: [feedbackAuthorizationId], references: [id], onDelete: Restrict)
   publicId            String @unique @default(dbgenerated("('A_' || replace(gen_random_uuid()::text, '-', ''))"))
   jobId               String @unique
   workspaceId         String

@@ -3,6 +3,7 @@ import {
   codexFeishuCapabilityId,
   codexFeishuOfficeCapabilityId,
   codexFeishuPilotTextSchema,
+  codexFeishuSupplementTextSchema,
   codexSmokeRepositoryId,
   createAdmittedSnapshot,
   type InboundAttachmentReference,
@@ -16,7 +17,17 @@ import type {
   PrismaClient,
 } from './generated/prisma/client';
 import { enqueueInvocationJob, invocationJobData } from './invocation-service';
+import type { AnalysisRepository, CodeReply } from './lark-active-task';
+import { inboundAttachmentData } from './lark-attachment';
+import { reserveLarkFeedback } from './lark-feedback';
+import { isSafeAnalysisQuestion } from './lark-repository-analysis';
 import { parseLarkTaskControlCommand } from './lark-task-control-command';
+import {
+  admitLarkChatSupplement,
+  githubAutomationGroupContext,
+  isLarkSupplementCandidate,
+  settleLarkChatSupplements,
+} from './lark-task-supplement';
 import type { LarkTokenCipher } from './lark-token-cipher';
 
 type LarkAnchor = {
@@ -26,7 +37,6 @@ type LarkAnchor = {
   messageId: string;
 };
 
-const githubAutomationGroupContext = 'GITHUB_AUTOMATION_GROUP';
 const githubAutomationRoutePrefix = 'GITHUB_AUTOMATION_ROUTE:';
 type LarkScope = { appId: string; tenantKey: string; workspaceId: string };
 
@@ -232,18 +242,190 @@ function isUniqueConstraintError(error: unknown): boolean {
 // 只有已确定的准入拒绝可以正常结束事件。数据访问异常必须传回入站层。
 export class LarkMessageAdmissionRejected extends Error {}
 
+type LarkMessageIdentity = {
+  authorized: AuthorizedInvocation;
+  anchor: LarkAnchor;
+  senderOpenId: string;
+  chatType: 'p2p' | 'group';
+};
+
+async function readExistingLarkMessage(
+  prisma: PrismaClient,
+  input: LarkMessageIdentity,
+) {
+  const existing = await prisma.larkMessage.findUnique({
+    where: {
+      appId_tenantKey_messageId: {
+        appId: input.anchor.appId,
+        tenantKey: input.anchor.tenantKey,
+        messageId: input.anchor.messageId,
+      },
+    },
+    select: {
+      chatId: true,
+      senderOpenId: true,
+      chatType: true,
+      kind: true,
+      contextSource: true,
+      id: true,
+      invocationId: true,
+      invocation: {
+        select: {
+          workspaceId: true,
+          actorId: true,
+          sourceEventId: true,
+          conversationKey: true,
+          job: { select: { id: true, capabilityId: true } },
+        },
+      },
+    },
+  });
+  // 同一事务里的入队记录也有唯一约束。查不到原消息就不能认定是重投。
+  if (!existing) throw new Error('Lark message creation was not returned');
+  if (
+    existing.chatId !== input.anchor.chatId ||
+    existing.senderOpenId !== input.senderOpenId ||
+    existing.chatType !== (input.chatType === 'p2p' ? 'P2P' : 'GROUP') ||
+    existing.invocation.workspaceId !== input.authorized.workspaceId ||
+    existing.invocation.actorId !== input.authorized.actorId ||
+    existing.invocation.sourceEventId !== input.authorized.sourceEventId ||
+    existing.invocation.conversationKey !== input.authorized.conversationKey
+  ) {
+    throw new LarkMessageAdmissionRejected('Lark message identity conflict');
+  }
+  return existing;
+}
+
+export function feedbackDigestContext(
+  workspaceId: string,
+  actorId: string,
+  anchor: LarkAnchor,
+) {
+  return JSON.stringify([
+    'feedback-content.v1',
+    workspaceId,
+    actorId,
+    anchor.appId,
+    anchor.tenantKey,
+    anchor.chatId,
+    anchor.messageId,
+  ]);
+}
+
+// 首次受理只保存消息定位信息及加密摘要，重投沿用首次记录，不覆盖核验依据。
+export async function recordLarkFeedback(
+  prisma: PrismaClient,
+  input: LarkMessageIdentity & {
+    messageType: 'text' | 'post' | 'image' | 'file';
+    feedbackContentDigest: string;
+    cipher: LarkTokenCipher;
+    canAccept: () => boolean;
+  },
+): Promise<void> {
+  const { authorized, anchor, senderOpenId, canAccept } = input;
+  const { workspaceId, actorId, conversationKey, sourceEventId } = authorized;
+  const { appId, tenantKey, chatId, messageId } = anchor;
+  if (
+    authorized.source !== 'feishu' ||
+    authorized.anchor !== 'message' ||
+    input.chatType !== 'group' ||
+    !/^[a-f0-9]{64}$/.test(input.feedbackContentDigest) ||
+    sourceEventId !== `${appId}:${tenantKey}:${messageId}` ||
+    conversationKey !== `feishu:${appId}:${tenantKey}:${chatId}:${messageId}`
+  )
+    throw new LarkMessageAdmissionRejected('Invalid feedback identity');
+
+  try {
+    await prisma.$transaction(async (tx) => {
+      if (!canAccept()) return;
+      const admission = await reserveLarkFeedback(tx, {
+        workspaceId,
+        appId,
+        tenantKey,
+        chatId,
+        actorId,
+        senderOpenId,
+      });
+      if (admission === 'denied') return;
+      const accepted = admission === 'accepted';
+      const recorded = await tx.invocation.create({
+        data: {
+          source: 'FEISHU',
+          workspaceId,
+          actorId,
+          conversationKey,
+          anchor: 'MESSAGE',
+          // 统一请求要求非空说明，固定标签避免持久化未 @ 的群消息正文。
+          instruction: 'Feishu feedback',
+          sourceEventId,
+          receivedAt: new Date(authorized.receivedAt),
+          larkMessage: {
+            create: {
+              appId,
+              tenantKey,
+              chatId,
+              messageId,
+              senderOpenId,
+              chatType: 'GROUP',
+              kind: 'FEEDBACK',
+              contextSource: 'FEEDBACK',
+              feedbackContentDigestEncrypted: accepted
+                ? input.cipher.encrypt(
+                    input.feedbackContentDigest,
+                    feedbackDigestContext(workspaceId, actorId, anchor),
+                  )
+                : null,
+              processingState: accepted ? 'QUEUED' : 'RECORDED',
+              acknowledgement: accepted ? 'PENDING' : 'SKIPPED',
+              finalReply: accepted ? 'PENDING' : 'SKIPPED',
+              notifications: {
+                create: {
+                  workspaceId,
+                  kind: accepted ? 'FEEDBACK_CARD' : 'FEEDBACK_LIMIT',
+                  version: '1',
+                },
+              },
+            },
+          },
+        },
+        select: { id: true },
+      });
+      await tx.auditEvent.create({
+        data: {
+          workspaceId,
+          actorId,
+          action: accepted ? 'lark.feedback_queued' : 'lark.feedback_limited',
+          metadata: {
+            invocationId: recorded.id,
+            messageType: input.messageType,
+          },
+        },
+      });
+      if (!canAccept()) throw new Error('Ingress lease lost');
+    });
+  } catch (error) {
+    if (!isUniqueConstraintError(error)) throw error;
+    await readExistingLarkMessage(prisma, input);
+  }
+}
+
 export async function createOrGetLarkMessage(
   prisma: PrismaClient,
-  input: {
-    authorized: AuthorizedInvocation;
-    anchor: LarkAnchor;
-    senderOpenId: string;
-    chatType: 'p2p' | 'group';
+  input: LarkMessageIdentity & {
     conversationEnabled?: boolean;
     repositoryAnalysisEnabled?: boolean;
     githubAutomation?: 'reserve' | 'authorized';
     githubAutomationGroup?: boolean;
     codexFeishu?: { idempotencyKey: string; officePolicyHash?: string };
+    chatReply?: {
+      rootMessageId?: string;
+      parentMessageId?: string;
+      allowedGroupChatIds: readonly string[];
+      codexPilot?: { memberId: string; groupChatId: string };
+      analysisRepository?: AnalysisRepository;
+      codeReply?: CodeReply;
+      canAccept(): boolean;
+    };
     attachments?: readonly InboundAttachmentReference[];
     attachmentCipher?: LarkTokenCipher;
   },
@@ -377,28 +559,18 @@ export async function createOrGetLarkMessage(
                 : restrictLegacyPullRequest && !conversationProtocol
                   ? githubAutomationGroupContext
                   : 'UNCLASSIFIED'),
-            ...(attachmentReferences.length
+            ...(attachmentReferences.length && input.attachmentCipher
               ? {
                   inboundAttachments: {
-                    create: attachmentReferences.map((reference, index) => ({
-                      workspaceId: input.authorized.workspaceId,
-                      actorId: input.authorized.actorId,
-                      index,
-                      kind: reference.kind,
-                      referenceEncrypted: input.attachmentCipher!.encrypt(
-                        JSON.stringify(reference),
-                        JSON.stringify([
-                          'attachment-reference.v1',
-                          input.authorized.workspaceId,
-                          input.authorized.actorId,
-                          input.anchor.appId,
-                          input.anchor.tenantKey,
-                          input.anchor.messageId,
-                          index,
-                        ]),
-                      ),
-                      expiresAt: new Date(Date.now() + 7 * 86400_000),
-                    })),
+                    create: inboundAttachmentData(
+                      {
+                        ...input.anchor,
+                        workspaceId: input.authorized.workspaceId,
+                        actorId: input.authorized.actorId,
+                        cipher: input.attachmentCipher,
+                      },
+                      attachmentReferences,
+                    ),
                   },
                 }
               : {}),
@@ -470,6 +642,120 @@ export async function createOrGetLarkMessage(
         },
       );
     }
+    const reply = input.chatReply;
+    const pilot = reply?.codexPilot;
+    const pilotScope =
+      pilot &&
+      (input.chatType === 'group'
+        ? pilot.groupChatId === input.anchor.chatId
+        : pilot.memberId === input.authorized.actorId);
+    const ordinaryCandidate = isLarkSupplementCandidate(
+      input.authorized.instruction,
+      !pilotScope,
+    );
+    const analysisCandidate =
+      !!reply?.analysisRepository &&
+      isLarkSupplementCandidate(input.authorized.instruction);
+    const codeReply = reply?.codeReply;
+    const codeCandidate =
+      codeReply &&
+      (codeReply.link ||
+        isLarkSupplementCandidate(input.authorized.instruction));
+    if (
+      reply &&
+      (kind === 'CHAT' ||
+        kind === 'CONVERSATION' ||
+        (kind === 'GITHUB_AUTOMATION' &&
+          input.githubAutomation === 'reserve' &&
+          codeReply?.reserve)) &&
+      (ordinaryCandidate || analysisCandidate || codeCandidate)
+    ) {
+      return await prisma.$transaction(
+        async (tx): Promise<PersistedLarkMessage> => {
+          // 并发补充须先串行，再分配入站序号，避免先提交的高序号跨模型步骤超车。
+          await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(
+            hashtext(${input.authorized.workspaceId}), hashtext(${input.authorized.conversationKey})
+          )`;
+          // 先用固定说明为不合规的云端候选消息占位，避免拒收后数据库仍留有原文。
+          const detail = codeReply?.link;
+          const instruction =
+            detail && detail !== 'invalid'
+              ? detail.instruction
+              : input.authorized.instruction;
+          const safeText =
+            codexFeishuSupplementTextSchema.safeParse(instruction).success &&
+            (!detail || isLarkSupplementCandidate(instruction));
+          const storeText =
+            !detail &&
+            safeText &&
+            ((!reply.analysisRepository && !codeReply) ||
+              isSafeAnalysisQuestion(instruction));
+          const created = await tx.invocation.create(
+            storeText || codeReply?.reserve
+              ? query
+              : {
+                  ...query,
+                  data: {
+                    ...query.data,
+                    instruction: 'Feishu supplement not included',
+                  },
+                },
+          );
+          if (!created.larkMessage)
+            throw new Error('Lark message creation was not returned');
+          const ids = {
+            invocationId: created.id,
+            larkMessageId: created.larkMessage.id,
+          };
+          const supplement = await admitLarkChatSupplement(tx, {
+            ...ids,
+            ...input.anchor,
+            instruction,
+            safeText,
+            codeReply: codeReply && {
+              ...codeReply,
+              only: !!detail || (!ordinaryCandidate && !analysisCandidate),
+            },
+            codexPilot: reply.codexPilot,
+            analysisRepository: reply.analysisRepository,
+            analysisOnly: !ordinaryCandidate,
+            workspaceId: input.authorized.workspaceId,
+            actorId: input.authorized.actorId,
+            conversationKey: input.authorized.conversationKey,
+            senderOpenId: input.senderOpenId,
+            chatType: input.chatType,
+            rootMessageId: reply.rootMessageId,
+            parentMessageId: reply.parentMessageId,
+            allowedGroupChatIds: reply.allowedGroupChatIds,
+          });
+          if (
+            !storeText &&
+            supplement !== 'NOT_INCLUDED' &&
+            (!codeReply?.reserve || supplement === 'PENDING')
+          )
+            await tx.invocation.update({
+              where: {
+                id: created.id,
+                workspaceId: input.authorized.workspaceId,
+                actorId: input.authorized.actorId,
+              },
+              data: {
+                instruction:
+                  supplement === 'PENDING'
+                    ? instruction
+                    : input.authorized.instruction,
+              },
+            });
+          if (!reply.canAccept()) throw new Error('LARK_INGRESS_LEASE_LOST');
+          return {
+            ...ids,
+            kind: supplement ? 'SUPPLEMENT' : kind,
+            created: true,
+          };
+        },
+        { isolationLevel: 'ReadCommitted' },
+      );
+    }
     const invocation = await prisma.invocation.create(query);
     if (!invocation.larkMessage)
       throw new Error('Lark message creation was not returned');
@@ -482,46 +768,7 @@ export async function createOrGetLarkMessage(
   } catch (error) {
     if (!isUniqueConstraintError(error)) throw error;
 
-    const existing = await prisma.larkMessage.findUnique({
-      where: {
-        appId_tenantKey_messageId: {
-          appId: input.anchor.appId,
-          tenantKey: input.anchor.tenantKey,
-          messageId: input.anchor.messageId,
-        },
-      },
-      select: {
-        chatId: true,
-        senderOpenId: true,
-        chatType: true,
-        kind: true,
-        contextSource: true,
-        id: true,
-        invocationId: true,
-        invocation: {
-          select: {
-            workspaceId: true,
-            actorId: true,
-            sourceEventId: true,
-            conversationKey: true,
-            job: { select: { id: true, capabilityId: true } },
-          },
-        },
-      },
-    });
-    // 同一事务里的入队记录也有唯一约束。查不到原消息就不能认定是重投。
-    if (!existing) throw new Error('Lark message creation was not returned');
-    if (
-      existing.chatId !== input.anchor.chatId ||
-      existing.senderOpenId !== input.senderOpenId ||
-      existing.chatType !== (input.chatType === 'p2p' ? 'P2P' : 'GROUP') ||
-      existing.invocation.workspaceId !== input.authorized.workspaceId ||
-      existing.invocation.actorId !== input.authorized.actorId ||
-      existing.invocation.sourceEventId !== input.authorized.sourceEventId ||
-      existing.invocation.conversationKey !== input.authorized.conversationKey
-    ) {
-      throw new LarkMessageAdmissionRejected('Lark message identity conflict');
-    }
+    const existing = await readExistingLarkMessage(prisma, input);
     const job = existing.invocation.job;
     if (
       (existing.kind === 'CODEX_FEISHU_QA' &&
@@ -638,16 +885,25 @@ export type ClaimedLarkMessage = {
   actorId: string;
   senderOpenId: string;
   instruction: string;
+  receivedAt: Date;
   conversationProtocol: boolean;
   legacyPullRequestAllowed: boolean;
   conversationKey: string;
   chatType: 'p2p' | 'group';
   anchor: LarkAnchor;
-};
+} & (
+  | { kind: 'FEEDBACK'; feedbackContentDigestEncrypted: string | null }
+  | { kind: Exclude<LarkMessageKind, 'FEEDBACK'> }
+);
 
 export async function claimNextLarkMessage(
   prisma: PrismaClient,
-  input: { appId: string; tenantKey: string; workspaceId: string },
+  input: {
+    appId: string;
+    tenantKey: string;
+    workspaceId: string;
+    feedbackEnabled?: boolean;
+  },
 ): Promise<ClaimedLarkMessage | null> {
   const eligible = await prisma.$queryRaw<Array<{ id: string }>>`
     SELECT message."id"
@@ -655,7 +911,14 @@ export async function claimNextLarkMessage(
     JOIN "Invocation" AS invocation ON invocation."id" = message."invocationId"
     WHERE message."appId" = ${input.appId}
       AND message."tenantKey" = ${input.tenantKey}
-      AND message."kind" IN ('CHAT'::"LarkMessageKind", 'CONVERSATION'::"LarkMessageKind", 'REPOSITORY_ANALYSIS'::"LarkMessageKind")
+      AND (
+        (message."kind" IN ('CHAT', 'CONVERSATION', 'REPOSITORY_ANALYSIS') AND message."contextSource" <> 'FEEDBACK')
+        OR (${input.feedbackEnabled === true} AND message."kind" = 'FEEDBACK' AND message."contextSource" = 'FEEDBACK' AND EXISTS (
+          SELECT 1 FROM "LarkNotification" n WHERE n."messageId" = message."id"
+            AND n."workspaceId" = invocation."workspaceId" AND n."kind" = 'FEEDBACK_CARD'
+            AND n."version" = '1' AND n."state" = 'SENT' AND n."providerMessageId" IS NOT NULL
+        ))
+      )
       AND message."processingState" = 'QUEUED'::"LarkProcessingState"
       AND invocation."workspaceId" = ${input.workspaceId}
       AND NOT EXISTS (
@@ -666,7 +929,10 @@ export async function claimNextLarkMessage(
           AND prior."tenantKey" = message."tenantKey"
           AND prior_invocation."workspaceId" = invocation."workspaceId"
           AND prior_invocation."conversationKey" = invocation."conversationKey"
-          AND prior."kind" IN ('CHAT'::"LarkMessageKind", 'PLAN_EXECUTION'::"LarkMessageKind", 'CONVERSATION'::"LarkMessageKind", 'REPOSITORY_ANALYSIS'::"LarkMessageKind", 'ATTACHMENT'::"LarkMessageKind", 'ARTIFACT_CONTROL'::"LarkMessageKind")
+          AND (prior."kind" IN ('CHAT', 'PLAN_EXECUTION', 'CONVERSATION', 'REPOSITORY_ANALYSIS', 'ATTACHMENT', 'ARTIFACT_CONTROL', 'FEEDBACK')
+              OR (prior."kind"='GITHUB_AUTOMATION' AND prior."processingState"='WAITING_PR'
+                AND EXISTS (SELECT 1 FROM "GitHubAutomationRequest" r JOIN "Job" j ON j."invocationId"=r."invocationId"
+                  WHERE r."larkMessageId"=prior.id AND r."invocationId"=prior."invocationId" AND r."developmentBaseSha" IS NOT NULL)))
           AND prior."processingState" IN (
             'QUEUED'::"LarkProcessingState",
             'CLAIMED'::"LarkProcessingState",
@@ -691,6 +957,7 @@ export async function claimNextLarkMessage(
           workspaceId: true,
           actorId: true,
           instruction: true,
+          receivedAt: true,
           conversationKey: true,
         },
       },
@@ -699,7 +966,15 @@ export async function claimNextLarkMessage(
   if (
     !candidate ||
     candidate.appId !== input.appId ||
-    candidate.tenantKey !== input.tenantKey
+    candidate.tenantKey !== input.tenantKey ||
+    candidate.invocation.workspaceId !== input.workspaceId ||
+    candidate.processingState !== 'QUEUED' ||
+    !['CHAT', 'CONVERSATION', 'REPOSITORY_ANALYSIS', 'FEEDBACK'].includes(
+      candidate.kind,
+    ) ||
+    (candidate.kind === 'FEEDBACK' &&
+      (!input.feedbackEnabled || candidate.contextSource !== 'FEEDBACK')) ||
+    (candidate.kind !== 'FEEDBACK' && candidate.contextSource === 'FEEDBACK')
   )
     return null;
 
@@ -709,7 +984,8 @@ export async function claimNextLarkMessage(
       appId: input.appId,
       tenantKey: input.tenantKey,
       processingState: 'QUEUED',
-      kind: { in: ['CHAT', 'CONVERSATION', 'REPOSITORY_ANALYSIS'] },
+      kind: candidate.kind,
+      contextSource: candidate.contextSource,
       invocation: { workspaceId: input.workspaceId },
     },
     data: { processingState: 'CLAIMED', processingStartedAt: new Date() },
@@ -740,6 +1016,14 @@ export async function claimNextLarkMessage(
     actorId: candidate.invocation.actorId,
     senderOpenId: candidate.senderOpenId,
     instruction: candidate.invocation.instruction,
+    ...(candidate.kind === 'FEEDBACK'
+      ? {
+          kind: candidate.kind,
+          feedbackContentDigestEncrypted:
+            candidate.feedbackContentDigestEncrypted,
+        }
+      : { kind: candidate.kind }),
+    receivedAt: candidate.invocation.receivedAt,
     conversationProtocol:
       candidate.kind === 'CONVERSATION' &&
       candidate.contextSource !== githubAutomationGroupContext,
@@ -764,6 +1048,7 @@ export async function markStaleLarkMessagesUnknown(
     before: Date;
     kind?:
       | 'CHAT'
+      | 'FEEDBACK'
       | 'TASK_CONTROL'
       | 'PLAN_CONTROL'
       | 'PLAN_EXECUTION'
@@ -774,6 +1059,7 @@ export async function markStaleLarkMessagesUnknown(
       | {
           in: Array<
             | 'CHAT'
+            | 'FEEDBACK'
             | 'PLAN_EXECUTION'
             | 'CONVERSATION'
             | 'REPOSITORY_ANALYSIS'
@@ -785,18 +1071,35 @@ export async function markStaleLarkMessagesUnknown(
         };
   },
 ): Promise<number> {
-  const result = await prisma.larkMessage.updateMany({
-    where: {
-      appId: input.appId,
-      tenantKey: input.tenantKey,
-      invocation: { workspaceId: input.workspaceId },
-      kind: input.kind,
-      processingState: 'CLAIMED',
-      processingStartedAt: { lt: input.before },
+  return prisma.$transaction(
+    async (tx) => {
+      const stale = await tx.larkMessage.updateManyAndReturn({
+        where: {
+          appId: input.appId,
+          tenantKey: input.tenantKey,
+          invocation: { workspaceId: input.workspaceId },
+          kind: input.kind,
+          processingState: 'CLAIMED',
+          processingStartedAt: { lt: input.before },
+        },
+        data: {
+          processingState: 'UNKNOWN',
+          processingFinishedAt: new Date(),
+          acceptingSupplements: null,
+        },
+        select: { id: true, kind: true },
+      });
+      await settleLarkChatSupplements(
+        tx,
+        input.workspaceId,
+        stale
+          .filter(({ kind }) => kind === 'CHAT' || kind === 'CONVERSATION')
+          .map(({ id }) => id),
+      );
+      return stale.length;
     },
-    data: { processingState: 'UNKNOWN', processingFinishedAt: new Date() },
-  });
-  return result.count;
+    { isolationLevel: 'ReadCommitted' },
+  );
 }
 
 export async function markStaleLarkDeliveriesUnknown(
@@ -808,6 +1111,7 @@ export async function markStaleLarkDeliveriesUnknown(
     before: Date;
     kind?:
       | 'CHAT'
+      | 'FEEDBACK'
       | 'TASK_CONTROL'
       | 'PLAN_CONTROL'
       | 'PLAN_EXECUTION'
@@ -818,8 +1122,11 @@ export async function markStaleLarkDeliveriesUnknown(
       | {
           in: Array<
             | 'CHAT'
+            | 'FEEDBACK'
             | 'CODEX_FEISHU_QA'
             | 'CODEX_FEISHU_OFFICE'
+            | 'SUPPLEMENT'
+            | 'GITHUB_AUTOMATION'
             | 'PLAN_EXECUTION'
             | 'CONVERSATION'
             | 'REPOSITORY_ANALYSIS'
@@ -913,21 +1220,30 @@ export async function finishLarkProcessing(
     finalText?: string;
   },
 ): Promise<void> {
-  const updated = await prisma.larkMessage.updateMany({
-    where: {
-      id: input.id,
-      processingState: 'CLAIMED',
-      invocation: { workspaceId: input.workspaceId },
+  await prisma.$transaction(
+    async (tx) => {
+      const [updated] = await tx.larkMessage.updateManyAndReturn({
+        where: {
+          id: input.id,
+          processingState: 'CLAIMED',
+          invocation: { workspaceId: input.workspaceId },
+        },
+        data: {
+          acceptingSupplements: null,
+          processingState: input.state,
+          finalText: input.finalText,
+          processingFinishedAt: ['WAITING_PR', 'WAITING_ANALYSIS'].includes(
+            input.state,
+          )
+            ? null
+            : new Date(),
+        },
+        select: { kind: true },
+      });
+      if (!updated) throw new Error('Lark processing claim was lost');
+      if (updated.kind === 'CHAT' || updated.kind === 'CONVERSATION')
+        await settleLarkChatSupplements(tx, input.workspaceId, [input.id]);
     },
-    data: {
-      processingState: input.state,
-      finalText: input.finalText,
-      processingFinishedAt: ['WAITING_PR', 'WAITING_ANALYSIS'].includes(
-        input.state,
-      )
-        ? null
-        : new Date(),
-    },
-  });
-  if (updated.count !== 1) throw new Error('Lark processing claim was lost');
+    { isolationLevel: 'ReadCommitted' },
+  );
 }

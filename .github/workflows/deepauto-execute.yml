@@ -91,7 +91,7 @@ jobs:
           bootstrap_body="$(node -e '
             const value = process.argv[1];
             if (typeof value !== "string" || value.length < 43) process.exit(1);
-            process.stdout.write(JSON.stringify({ capability: value, commentTargetVersion: 1 }));
+            process.stdout.write(JSON.stringify({ capability: value, commentTargetVersion: 1, codeSupplementVersion: 1, baseSha: process.env.GITHUB_SHA }));
           ' "$DEEPAUTO_BOOTSTRAP_CAPABILITY")"
           curl --fail --silent --show-error --output "$bootstrap_file" \
             --header "Authorization: Bearer $oidc_token" \
@@ -141,12 +141,12 @@ jobs:
             fs.writeFileSync(`${stateDirectory}/proxy-token`, session.accessToken, { mode: 0o600 });
           ' "$session_file" "$DEEPAUTO_STATE_DIR"
 
-          cp "$GITHUB_WORKSPACE/.github/scripts/"{comment-pull-target,code-task-postflight,code-task-pr-body}.mjs "$DEEPAUTO_STATE_DIR/"
+          cp "$GITHUB_WORKSPACE/.github/scripts/"{comment-pull-target,code-task-supplement,code-task-postflight,code-task-pr-body}.mjs "$DEEPAUTO_STATE_DIR/"
           cp "$GITHUB_WORKSPACE/.github/prompts/code-task-v1.md" "$DEEPAUTO_STATE_DIR/prompt"
           cp "$GITHUB_WORKSPACE/.deepauto/prompt-layers.json" "$DEEPAUTO_STATE_DIR/prompt-layers.json"
           node "$DEEPAUTO_STATE_DIR/comment-pull-target.mjs" prepare "$DEEPAUTO_STATE_DIR"
-          node -e 'const fs = require("node:fs"); const payload = JSON.parse(fs.readFileSync(process.argv[1],"utf8")); fs.appendFileSync(process.env.GITHUB_OUTPUT, "comment="+(payload.commentDelivery === true)+"\n")' "$bootstrap_file"
-          (cd "$DEEPAUTO_STATE_DIR" && sha256sum authorized-target.json comment-pull-target.mjs code-task-postflight.mjs code-task-pr-body.mjs execution-progress.mjs > control.sha256)
+          node -e 'const fs = require("node:fs"); const payload = JSON.parse(fs.readFileSync(process.argv[1],"utf8")); fs.appendFileSync(process.env.GITHUB_OUTPUT, "comment="+(payload.commentDelivery === true)+"\ncode="+(payload.codeSupplementVersion === 1)+"\n")' "$bootstrap_file"
+          (cd "$DEEPAUTO_STATE_DIR" && sha256sum authorized-target.json comment-pull-target.mjs code-task-supplement.mjs code-task-postflight.mjs code-task-pr-body.mjs execution-progress.mjs > control.sha256)
           echo "manifest=$(sha256sum "$DEEPAUTO_STATE_DIR/control.sha256" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           if [[ "$(cat "$DEEPAUTO_STATE_DIR/authorized-target.json")" == 'null' ]]; then
             echo "base=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
@@ -161,6 +161,8 @@ jobs:
         shell: bash
         env:
           TASK_BASE: ${{ steps.target.outputs.base }}
+          CODE_DELIVERY: ${{ steps.target.outputs.code }}
+          MANIFEST: ${{ steps.target.outputs.manifest }}
         run: |
           set -euo pipefail
           DEEPAUTO_STATE_DIR="$RUNNER_TEMP/$DEEPAUTO_STATE_NAME"
@@ -209,13 +211,13 @@ jobs:
           printf '\nBase ref: origin/%s\n\nTask:\n' "$TASK_BASE" >> "$prompt_file"
           cat "$DEEPAUTO_STATE_DIR/instruction" >> "$prompt_file"
 
-          set +e
+          (cd "$DEEPAUTO_STATE_DIR" && [[ "$(sha256sum control.sha256 | cut -d' ' -f1)" == "$MANIFEST" ]] && sha256sum --check --status control.sha256)
           mkdir -p "$DEEPAUTO_STATE_DIR/model-home"
           chmod 700 "$DEEPAUTO_STATE_DIR/model-home"
           env -u GH_TOKEN -u GITHUB_TOKEN node "$DEEPAUTO_STATE_DIR/execution-progress.mjs" "$DEEPAUTO_STATE_DIR" EXECUTING 1 || true
-          env -i PATH="$PATH" HOME="$DEEPAUTO_STATE_DIR/model-home" \
-            LANG="${LANG:-C.UTF-8}" CODEX_HOME="$codex_home" \
-            DEEPAUTO_CODEX_PROXY_TOKEN="$(cat "$DEEPAUTO_STATE_DIR/proxy-token")" \
+          set +e
+          CODEX_HOME="$codex_home" LANG="${LANG:-C.UTF-8}" \
+            node "$DEEPAUTO_STATE_DIR/code-task-supplement.mjs" run "$DEEPAUTO_STATE_DIR" "$CODE_DELIVERY" \
             codex exec --ephemeral --sandbox workspace-write \
               --output-last-message "$DEEPAUTO_STATE_DIR/agent-final.json" \
               --json --cd "$GITHUB_WORKSPACE" - < "$prompt_file" \
@@ -228,6 +230,7 @@ jobs:
             "$DEEPAUTO_STATE_DIR/bootstrap.json" "$DEEPAUTO_STATE_DIR/instruction" "$prompt_file"
 
       - name: Inspect complete changes and run project checks
+        id: checks
         if: ${{ always() }}
         shell: bash
         env:
@@ -242,6 +245,7 @@ jobs:
             env -u GH_TOKEN -u GITHUB_TOKEN node "$DEEPAUTO_STATE_DIR/execution-progress.mjs" "$DEEPAUTO_STATE_DIR" CHECKING 2 || true
             node "$DEEPAUTO_STATE_DIR/code-task-postflight.mjs" \
               "$DEEPAUTO_STATE_DIR" "origin/$TASK_BASE"
+            echo "digest=$(sha256sum "$DEEPAUTO_STATE_DIR/postflight.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Deliver result and callback
@@ -249,8 +253,12 @@ jobs:
         shell: bash
         env:
           TASK_BASE: ${{ steps.target.outputs.base }}
+          CHECKS_OUTCOME: ${{ steps.checks.outcome }}
+          CHECKS_DIGEST: ${{ steps.checks.outputs.digest }}
+          RUN_STATUS: ${{ job.status }}
           EXISTING_PR: ${{ steps.target.outputs.existing }}
           COMMENT_DELIVERY: ${{ steps.target.outputs.comment }}
+          CODE_DELIVERY: ${{ steps.target.outputs.code }}
           MANIFEST: ${{ steps.target.outputs.manifest }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -259,19 +267,28 @@ jobs:
           if [[ -f "$DEEPAUTO_STATE_DIR/codex-exit" ]]; then
             (cd "$DEEPAUTO_STATE_DIR" && [[ "$(sha256sum control.sha256 | cut -d' ' -f1)" == "$MANIFEST" ]] && sha256sum --check --status control.sha256)
           fi
-          if [[ -f "$DEEPAUTO_STATE_DIR/attempt-id" && -f "$DEEPAUTO_STATE_DIR/postflight.json" ]]; then
-            env -u GH_TOKEN -u GITHUB_TOKEN node "$DEEPAUTO_STATE_DIR/execution-progress.mjs" "$DEEPAUTO_STATE_DIR" DELIVERING 3 || true
-          fi
-          authorize_comment_delivery() {
-            local oidc_response oidc_token
-            [[ "$COMMENT_DELIVERY" == 'true' ]] || return 1
+          authorize_delivery() {
+            local oidc_response oidc_token endpoint body
+            if [[ "$CODE_DELIVERY" == 'true' && "$COMMENT_DELIVERY" == 'false' ]]; then
+              endpoint=code-delivery
+              body="$(node -e '
+                const [attemptId, raw] = process.argv.slice(1);
+                if (!/^(0|[1-9][0-9]*)$/.test(raw)) process.exit(1);
+                process.stdout.write(JSON.stringify({attemptId, batch: Number(raw), action: "delivery"}));
+              ' "$attempt_id" "$(cat "$DEEPAUTO_STATE_DIR/code-batch")")" || return 1
+            elif [[ "$COMMENT_DELIVERY" == 'true' && "$CODE_DELIVERY" == 'false' ]]; then
+              endpoint=comment-delivery
+              body='{}'
+            else
+              return 1
+            fi
             oidc_response="$(curl --fail --silent --show-error \
               --header "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
               "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=deepauto-actions")" || return 1
             oidc_token="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).value)' "$oidc_response")" || return 1
             curl --fail --silent --show-error --output "$DEEPAUTO_STATE_DIR/comment-delivery.json" \
-              --header "Authorization: Bearer $oidc_token" --request POST \
-              "${DEEPAUTO_GATEWAY_URL%/}/github/actions/executions/${EXECUTION_ID}/comment-delivery" || return 1
+              --header "Authorization: Bearer $oidc_token" --header "Content-Type: application/json" --request POST --data "$body" \
+              "${DEEPAUTO_GATEWAY_URL%/}/github/actions/executions/${EXECUTION_ID}/$endpoint" || return 1
             node "$DEEPAUTO_STATE_DIR/comment-pull-target.mjs" authorize "$DEEPAUTO_STATE_DIR"
           }
           callback_status="FAILED"
@@ -301,13 +318,18 @@ jobs:
           if [[ -f "$attempt_file" ]]; then
             attempt_id="$(cat "$attempt_file")"
           fi
-          postflight_file="$DEEPAUTO_STATE_DIR/postflight.json"
-          if [[ -f "$postflight_file" ]]; then
+          postflight_file=""
+          if [[ "$CHECKS_OUTCOME" == 'success' && "$RUN_STATUS" == 'success' && "$CHECKS_DIGEST" =~ ^[a-f0-9]{64}$ ]] && \
+            [[ -f "$DEEPAUTO_STATE_DIR/postflight.json" && "$CHECKS_DIGEST" == "$(sha256sum "$DEEPAUTO_STATE_DIR/postflight.json" | cut -d' ' -f1)" ]]; then
+            postflight_file="$DEEPAUTO_STATE_DIR/postflight.json"
             validation_ok="$(node -e '
               const fs = require("node:fs");
               try {
                 const value = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-                process.stdout.write(value.validationOk === true ? "true" : "false");
+                const valid = value.validationOk === true && Array.isArray(value.checks) && value.checks.length > 0 &&
+                  value.checks.every(item => ["not_run","passed"].includes(item.status)) &&
+                  ["tests_changed","not_needed"].includes(value.testAssessment?.status);
+                process.stdout.write(valid ? "true" : "false");
               } catch { process.stdout.write("false"); }
             ' "$postflight_file")"
           fi
@@ -322,21 +344,20 @@ jobs:
             elif [[ ! -f "$postflight_file" ]]; then
               callback_reason="Code task postflight inspection did not complete"
               append_event "$attempt_id" failed "$callback_reason"
+            elif [[ "$validation_ok" != 'true' ]]; then
+              callback_reason="Code task checks or test assessment did not pass"
+              append_event "$attempt_id" failed "$callback_reason"
             elif [[ "$EXISTING_PR" != 'true' && "$EXISTING_PR" != 'false' ]] || \
               [[ "$(git rev-parse HEAD)" != "$(git rev-parse "origin/$TASK_BASE")" ]]; then
               callback_reason="Approved delivery base changed"
               append_event "$attempt_id" failed "$callback_reason"
             elif [[ -z "$(git status --porcelain)" ]] && git diff --quiet "origin/$TASK_BASE...HEAD"; then
               append_event "$attempt_id" progress 'Codex completed without repository changes'
-              if [[ "$validation_ok" == 'true' ]]; then
-                append_event "$attempt_id" completed
-                callback_status="COMPLETED"
-                callback_reason=""
-              else
-                callback_reason="Code task checks or test assessment did not pass"
-                append_event "$attempt_id" failed "$callback_reason"
-              fi
+              append_event "$attempt_id" completed
+              callback_status="COMPLETED"
+              callback_reason=""
             else
+              env -u GH_TOKEN -u GITHUB_TOKEN node "$DEEPAUTO_STATE_DIR/execution-progress.mjs" "$DEEPAUTO_STATE_DIR" DELIVERING 3 || true
               branch_suffix="$(printf '%s' "$EXECUTION_ID" | sha256sum | cut -c1-16)"
               branch_name="deepauto/execution-$branch_suffix"
               git config user.name 'github-actions[bot]'
@@ -346,12 +367,16 @@ jobs:
                 git commit -m "DeepAuto execution $EXECUTION_ID"
               fi
               commit_sha="$(git rev-parse HEAD)"
-              if [[ "$COMMENT_DELIVERY" != 'false' || "$EXISTING_PR" == 'true' ]] && ! authorize_comment_delivery; then
-                callback_reason="Comment delivery was not authorized"
+              checked_diff="$(node -e 'process.stdout.write(JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")).testAssessment.diffSha256)' "$postflight_file")"
+              committed_diff="$(git diff --full-index --no-ext-diff --no-textconv "origin/$TASK_BASE" HEAD | sha256sum | cut -d' ' -f1)"
+              if [[ "$checked_diff" != "$committed_diff" ]]; then
+                callback_reason="Checked changes differ from the delivery commit"
+                append_event "$attempt_id" failed "$callback_reason"
+              elif [[ "$CODE_DELIVERY" != 'false' || "$COMMENT_DELIVERY" != 'false' || "$EXISTING_PR" == 'true' ]] && ! authorize_delivery; then
+                callback_reason="Delivery was not authorized"
                 append_event "$attempt_id" failed "$callback_reason"
               elif [[ "$EXISTING_PR" == 'true' ]]; then
-                if [[ "$validation_ok" == 'true' ]] && \
-                  pr_url="$(node "$DEEPAUTO_STATE_DIR/comment-pull-target.mjs" deliver "$DEEPAUTO_STATE_DIR")"; then
+                if pr_url="$(node "$DEEPAUTO_STATE_DIR/comment-pull-target.mjs" deliver "$DEEPAUTO_STATE_DIR")"; then
                   append_event "$attempt_id" artifact "$(printf 'commit_sha\t%s' "$commit_sha")"
                   append_event "$attempt_id" artifact "$(printf 'pull_request\t%s' "$pr_url")"
                   append_event "$attempt_id" completed
@@ -364,23 +389,18 @@ jobs:
               elif
                 # shellcheck disable=SC2016
                 git -c credential.helper='!f() { echo username=x-access-token; echo password="$GH_TOKEN"; }; f' \
-                  push origin "HEAD:refs/heads/$branch_name"
+                  push "https://github.com/$GITHUB_REPOSITORY.git" "$commit_sha:refs/heads/$branch_name"
               then
                 append_event "$attempt_id" artifact "$(printf 'commit_sha\t%s' "$commit_sha")"
                 pr_body_file="$DEEPAUTO_STATE_DIR/pr-body.md"
                 if node "$DEEPAUTO_STATE_DIR/code-task-pr-body.mjs" \
                   "$postflight_file" "$pr_body_file" "$commit_sha" && \
-                  pr_url="$(gh pr create --base "$GITHUB_REF_NAME" --head "$branch_name" \
+                  pr_url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$GITHUB_REF_NAME" --head "$branch_name" \
                     --title "DeepAuto execution" --body-file "$pr_body_file")"; then
                   append_event "$attempt_id" artifact "$(printf 'pull_request\t%s' "$pr_url")"
-                  if [[ "$validation_ok" == 'true' ]]; then
-                    append_event "$attempt_id" completed
-                    callback_status="COMPLETED"
-                    callback_reason=""
-                  else
-                    callback_reason="Code task checks or test assessment did not pass"
-                    append_event "$attempt_id" failed "$callback_reason"
-                  fi
+                  append_event "$attempt_id" completed
+                  callback_status="COMPLETED"
+                  callback_reason=""
                 else
                   callback_reason="Pull request creation failed after the branch was pushed"
                   append_event "$attempt_id" failed "$callback_reason"
@@ -418,7 +438,7 @@ jobs:
                 ? "Execution completed successfully."
                 : timedOut
                   ? "Execution exceeded its deadline and will retry."
-                  : "Execution validation failed.",
+                  : reason,
               retryable: timedOut,
               logReference: {
                 provider: "github_actions",

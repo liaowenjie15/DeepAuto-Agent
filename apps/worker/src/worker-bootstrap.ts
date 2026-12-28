@@ -17,6 +17,7 @@ import {
 } from '@deepauto/db';
 import {
   createGitHubAppRepositoryPermissionReader,
+  createGitHubAppRunJobsReader,
   createGitHubAppWorkflowController,
   createGitHubMergeProvider,
   createGitHubRepositoryBaseReader,
@@ -24,7 +25,11 @@ import {
   type GitHubFetch,
   type GitHubWorkflowController,
 } from '@deepauto/github';
-import { createCollaborationClient, createFeishuClient } from '@deepauto/lark';
+import {
+  createCollaborationClient,
+  createFeishuClient,
+  createLarkDataClient,
+} from '@deepauto/lark';
 import {
   GitHubActionsAnalysisExecutor,
   GitHubActionsExecutor,
@@ -508,16 +513,18 @@ export function startWorkerRuntime(
     },
     { prisma, redis, router },
   );
+  const reviewTarget = {
+    repository: configuration.DEEPAUTO_GITHUB_REPOSITORY,
+    repositoryId: configuration.DEEPAUTO_GITHUB_REPOSITORY_ID,
+    workflowRef: 'main' as const,
+  };
+  const feedbackReview = new GitHubActionsReviewExecutor(
+    reviewTarget,
+    remoteController,
+  );
   const reviewRuntime = startPrReviewRuntime(
     prisma,
-    new GitHubActionsReviewExecutor(
-      {
-        repository: configuration.DEEPAUTO_GITHUB_REPOSITORY,
-        repositoryId: configuration.DEEPAUTO_GITHUB_REPOSITORY_ID,
-        workflowRef: 'main',
-      },
-      controller,
-    ),
+    new GitHubActionsReviewExecutor(reviewTarget, controller),
     {
       botUserId: configuration.GITHUB_BOT_USER_ID,
       credentials: {
@@ -528,11 +535,48 @@ export function startWorkerRuntime(
     },
   );
 
+  const attachmentConfig = larkConfiguration && {
+    ...larkConfiguration,
+    enabled: configuration.LARK_ATTACHMENTS_ENABLED === 'true',
+    policy: attachmentPolicySchema.parse({
+      enabled: configuration.LARK_ATTACHMENTS_ENABLED === 'true',
+      storageRoot: configuration.DEEPAUTO_ARTIFACT_STORAGE_ROOT,
+    }),
+  };
+  const attachmentRuntime =
+    attachmentConfig && larkClient
+      ? startLarkAttachmentRuntime(prisma, attachmentConfig, larkClient)
+      : undefined;
+
   const larkChatRuntime = larkBaseConfiguration
     ? startLarkChatRuntime(
         prisma,
         {
           ...(larkConfiguration ?? { ...larkBaseConfiguration, conversation }),
+          feedback:
+            attachmentConfig && attachmentRuntime
+              ? {
+                  ...attachmentConfig,
+                  base: createLarkDataClient(attachmentConfig).feedbackBase,
+                  reader: {
+                    getFeedback: attachmentRuntime.reader.resources.getFeedback,
+                    prepare: attachmentRuntime.reader.prepare,
+                    modelInput: attachmentRuntime.reader.modelInput,
+                  },
+                  permissions: createGitHubAppRepositoryPermissionReader(
+                    githubAppCredentials,
+                    codexOptions,
+                  ),
+                  runs: {
+                    forExecution: router.forFeedbackRun,
+                    review: (input) => feedbackReview.getBoundStatus(input),
+                    jobs: createGitHubAppRunJobsReader(
+                      githubAppCredentials,
+                      codexOptions,
+                    ),
+                  },
+                }
+              : undefined,
           reactionPilotChatId:
             configuration.LARK_DYNAMIC_REACTIONS_ENABLED === 'true'
               ? configuration.LARK_BASE_CLI_CHAT_ID
@@ -573,22 +617,6 @@ export function startWorkerRuntime(
           },
           larkClient,
           router,
-        )
-      : undefined;
-
-  const attachmentRuntime =
-    larkConfiguration && larkClient
-      ? startLarkAttachmentRuntime(
-          prisma,
-          {
-            ...larkConfiguration,
-            enabled: configuration.LARK_ATTACHMENTS_ENABLED === 'true',
-            policy: attachmentPolicySchema.parse({
-              enabled: configuration.LARK_ATTACHMENTS_ENABLED === 'true',
-              storageRoot: configuration.DEEPAUTO_ARTIFACT_STORAGE_ROOT,
-            }),
-          },
-          larkClient,
         )
       : undefined;
 

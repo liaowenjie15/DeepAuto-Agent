@@ -8,6 +8,7 @@ import { z } from 'zod';
 export {
   cancelGitHubWorkflowRun,
   createGitHubAppJwt,
+  createGitHubAppRunJobsReader,
   createGitHubAppWorkflowController,
   createGitHubAppWorkflowDispatcher,
   createGitHubInstallationAccessToken,
@@ -22,6 +23,7 @@ export {
   type GitHubWorkflowController,
   type GitHubWorkflowDispatch,
   type GitHubWorkflowDispatcher,
+  type GitHubWorkflowJob,
   type GitHubWorkflowRun,
   type GitHubWorkflowRunCancellation,
   getGitHubWorkflowRun,

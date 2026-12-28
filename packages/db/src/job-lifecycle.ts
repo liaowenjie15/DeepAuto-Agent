@@ -195,6 +195,7 @@ export async function requeueFailedJob(
       id: jobId,
       status: JobStatus.FAILED,
       cancelledAt: null,
+      attempts: { none: { execution: { codeSupplementPhase: { not: null } } } },
     },
     data: { status: JobStatus.QUEUED },
   });
@@ -268,10 +269,15 @@ export async function requestJobCancellationInTransaction(
         status: AttemptStatus.RUNNING,
       },
     },
-    select: { id: true, status: true },
+    select: { id: true, status: true, codeDeliveryClaimedAt: true },
   });
 
-  if (execution && execution.status !== ExecutionStatus.RUNNING) {
+  // 交付授权与取消使用同一把 Job 锁。授权一旦发出，就不能再保证阻止远端写入。
+  if (
+    execution &&
+    (execution.status !== ExecutionStatus.RUNNING ||
+      execution.codeDeliveryClaimedAt)
+  ) {
     return { accepted: false, state: 'not_cancellable' };
   }
 
@@ -335,15 +341,23 @@ export async function recoverExpiredJobAttempts(
   prisma: PrismaClient,
   expiredBefore: Date,
 ): Promise<string[]> {
+  // 飞书开发运行由统一对账结算。不能按普通租约失效推断远端没有交付。
+  const recoverable = {
+    status: AttemptStatus.RUNNING,
+    startedAt: { lt: expiredBefore },
+    OR: [
+      { execution: { is: null } },
+      {
+        execution: {
+          is: { codeBindingId: null, cancellationRequest: { is: null } },
+        },
+      },
+    ],
+  } satisfies Prisma.JobAttemptWhereInput;
   const candidates = await prisma.jobAttempt.findMany({
     where: {
-      status: AttemptStatus.RUNNING,
-      startedAt: { lt: expiredBefore },
+      ...recoverable,
       job: { status: JobStatus.RUNNING, cancelledAt: null },
-      OR: [
-        { execution: { is: null } },
-        { execution: { is: { cancellationRequest: { is: null } } } },
-      ],
     },
     select: { id: true, jobId: true, number: true },
   });
@@ -351,8 +365,12 @@ export async function recoverExpiredJobAttempts(
 
   for (const attempt of candidates) {
     const recovered = await prisma.$transaction(async (transaction) => {
+      const [active] = await transaction.$queryRaw<{ id: string }[]>`
+        SELECT id FROM "Job" WHERE id = ${attempt.jobId} AND status = 'RUNNING'
+          AND "currentAttemptNumber" = ${attempt.number} AND "cancelledAt" IS NULL FOR UPDATE`;
+      if (!active) return false;
       const failedAttempt = await transaction.jobAttempt.updateMany({
-        where: { id: attempt.id, status: AttemptStatus.RUNNING },
+        where: { id: attempt.id, ...recoverable },
         data: { status: AttemptStatus.FAILED, finishedAt: new Date() },
       });
 
@@ -368,7 +386,7 @@ export async function recoverExpiredJobAttempts(
         data: { status: JobStatus.QUEUED },
       });
 
-      if (requeuedJob.count === 0) return false;
+      if (requeuedJob.count !== 1) throw new Error('JOB_RECOVERY_LOST');
 
       await transaction.execution.updateMany({
         where: { attemptId: attempt.id, status: 'RUNNING' },

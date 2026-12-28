@@ -6,10 +6,26 @@ import {
   type Prisma,
   type PrismaClient,
 } from './generated/prisma/client';
+import { admittedDevelopmentMessage } from './github-automation';
 import {
   requestJobCancellation,
   requestJobCancellationInTransaction,
 } from './job-lifecycle';
+
+export const managedLarkTasks = {
+  kind: {
+    in: [
+      'CHAT',
+      'CONVERSATION',
+      'PLAN_EXECUTION',
+      'GITHUB_AUTOMATION',
+      'REPOSITORY_ANALYSIS',
+      'ATTACHMENT',
+      'ARTIFACT_CONTROL',
+    ],
+  },
+  AND: [admittedDevelopmentMessage],
+} satisfies Prisma.LarkMessageWhereInput;
 
 export type ExecutionControlCommand = 'status' | 'cancel';
 export type ExecutionControlScope = 'self' | 'workspace';
@@ -74,16 +90,7 @@ export async function cancelConversationExecutionTarget(
         larkMessage: {
           appId: input.appId,
           tenantKey: input.tenantKey,
-          kind: {
-            in: [
-              'CHAT',
-              'CONVERSATION',
-              'PLAN_EXECUTION',
-              'REPOSITORY_ANALYSIS',
-              'ATTACHMENT',
-              'ARTIFACT_CONTROL',
-            ],
-          },
+          ...managedLarkTasks,
         },
       },
     },

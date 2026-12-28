@@ -60,12 +60,58 @@ function syntheticBinding(row: ExpectedExecution): ExecutionBinding {
           anchor: source === 'GITHUB' ? 'COMMENT' : 'MESSAGE',
           githubAutomationRequest: null,
           larkDocComment: null,
-          larkMessage: row.kind ? { kind: row.kind } : null,
+          larkMessage: row.kind
+            ? { id: 'message', kind: row.kind, chatType: 'GROUP' }
+            : null,
         },
       },
     },
   };
 }
+
+test('反馈仅可读取开发和分析的原绑定，历史查询不放开取消或对账', async () => {
+  for (const row of executionMatrix) {
+    const probes = executionMatrix.map(executionProbe);
+    const router = createExecutionRouter(probes);
+    const binding = syntheticBinding(row);
+    const allowed =
+      row.id === 'repository.change-pr.v1' ||
+      row.id === 'repository.analyze.v1';
+    expect(Boolean(router.forFeedbackRun(binding))).toBe(allowed);
+    binding.status = 'FAILED';
+    binding.attempt.status = 'FAILED';
+    const { job } = binding.attempt;
+    expect(router.forFeedbackRun(binding)).toBeNull();
+    job.status = 'FAILED';
+    const lookup = router.forFeedbackRun(binding);
+    expect(Boolean(lookup)).toBe(allowed);
+    if (lookup) await expect(lookup()).resolves.toBe('running');
+    expect(router.forControl(binding)).toBeNull();
+    expect(router.forBoundExecution(binding)).toBeNull();
+    job.currentAttemptNumber = 2;
+    job.status = 'RUNNING';
+    expect(Boolean(router.forFeedbackRun(binding))).toBe(allowed);
+    expect(router.forControl(binding)).toBeNull();
+    expect(
+      router.forFeedbackRun({ ...binding, externalRunAttempt: null }),
+    ).toBeNull();
+    expect(
+      router.forFeedbackRun({
+        ...binding,
+        capabilityPolicyHash: '0'.repeat(64),
+      }),
+    ).toBeNull();
+    job.invocation.repositoryId = 'other';
+    expect(router.forFeedbackRun(binding)).toBeNull();
+    for (const probe of probes)
+      expect(probe.calls).toEqual({
+        start: 0,
+        getStatus: Number(allowed && probe.id === row.id),
+        cancel: 0,
+        cancelRun: 0,
+      });
+  }
+});
 
 test('P2-A04: incomplete, duplicate, extra and mismatched adapters fail before work', () => {
   const probes = executionMatrix.map(executionProbe);
@@ -168,5 +214,54 @@ test('P2-D02/F06: only a running, bound historical code Job can use null capabil
       expect(router.forControl(invalid)).toBeNull();
       expect(router.forBoundExecution(invalid)).toBeNull();
     }
+  }
+});
+
+test('仅固定当前飞书群消息和目标的开发请求能沿原运行对账与取消', () => {
+  const row = executionMatrix.find(
+    (item) => item.id === 'repository.change-pr.v1',
+  );
+  if (!row) throw new Error('Missing code capability');
+  const router = createExecutionRouter(executionMatrix.map(executionProbe));
+  const binding = syntheticBinding(row);
+  const { invocation } = binding.attempt.job;
+  invocation.source = 'FEISHU';
+  invocation.anchor = 'MESSAGE';
+  invocation.larkMessage = {
+    id: 'message',
+    kind: 'GITHUB_AUTOMATION',
+    chatType: 'GROUP',
+  };
+  const { repository, repositoryId } = syntheticRepository(row);
+  invocation.githubAutomationRequest = {
+    repository,
+    repositoryId,
+    id: 'request',
+    actorId: invocation.actorId,
+    workspaceId: invocation.workspaceId,
+    invocationId: invocation.id,
+    larkMessageId: 'message',
+    targetKind: 'PULL_REQUEST',
+    pullRequestNumber: 7,
+    headSha: 'a'.repeat(40),
+    headRef: 'feature',
+    developmentBaseSha: 'b'.repeat(40),
+    authorizationSnapshotId: 'snapshot',
+  };
+  expect(router.forBoundExecution(binding)?.profile.id).toBe(row.id);
+  expect(router.forControl(binding)?.profile.id).toBe(row.id);
+  expect(router.forFeedbackRun(binding)).toBeNull();
+  const request = invocation.githubAutomationRequest;
+  for (const change of [
+    { developmentBaseSha: null },
+    { larkMessageId: 'other' },
+    { actorId: 'other' },
+    { repositoryId: 'other' },
+    { headRef: 'main' },
+    { headSha: null },
+  ]) {
+    invocation.githubAutomationRequest = { ...request, ...change };
+    expect(router.forControl(binding)).toBeNull();
+    expect(router.forBoundExecution(binding)).toBeNull();
   }
 });
