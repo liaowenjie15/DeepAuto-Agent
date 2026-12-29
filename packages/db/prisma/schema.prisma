@@ -343,6 +343,7 @@ model WorkspaceMember {
   workspaceId  String
   role         MemberRole @default(MEMBER)
   active       Boolean    @default(true)
+  displayName  String?
   larkOpenId   String?
   githubUserId String?
   githubLogin  String?
@@ -612,6 +613,7 @@ model LarkMessage {
   chatId             String
   messageId          String
   senderOpenId       String
+  mentions           Json?
   chatType           LarkChatType
   kind               LarkMessageKind @default(CHAT)
   publicTaskId       String @unique @default(dbgenerated("('T_' || replace(gen_random_uuid()::text, '-', ''))"))

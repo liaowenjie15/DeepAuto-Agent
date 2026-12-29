@@ -15,6 +15,7 @@ const userInfoResponseSchema = z.object({
   data: z.object({
     open_id: z.string().trim().min(1),
     tenant_key: z.string().trim().min(1),
+    name: z.string().trim().optional(),
   }),
 });
 
@@ -132,6 +133,7 @@ export function createLarkOAuthProvider(configuration: {
       return {
         openId: parsed.data.data.open_id,
         tenantKey: parsed.data.data.tenant_key,
+        ...(parsed.data.data.name && { displayName: parsed.data.data.name }),
       };
     },
   };

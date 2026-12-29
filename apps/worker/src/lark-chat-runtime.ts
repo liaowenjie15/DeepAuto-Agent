@@ -830,31 +830,23 @@ export function startLarkChatRuntime(
       return;
     }
     try {
-      if (configuration.officeSearch) {
-        const office = await processOfficeMessage(
-          prisma,
-          configuration,
-          configuration.officeSearch,
-          client,
-          message,
-        );
-        if (office) {
-          if (office !== 'handled') {
-            await deliver(
-              message.invocationId,
-              message.workspaceId,
-              office.text,
-            );
-            await dependencies.finishLarkProcessing(prisma, {
-              id: message.id,
-              workspaceId: message.workspaceId,
-              state: 'COMPLETED',
-            });
-          }
-          return;
+      const office = await processOfficeMessage(
+        prisma,
+        configuration,
+        configuration.officeSearch,
+        client,
+        message,
+      );
+      if (office) {
+        if (office !== 'handled') {
+          await deliver(message.invocationId, message.workspaceId, office.text);
+          await dependencies.finishLarkProcessing(prisma, {
+            id: message.id,
+            workspaceId: message.workspaceId,
+            state: 'COMPLETED',
+          });
         }
-      } else if (message.officeRead) {
-        throw new Error('Office search unavailable');
+        return;
       }
       const result = await dependencies.runLarkChatAgent(
         prisma,

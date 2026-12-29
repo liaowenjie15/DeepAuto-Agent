@@ -742,6 +742,7 @@ export function createLarkIngress(
         anchor: message.anchor,
         senderOpenId: message.senderOpenId,
         chatType: message.chatType,
+        mentions: message.mentions,
         chatReply,
         ...(command && {
           controlTarget: {

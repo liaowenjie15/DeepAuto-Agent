@@ -77,6 +77,7 @@ export function createOfficeFixture() {
   const blankPlan = {
     sources: [],
     exclude: [],
+    memberFilters: [],
     topic: '',
     period: 'unspecified',
     start: '',
@@ -90,6 +91,8 @@ export function createOfficeFixture() {
     rateLimited: boolean;
     modelDelay: number;
     intent: string;
+    targets?: { type: string; value: string }[];
+    requestedField?: 'name' | 'githubLogin' | 'both';
     visible: boolean;
     failDelivery: boolean;
     exchanges: number;
@@ -150,7 +153,11 @@ export function createOfficeFixture() {
         };
       }
       const step = raw.includes('Classify this untrusted')
-        ? JSON.stringify({ intent: scenario.intent })
+        ? JSON.stringify({
+            intent: scenario.intent,
+            targets: scenario.targets ?? [],
+            requestedField: scenario.requestedField ?? 'name',
+          })
         : raw.includes('Build a bounded source plan')
           ? JSON.stringify(mockPlan())
           : raw.includes('Write the final answer')
@@ -359,6 +366,8 @@ export function createOfficeFixture() {
     scenario.wrongIdentity = false;
     scenario.failDelivery = false;
     scenario.intent = 'search';
+    scenario.targets = undefined;
+    scenario.requestedField = undefined;
     scenario.exchanges = 0;
     scenario.onRead = undefined;
     scenario.readMock = undefined;
