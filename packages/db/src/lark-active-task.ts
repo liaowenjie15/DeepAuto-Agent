@@ -5,6 +5,7 @@ import {
   codexSmokeRepositoryId,
   defaultExecutionCapabilityId,
   isCurrentRepositoryAnalysisBudget,
+  officeReadSource,
   resolveStoredExecution,
 } from '@deepauto/contracts';
 import type {
@@ -81,6 +82,7 @@ type Append = {
   round: Round | null;
   binding?: { id: string; version: number };
   code?: 'SAME' | 'DIFFERENT';
+  office?: true;
 };
 export type LarkActiveTaskDecision =
   | Append
@@ -226,6 +228,19 @@ async function locate(tx: Transaction, input: Input, ingressSequence: bigint) {
       { messageId: parentMessageId },
       { codexCardMessageId: parentMessageId },
     ];
+    if (direct)
+      anchors.push({
+        contextSource: officeReadSource,
+        notifications: {
+          some: {
+            workspaceId,
+            kind: 'OFFICE_CARD',
+            version: '1',
+            state: 'SENT',
+            providerMessageId: parentMessageId,
+          },
+        },
+      });
     if (!direct)
       anchors.push(
         {
@@ -496,6 +511,19 @@ async function inspectTarget(
     targetMessageId: target.id,
     round: null,
   };
+  if (target.contextSource === officeReadSource) {
+    if (
+      actorId !== input.actorId ||
+      target.senderOpenId !== input.senderOpenId ||
+      job ||
+      repositoryId ||
+      (reason === 'THREAD' && input.parentMessageId)
+    )
+      return denied;
+    return target.processingState === 'CLAIMED'
+      ? { ...decision, office: true }
+      : unbound;
+  }
   // 与 Worker 将超过十分钟的本地领取标为 UNKNOWN 的界限一致。
   const now = new Date();
   if (!job) {
@@ -766,12 +794,27 @@ export async function inspectLarkChatSupplement(
     analysisRepository?: AnalysisRepository;
     analysisOnly?: boolean;
     codeReply?: CodeReply;
+    officeText?: boolean;
+    officeOnly?: boolean;
   },
   localText: boolean,
 ): Promise<LarkActiveTaskDecision | null> {
   const match = await matchTarget(tx, input);
-  if (match.kind !== 'TARGET') return match;
+  if (match.kind !== 'TARGET') return input.officeOnly ? null : match;
   const { target, reason } = match;
+  if (
+    input.officeText &&
+    target.contextSource === officeReadSource &&
+    !target.invocation.job &&
+    (target.kind === 'CHAT' || target.kind === 'CONVERSATION')
+  ) {
+    // 已交付的追问会作为新请求重新鉴权。执行中不能把群内其他人接到发起人的授权上。
+    if (target.processingState === 'COMPLETED') return null;
+    if (target.processingState !== 'CLAIMED') return unbound;
+    const decision = await inspectTarget(tx, input, target, reason);
+    return decision.kind === 'APPEND' && decision.office ? decision : denied;
+  }
+  if (input.officeOnly) return null;
   const code = input.codeReply;
   if (
     code &&

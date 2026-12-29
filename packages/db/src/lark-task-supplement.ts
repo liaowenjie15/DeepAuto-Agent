@@ -1,4 +1,8 @@
-import { classifyConversationSource } from '@deepauto/contracts';
+import {
+  classifyConversationSource,
+  isSafeExecutionSummary,
+  officeControl,
+} from '@deepauto/contracts';
 import type {
   LarkSupplementExclusionReason,
   LarkSupplementState,
@@ -30,6 +34,7 @@ export function isLarkSupplementCandidate(
   localOnly = false,
 ) {
   const text = instruction.trim();
+  if (officeControl(text)) return false;
   const source = classifyConversationSource(text);
   return (
     (localOnly ? source === 'UNCLASSIFIED' : source !== 'RESOURCE_BOUND') &&
@@ -82,6 +87,26 @@ async function lockChat(
   return target;
 }
 
+// 在原消息锁内与最后查空、取消和投递互斥。普通聊天允许群成员协作的规则不适用于本人 OAuth。
+async function lockOfficeSupplement(
+  tx: Transaction,
+  input: Incoming,
+  targetId: string,
+) {
+  const rows = await tx.$queryRaw<{ id: string }[]>`
+ SELECT m.id FROM "LarkMessage" m JOIN "Invocation" i ON i.id=m."invocationId"
+ JOIN "LarkOfficeRun" r ON r."messageId"=m.id
+ JOIN "WorkspaceMember" a ON a.id=i."actorId" AND a."workspaceId"=i."workspaceId"
+ WHERE m.id=${targetId} AND i."workspaceId"=${input.workspaceId} AND i."actorId"=${input.actorId}
+ AND i."conversationKey"=${input.conversationKey} AND i."source"='FEISHU' AND i.anchor='MESSAGE'
+ AND m."appId"=${input.appId} AND m."tenantKey"=${input.tenantKey} AND m."chatId"=${input.chatId}
+ AND m."senderOpenId"=${input.senderOpenId} AND a.active AND a."larkOpenId"=m."senderOpenId"
+ AND m."processingState"='CLAIMED' AND m."contextSource"='OFFICE_READ' AND m."finalReply"='PENDING'
+ AND m."cancelledAt" IS NULL AND m."processingFinishedAt" IS NULL AND r.accepting AND r."deadlineAt">clock_timestamp()
+ FOR UPDATE OF m,r`;
+  return rows.length === 1;
+}
+
 export async function admitLarkChatSupplement(
   tx: Transaction,
   input: Incoming & { instruction: string; safeText: boolean },
@@ -97,11 +122,16 @@ export async function admitLarkChatSupplement(
   const accepted =
     decision.kind === 'APPEND' &&
     code !== 'DIFFERENT' &&
-    (round
-      ? input.safeText &&
-        (!decision.binding || isSafeAnalysisQuestion(input.instruction))
-      : (await lockChat(tx, input, decision.targetInvocationId, 'append'))
-          ?.id === decision.targetMessageId);
+    (decision.office
+      ? input.officeText &&
+        isSafeExecutionSummary(input.instruction) &&
+        Buffer.byteLength(input.instruction) <= 12000 &&
+        (await lockOfficeSupplement(tx, input, decision.targetMessageId))
+      : round
+        ? input.safeText &&
+          (!decision.binding || isSafeAnalysisQuestion(input.instruction))
+        : (await lockChat(tx, input, decision.targetInvocationId, 'append'))
+            ?.id === decision.targetMessageId);
   const linked = accepted || code === 'DIFFERENT';
   const targetId =
     linked && decision.kind === 'APPEND' ? decision.targetMessageId : null;
@@ -123,11 +153,13 @@ export async function admitLarkChatSupplement(
       supplementTargetId: targetId,
       supplementExecutionId: linked && round ? round.executionId : null,
       supplementState: state,
-      ...(code ||
-      decision.reason === 'CODE_CLOSED' ||
-      decision.reason === 'CODE_PERMISSION'
-        ? { contextSource: 'CODE_SUPPLEMENT' }
-        : {}),
+      ...(decision.kind === 'APPEND' && decision.office
+        ? { contextSource: 'OFFICE_SUPPLEMENT' }
+        : code ||
+            decision.reason === 'CODE_CLOSED' ||
+            decision.reason === 'CODE_PERMISSION'
+          ? { contextSource: 'CODE_SUPPLEMENT' }
+          : {}),
       ...(code === 'DIFFERENT' && { supplementExclusionReason: 'CODE_TARGET' }),
       ...(linked &&
         decision.kind === 'APPEND' &&

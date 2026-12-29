@@ -2,6 +2,7 @@ import {
   codexFeishuCapabilityId,
   codexFeishuOfficeCapabilityId,
   codexFeishuPilotTextSchema,
+  officeReadSource,
 } from '@deepauto/contracts';
 import {
   admittedDevelopmentMessage,
@@ -11,16 +12,14 @@ import {
   type ConversationConfiguration,
   claimLarkCodexCard,
   claimLarkDelivery,
-  claimLarkFeedbackNotice,
   claimNextLarkMessage,
   claimRepositoryAnalysisReceipt,
+  expireOfficeReads,
   finishLarkCodexCard,
   finishLarkDelivery,
-  finishLarkFeedbackNotice,
   finishLarkProcessing,
   finishRepositoryAnalysisReceipt,
   type LarkCodexCardStage,
-  type LarkFeedbackScope,
   larkCodexMessageWhere,
   listPendingLarkCodexCards,
   markStaleLarkCodexCardsUnknown,
@@ -28,6 +27,7 @@ import {
   markStaleLarkMessagesUnknown,
   type PrismaClient,
   readLarkOfficeWriteReply,
+  stopFailedOfficeRead,
   terminalLarkCodexJobs,
 } from '@deepauto/db';
 import { createFeishuClient, type FeishuClient } from '@deepauto/lark';
@@ -35,6 +35,11 @@ import {
   type LarkChatConfiguration,
   runLarkChatAgent,
 } from './lark-chat-agent';
+import {
+  deliverNextFeedbackNotice,
+  waitForAcknowledgement,
+  waitForLarkDelivery,
+} from './lark-delivery';
 import {
   type FeedbackConfiguration,
   type FeedbackReceipt,
@@ -45,8 +50,11 @@ import {
   storedFeedbackCard,
 } from './lark-feedback-investigation';
 import { codeTaskFailure } from './lark-feedback-run';
+import { deliverOfficeNotices } from './lark-office-notice';
+import { processOfficeMessage } from './lark-office-runtime';
 import { selectCodexFeishuReaction, selectLarkReaction } from './lark-reaction';
 
+export { deliverNextFeedbackNotice } from './lark-delivery';
 export type LarkChatRuntime = { close(): Promise<void> };
 type LarkDeliveryConfiguration = {
   allowedGroupChatIds?: readonly string[];
@@ -91,115 +99,6 @@ const defaultDependencies: LarkChatRuntimeDependencies = {
   markStaleLarkMessagesUnknown,
   runLarkChatAgent,
 };
-
-function waitForLarkDelivery<T>(attempt: Promise<T>): Promise<T | undefined> {
-  return new Promise((resolve, reject) => {
-    const deadline = setTimeout(() => resolve(undefined), 3_000);
-    void attempt.then(
-      (value) => {
-        clearTimeout(deadline);
-        resolve(value);
-      },
-      (error: unknown) => {
-        clearTimeout(deadline);
-        reject(error);
-      },
-    );
-  });
-}
-
-async function waitForAcknowledgement(
-  attempt: Promise<void>,
-): Promise<boolean> {
-  return Boolean(await waitForLarkDelivery(attempt.then(() => true)));
-}
-
-export async function deliverNextFeedbackNotice(
-  prisma: PrismaClient,
-  scope: LarkFeedbackScope,
-  client: Pick<
-    FeishuClient,
-    'react' | 'replyStatusCard' | 'reply' | 'updateStatusCard'
-  >,
-) {
-  const notice = await claimLarkFeedbackNotice(prisma, scope);
-  if (!notice) return;
-  const { message } = notice;
-  const key = `lark-feedback:${notice.id}`;
-  if (notice.version === '2') {
-    const cardId = message.notifications[0]?.providerMessageId;
-    let sent = false;
-    try {
-      if (cardId)
-        sent = await waitForAcknowledgement(
-          client.updateStatusCard(
-            { ...message, messageId: cardId },
-            {
-              title: '正在核查代码',
-              text: '已受理只读仓库分析，正在核查相关业务逻辑。',
-              status: 'info',
-            },
-          ),
-        );
-    } finally {
-      await finishLarkFeedbackNotice(
-        prisma,
-        scope,
-        notice,
-        sent && cardId ? { sent: cardId } : 'UNKNOWN',
-      );
-    }
-    return;
-  }
-  if (notice.kind === 'FEEDBACK_CARD') {
-    const receipt = {
-      workspaceId: scope.workspaceId,
-      invocationId: message.invocationId,
-      kind: 'acknowledgement' as const,
-    };
-    const anchor = await claimLarkDelivery(prisma, receipt);
-    if (!anchor) {
-      await finishLarkFeedbackNotice(prisma, scope, notice, 'UNKNOWN');
-      return;
-    }
-    // 表情与卡片独立记账。表情回执不确定时保留 UNKNOWN，卡片仍可正常送达。
-    const sent = await waitForAcknowledgement(
-      client.react(anchor, 'OnIt'),
-    ).catch(() => false);
-    await finishLarkDelivery(prisma, { ...receipt, sent });
-  }
-  if (!(await authorizeLarkFeedback(prisma, scope, message.id))) {
-    await finishLarkFeedbackNotice(prisma, scope, notice, 'SKIPPED');
-    return;
-  }
-  let providerId: string | undefined;
-  try {
-    providerId = await waitForLarkDelivery(
-      notice.kind === 'FEEDBACK_LIMIT'
-        ? client.reply(
-            message,
-            '已收到反馈，当前自动调查次数已达到上限，本次暂未启动调查。如需立即处理，请 @ 我并说明调查要求。',
-            key,
-          )
-        : client.replyStatusCard(
-            message,
-            {
-              title: '正在调查反馈',
-              text: '已收到反馈，正在分析问题。',
-              status: 'info',
-            },
-            key,
-          ),
-    );
-  } finally {
-    await finishLarkFeedbackNotice(
-      prisma,
-      scope,
-      notice,
-      providerId ? { sent: providerId } : 'UNKNOWN',
-    );
-  }
-}
 
 const codexCards = {
   QUEUED: { title: '已排队', text: '等待 Codex Runner 领取。', status: 'info' },
@@ -916,12 +815,13 @@ export function startLarkChatRuntime(
     }
   }
 
-  async function processQueued(): Promise<void> {
+  async function processQueued(officeManagement?: boolean): Promise<void> {
     // The persisted ACK/final delivery pump also runs without a model provider.
     if (!('responsesUrl' in configuration)) return;
     const message = await dependencies.claimNextLarkMessage(prisma, {
       ...configuration,
       feedbackEnabled: Boolean(feedback),
+      officeManagement,
     });
     if (!message) return;
     if (message.kind === 'FEEDBACK') {
@@ -930,6 +830,32 @@ export function startLarkChatRuntime(
       return;
     }
     try {
+      if (configuration.officeSearch) {
+        const office = await processOfficeMessage(
+          prisma,
+          configuration,
+          configuration.officeSearch,
+          client,
+          message,
+        );
+        if (office) {
+          if (office !== 'handled') {
+            await deliver(
+              message.invocationId,
+              message.workspaceId,
+              office.text,
+            );
+            await dependencies.finishLarkProcessing(prisma, {
+              id: message.id,
+              workspaceId: message.workspaceId,
+              state: 'COMPLETED',
+            });
+          }
+          return;
+        }
+      } else if (message.officeRead) {
+        throw new Error('Office search unavailable');
+      }
       const result = await dependencies.runLarkChatAgent(
         prisma,
         configuration,
@@ -990,6 +916,18 @@ export function startLarkChatRuntime(
         await deliver(message.invocationId, message.workspaceId, result.text);
       }
     } catch (error) {
+      if (
+        (message.officeRead || configuration.officeSearch) &&
+        (message.kind === 'CHAT' || message.kind === 'CONVERSATION') &&
+        (await stopFailedOfficeRead(
+          prisma,
+          message,
+          larkChatFailureCategory(error) === 'timeout'
+            ? 'TIMEOUT'
+            : 'UNAVAILABLE',
+        ))
+      )
+        return;
       await prisma.auditEvent
         .create({
           data: {
@@ -1097,7 +1035,7 @@ export function startLarkChatRuntime(
       },
     } as const;
     const scope = {
-      contextSource: { not: 'FEEDBACK' },
+      contextSource: { notIn: ['FEEDBACK', officeReadSource] },
       kind: {
         in: [
           'CHAT' as const,
@@ -1168,6 +1106,16 @@ export function startLarkChatRuntime(
     for (const message of messages) {
       if (message.kind === 'SUPPLEMENT') {
         const target = message.supplementTarget;
+        if (message.contextSource === 'OFFICE_SUPPLEMENT') {
+          await deliver(
+            message.invocationId,
+            message.invocation.workspaceId,
+            message.supplementState === 'UNKNOWN'
+              ? '无法确认这条补充是否已纳入，请核对最终回复。'
+              : '这条补充未纳入本次检索。如需处理，请独立提问。',
+          );
+          continue;
+        }
         if (
           target?.contextSource === 'FEEDBACK' &&
           (!feedback ||
@@ -1468,6 +1416,20 @@ export function startLarkChatRuntime(
         }, 60_000),
       ]
     : [];
+  const officeServices =
+    'officeSearch' in configuration ? configuration.officeSearch : undefined;
+  const stopOfficeManagement = officeServices
+    ? startReceiptPump(() => processQueued(true))
+    : undefined;
+  const stopOfficeNotices = officeServices
+    ? startReceiptPump(() =>
+        deliverOfficeNotices(prisma, configuration, client, officeServices),
+      )
+    : undefined;
+  const stopOfficeCleanup =
+    'officeSearch' in configuration && configuration.officeSearch
+      ? startReceiptPump(() => expireOfficeReads(prisma, configuration), 60_000)
+      : undefined;
   const stopFeedbackPumps = feedback
     ? [
         startReceiptPump(() =>
@@ -1478,7 +1440,7 @@ export function startLarkChatRuntime(
     : [];
   async function tickQueued(): Promise<void> {
     if (stopped || queuedActive) return;
-    queuedActive = processQueued();
+    queuedActive = processQueued(officeServices ? false : undefined);
     try {
       await queuedActive.catch(() => undefined);
     } finally {
@@ -1496,6 +1458,9 @@ export function startLarkChatRuntime(
       );
       await active;
       await queuedActive;
+      await stopOfficeCleanup?.();
+      await stopOfficeManagement?.();
+      await stopOfficeNotices?.();
       client.close();
     },
   };

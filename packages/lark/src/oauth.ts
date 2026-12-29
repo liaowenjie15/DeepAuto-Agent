@@ -1,3 +1,4 @@
+import { larkOAuthTokenTimeoutMs } from '@deepauto/contracts';
 import { z } from 'zod';
 
 const tokenResponseSchema = z.object({
@@ -42,13 +43,14 @@ export function createLarkOAuthProvider(configuration: {
         'https://open.feishu.cn/open-apis/authen/v2/oauth/token',
         {
           method: 'POST',
+          redirect: 'error',
           headers: { 'content-type': 'application/json; charset=utf-8' },
           body: JSON.stringify({
             ...input,
             client_id: configuration.appId,
             client_secret: configuration.appSecret,
           }),
-          signal: AbortSignal.timeout(10_000),
+          signal: AbortSignal.timeout(larkOAuthTokenTimeoutMs),
         },
       );
     } catch {
@@ -101,14 +103,17 @@ export function createLarkOAuthProvider(configuration: {
         refresh_token: refreshToken,
       });
     },
-    async getIdentity(accessToken: string) {
+    async getIdentity(accessToken: string, signal?: AbortSignal) {
       let response: Response;
       try {
         response = await request(
           'https://open.feishu.cn/open-apis/authen/v1/user_info',
           {
             headers: { authorization: `Bearer ${accessToken}` },
-            signal: AbortSignal.timeout(10_000),
+            redirect: 'error',
+            signal: signal
+              ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+              : AbortSignal.timeout(10_000),
           },
         );
       } catch {

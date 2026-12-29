@@ -7,6 +7,8 @@ COPY apps ./apps
 COPY packages ./packages
 COPY scripts ./scripts
 COPY .github ./.github
+COPY .agents/skills /skills
+RUN mkdir -p /app/.agents/skills && cd /skills && cp --parents lark-*/SKILL.md lark-*/references/*.md /app/.agents/skills/
 COPY biome.json turbo.json tsconfig.base.json ./
 
 RUN bun install --frozen-lockfile
@@ -19,6 +21,17 @@ WORKDIR /app
 COPY --from=build /app /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends git python3 python3-pil python3-opencv opencv-data fonts-noto-cjk bubblewrap tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim && rm -rf /var/lib/apt/lists/*
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) checksum=4a12dcb7a0aab25986d8bcd046cb45b08278531a9aac3a12b53cf3d94738fe80 ;; \
+      arm64) checksum=f798b26ce4b369d70411945e7f66bbe4382c411bc47d81950a662de7b69b41ed ;; \
+      *) exit 1 ;; \
+    esac; \
+    bun -e 'const r=await fetch(process.argv[1]); if(!r.ok)process.exit(1); await Bun.write("/tmp/lark-cli.tar.gz",r)' "https://github.com/larksuite/cli/releases/download/v1.0.98/lark-cli-1.0.98-linux-$TARGETARCH.tar.gz"; \
+    echo "$checksum  /tmp/lark-cli.tar.gz" | sha256sum -c -; \
+    tar -C /usr/local/bin -xzf /tmp/lark-cli.tar.gz lark-cli; \
+    rm /tmp/lark-cli.tar.gz
 COPY --from=build /app/apps/worker/src/attachment-inspector.py /app/apps/worker/dist/attachment-inspector.py
 
 ENV NODE_ENV=production

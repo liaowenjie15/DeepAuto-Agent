@@ -164,7 +164,7 @@ export async function claimNextAttachmentMessage(
                 AND EXISTS (SELECT 1 FROM "GitHubAutomationRequest" r JOIN "Job" j ON j."invocationId"=r."invocationId"
                   WHERE r."larkMessageId"=p.id AND r."invocationId"=p."invocationId" AND r."developmentBaseSha" IS NOT NULL)))
             AND p."processingState" IN ('QUEUED'::"LarkProcessingState",'CLAIMED'::"LarkProcessingState",'WAITING_PR'::"LarkProcessingState",'WAITING_ANALYSIS'::"LarkProcessingState")
-            AND (p."createdAt" < m."createdAt" OR (p."createdAt" = m."createdAt" AND p."id" < m."id"))))
+            AND (COALESCE(p."officeQueuedAt", p."createdAt"), p."id") < (m."createdAt", m."id")))
       ORDER BY m."createdAt", m."id" FOR UPDATE OF m SKIP LOCKED LIMIT 1`;
     if (!rows[0]) return null;
     const claimed = await tx.larkMessage.updateMany({

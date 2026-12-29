@@ -8,6 +8,8 @@ import {
   createAdmittedSnapshot,
   type InboundAttachmentReference,
   inboundAttachmentReferenceSchema,
+  officeControl,
+  officeReadSource,
 } from '@deepauto/contracts';
 import type { AuthorizedInvocation } from './authorization';
 import type {
@@ -20,6 +22,8 @@ import { enqueueInvocationJob, invocationJobData } from './invocation-service';
 import type { AnalysisRepository, CodeReply } from './lark-active-task';
 import { inboundAttachmentData } from './lark-attachment';
 import { reserveLarkFeedback } from './lark-feedback';
+import { bindOfficeControl } from './lark-office-control';
+import { recordOfficeAdmissionStops } from './lark-office-notice';
 import { isSafeAnalysisQuestion } from './lark-repository-analysis';
 import { parseLarkTaskControlCommand } from './lark-task-control-command';
 import {
@@ -241,6 +245,7 @@ function isUniqueConstraintError(error: unknown): boolean {
 
 // 只有已确定的准入拒绝可以正常结束事件。数据访问异常必须传回入站层。
 export class LarkMessageAdmissionRejected extends Error {}
+export class OfficeControlUnavailable extends LarkMessageAdmissionRejected {}
 
 type LarkMessageIdentity = {
   authorized: AuthorizedInvocation;
@@ -413,6 +418,7 @@ export async function createOrGetLarkMessage(
   prisma: PrismaClient,
   input: LarkMessageIdentity & {
     conversationEnabled?: boolean;
+    controlTarget?: { officeOnly: boolean; parentMessageId?: string };
     repositoryAnalysisEnabled?: boolean;
     githubAutomation?: 'reserve' | 'authorized';
     githubAutomationGroup?: boolean;
@@ -450,6 +456,7 @@ export async function createOrGetLarkMessage(
     input.authorized.instruction,
   );
   const control = parseLarkTaskControlCommand(input.authorized.instruction);
+  const management = officeControl(input.authorized.instruction);
   const codex = input.codexFeishu;
   const officePolicyHash = codex?.officePolicyHash;
   const codexCapabilityId = officePolicyHash
@@ -551,9 +558,19 @@ export async function createOrGetLarkMessage(
             ...input.anchor,
             senderOpenId: input.senderOpenId,
             chatType: input.chatType === 'p2p' ? 'P2P' : 'GROUP',
+            ...(input.chatReply && {
+              officeReplyTo:
+                input.chatReply.parentMessageId ??
+                input.chatReply.rootMessageId,
+            }),
             contextSource:
               officePolicyHash ??
               automationRoute ??
+              (management &&
+              input.chatType === 'p2p' &&
+              !attachmentReferences.length
+                ? 'OFFICE_MANAGEMENT'
+                : undefined) ??
               (attachmentReferences.length || attachmentCommand
                 ? 'ATTACHMENT_BOUND'
                 : restrictLegacyPullRequest && !conversationProtocol
@@ -599,6 +616,35 @@ export async function createOrGetLarkMessage(
       },
       select: { id: true, larkMessage: { select: { id: true } } },
     } satisfies Prisma.InvocationCreateArgs;
+    if (
+      kind === 'TASK_CONTROL' &&
+      control?.scope === 'self' &&
+      (control.action === 'status' || control.action === 'cancel')
+    ) {
+      return await prisma.$transaction(async (tx) => {
+        const created = await tx.invocation.create(query);
+        if (!created.larkMessage) throw new Error('Missing control message');
+        const id = created.larkMessage.id;
+        const restricted = !!(
+          input.controlTarget?.officeOnly || control.officeOnly
+        );
+        const matched = await bindOfficeControl(
+          tx,
+          id,
+          control,
+          restricted,
+          input.controlTarget?.parentMessageId,
+        );
+        if (restricted && !matched)
+          throw new OfficeControlUnavailable('Office task unavailable');
+        return {
+          invocationId: created.id,
+          larkMessageId: id,
+          created: true,
+          kind,
+        };
+      });
+    }
     if (codex) {
       return await prisma.$transaction(
         async (transaction): Promise<PersistedLarkMessage> => {
@@ -661,6 +707,15 @@ export async function createOrGetLarkMessage(
       codeReply &&
       (codeReply.link ||
         isLarkSupplementCandidate(input.authorized.instruction));
+    // 办公任务常用「只看文档」等限定。资源类文字仍不得投给普通问答或远端执行器。
+    const officeCandidate =
+      !management &&
+      !codeReply?.reserve &&
+      !codeReply?.link &&
+      (kind === 'CHAT' || kind === 'CONVERSATION') &&
+      !/^(?:\/|确认|授权新增字段|建表状态|分析代码|分析仓库|按方案执行|执行吧)/u.test(
+        input.authorized.instruction.trim(),
+      );
     if (
       reply &&
       (kind === 'CHAT' ||
@@ -668,7 +723,10 @@ export async function createOrGetLarkMessage(
         (kind === 'GITHUB_AUTOMATION' &&
           input.githubAutomation === 'reserve' &&
           codeReply?.reserve)) &&
-      (ordinaryCandidate || analysisCandidate || codeCandidate)
+      (ordinaryCandidate ||
+        analysisCandidate ||
+        codeCandidate ||
+        officeCandidate)
     ) {
       return await prisma.$transaction(
         async (tx): Promise<PersistedLarkMessage> => {
@@ -712,6 +770,9 @@ export async function createOrGetLarkMessage(
             ...input.anchor,
             instruction,
             safeText,
+            officeText: officeCandidate,
+            officeOnly:
+              !ordinaryCandidate && !analysisCandidate && !codeCandidate,
             codeReply: codeReply && {
               ...codeReply,
               only: !!detail || (!ordinaryCandidate && !analysisCandidate),
@@ -826,6 +887,9 @@ export async function claimLarkDelivery(
     where: {
       invocationId: input.invocationId,
       invocation: { workspaceId: input.workspaceId },
+      ...(input.kind === 'finalReply' && {
+        contextSource: { not: officeReadSource },
+      }),
       [input.kind]: 'PENDING',
     },
     data: {
@@ -863,6 +927,9 @@ export async function finishLarkDelivery(
     where: {
       invocationId: input.invocationId,
       invocation: { workspaceId: input.workspaceId },
+      ...(input.kind === 'finalReply' && {
+        contextSource: { not: officeReadSource },
+      }),
       [input.kind]: 'CLAIMED',
     },
     data: {
@@ -891,6 +958,7 @@ export type ClaimedLarkMessage = {
   conversationKey: string;
   chatType: 'p2p' | 'group';
   anchor: LarkAnchor;
+  officeRead?: boolean;
 } & (
   | { kind: 'FEEDBACK'; feedbackContentDigestEncrypted: string | null }
   | { kind: Exclude<LarkMessageKind, 'FEEDBACK'> }
@@ -903,6 +971,7 @@ export async function claimNextLarkMessage(
     tenantKey: string;
     workspaceId: string;
     feedbackEnabled?: boolean;
+    officeManagement?: boolean;
   },
 ): Promise<ClaimedLarkMessage | null> {
   const eligible = await prisma.$queryRaw<Array<{ id: string }>>`
@@ -921,7 +990,8 @@ export async function claimNextLarkMessage(
       )
       AND message."processingState" = 'QUEUED'::"LarkProcessingState"
       AND invocation."workspaceId" = ${input.workspaceId}
-      AND NOT EXISTS (
+      AND (${input.officeManagement === undefined} OR (message."contextSource"='OFFICE_MANAGEMENT')=${input.officeManagement === true})
+      AND (message."contextSource"='OFFICE_MANAGEMENT' OR NOT EXISTS (
         SELECT 1
         FROM "LarkMessage" AS prior
         JOIN "Invocation" AS prior_invocation ON prior_invocation."id" = prior."invocationId"
@@ -929,6 +999,7 @@ export async function claimNextLarkMessage(
           AND prior."tenantKey" = message."tenantKey"
           AND prior_invocation."workspaceId" = invocation."workspaceId"
           AND prior_invocation."conversationKey" = invocation."conversationKey"
+          AND prior."contextSource" <> 'OFFICE_MANAGEMENT'
           AND (prior."kind" IN ('CHAT', 'PLAN_EXECUTION', 'CONVERSATION', 'REPOSITORY_ANALYSIS', 'ATTACHMENT', 'ARTIFACT_CONTROL', 'FEEDBACK')
               OR (prior."kind"='GITHUB_AUTOMATION' AND prior."processingState"='WAITING_PR'
                 AND EXISTS (SELECT 1 FROM "GitHubAutomationRequest" r JOIN "Job" j ON j."invocationId"=r."invocationId"
@@ -940,11 +1011,12 @@ export async function claimNextLarkMessage(
             'WAITING_ANALYSIS'::"LarkProcessingState"
           )
           AND (
-            prior."createdAt" < message."createdAt"
-            OR (prior."createdAt" = message."createdAt" AND prior."id" < message."id")
+            (COALESCE(prior."officeQueuedAt", prior."createdAt"), prior."id")
+             < (COALESCE(message."officeQueuedAt", message."createdAt"), message."id")
+            OR (message."officeQueuedAt" IS NOT NULL AND prior.id <> message.id AND prior."processingState" <> 'QUEUED')
           )
-      )
-    ORDER BY message."createdAt", message."id"
+      ))
+    ORDER BY COALESCE(message."officeQueuedAt", message."createdAt"), message."id"
     LIMIT 1
   `;
   const candidateId = eligible[0]?.id;
@@ -1028,6 +1100,7 @@ export async function claimNextLarkMessage(
       candidate.kind === 'CONVERSATION' &&
       candidate.contextSource !== githubAutomationGroupContext,
     legacyPullRequestAllowed: candidate.kind === 'CHAT',
+    ...(candidate.contextSource === officeReadSource && { officeRead: true }),
     conversationKey: candidate.invocation.conversationKey,
     chatType: candidate.chatType === 'P2P' ? 'p2p' : 'group',
     anchor: {
@@ -1080,6 +1153,7 @@ export async function markStaleLarkMessagesUnknown(
           invocation: { workspaceId: input.workspaceId },
           kind: input.kind,
           processingState: 'CLAIMED',
+          officeRun: { is: null },
           processingStartedAt: { lt: input.before },
         },
         data: {
@@ -1087,8 +1161,35 @@ export async function markStaleLarkMessagesUnknown(
           processingFinishedAt: new Date(),
           acceptingSupplements: null,
         },
-        select: { id: true, kind: true },
+        select: { id: true, kind: true, contextSource: true },
       });
+      const office = stale.filter((m) => m.contextSource === officeReadSource);
+      if (office.length) {
+        const stopped = await tx.larkMessage.updateManyAndReturn({
+          where: {
+            id: { in: office.map((m) => m.id) },
+            invocation: { workspaceId: input.workspaceId },
+            appId: input.appId,
+            tenantKey: input.tenantKey,
+            contextSource: officeReadSource,
+            processingState: 'UNKNOWN',
+            finalReply: 'PENDING',
+            officeRun: { is: null },
+          },
+          data: { finalReply: 'SKIPPED' },
+          select: {
+            id: true,
+            invocationId: true,
+            invocation: { select: { actorId: true } },
+          },
+        });
+        await recordOfficeAdmissionStops(
+          tx,
+          input.workspaceId,
+          stopped,
+          'HANDOFF_UNKNOWN',
+        );
+      }
       await settleLarkChatSupplements(
         tx,
         input.workspaceId,
@@ -1179,6 +1280,7 @@ export async function markStaleLarkDeliveriesUnknown(
       where: {
         ...scope,
         finalReply: 'CLAIMED',
+        officeRun: { is: null },
         finalReplyAt: { lt: input.before },
       },
       select: { id: true, invocationId: true },
@@ -1226,6 +1328,7 @@ export async function finishLarkProcessing(
         where: {
           id: input.id,
           processingState: 'CLAIMED',
+          contextSource: { not: officeReadSource },
           invocation: { workspaceId: input.workspaceId },
         },
         data: {

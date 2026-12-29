@@ -1,4 +1,4 @@
-import type { TaskProgressView } from '@deepauto/contracts';
+import { officeReadSource, type TaskProgressView } from '@deepauto/contracts';
 import type { ConversationConfiguration } from './conversation-context';
 import {
   controlConversationPlan,
@@ -10,6 +10,7 @@ import {
   managedLarkTasks,
 } from './execution-user-control';
 import type { Prisma, PrismaClient } from './generated/prisma/client';
+import { applyOfficeControl } from './lark-office-control';
 import { parseLarkTaskControlCommand } from './lark-task-control-command';
 import type { LarkTokenCipher } from './lark-token-cipher';
 
@@ -37,6 +38,7 @@ export const taskSelect = {
   id: true,
   invocationId: true,
   publicTaskId: true,
+  contextSource: true,
   processingState: true,
   cancelledAt: true,
   createdAt: true,
@@ -147,6 +149,7 @@ export function taskProgressView(
 
 const labels: Record<string, string> = {
   QUEUED: '排队中',
+  WAITING_OAUTH: '等待本人授权',
   CLAIMED: '处理中',
   WAITING_PR: '等待代码任务',
   WAITING_ANALYSIS: '等待仓库分析',
@@ -443,6 +446,11 @@ export async function processLarkTaskControl(
         await finish('help', larkTaskControlHelp);
         return;
       }
+      const office = await applyOfficeControl(tx, message, command);
+      if (office) {
+        await finish(office.outcome, office.text);
+        return;
+      }
       if (
         command.action === 'plan' ||
         command.action === 'plan_reset' ||
@@ -507,6 +515,12 @@ export async function processLarkTaskControl(
         appId: configuration.appId,
         tenantKey: configuration.tenantKey,
         chatId: message.chatId,
+        contextSource: {
+          notIn:
+            command.action === 'cancel' || command.scope === 'workspace'
+              ? [officeReadSource, 'OFFICE_MANAGEMENT']
+              : ['OFFICE_MANAGEMENT'],
+        },
         ...managedLarkTasks,
         invocation: {
           source: 'FEISHU',
@@ -543,7 +557,13 @@ export async function processLarkTaskControl(
           {
             invocation: { job: { is: null } },
             processingState: {
-              in: ['QUEUED', 'CLAIMED', 'WAITING_PR', 'WAITING_ANALYSIS'],
+              in: [
+                'QUEUED',
+                'CLAIMED',
+                'WAITING_OAUTH',
+                'WAITING_PR',
+                'WAITING_ANALYSIS',
+              ],
             },
           },
         ],
@@ -696,7 +716,8 @@ export async function processLarkTaskControl(
               scope,
               {
                 id: target.id,
-                processingState: 'QUEUED',
+                processingState: target.processingState,
+                finalReply: 'PENDING',
                 invocation: { job: { is: null } },
               },
             ],

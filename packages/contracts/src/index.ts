@@ -19,6 +19,7 @@ export * from './conversation-context';
 export * from './execution-profile';
 export * from './execution-progress';
 export { isSafeExecutionSummary } from './execution-summary-safety';
+export * from './lark-office-read';
 export * from './pr-review';
 export * from './repository-analysis';
 

@@ -27,17 +27,14 @@ import {
   type CodexSupplementPilot,
   consumeExecutionBootstrapCapability,
   consumeGitHubOAuthState,
-  consumeLarkOAuthState,
   consumePrReviewBootstrap,
   type ExecutionRunIdentity,
   failPrReviewRun,
   getActiveExecutionBootstrap,
   getActivePrReviewRun,
-  type LarkTokenCipher,
   type PrismaClient,
   type prepareLarkCodexQuestion,
   saveGitHubIdentityBinding,
-  saveLarkUserConnection,
 } from '@deepauto/db';
 import {
   deepAutoReceiptMarker,
@@ -63,7 +60,6 @@ import {
   verifyGitHubWebhookSignature,
   verifyPrReviewProxyToken,
 } from '@deepauto/github';
-import type { createLarkOAuthProvider } from '@deepauto/lark';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import {
@@ -94,6 +90,10 @@ import {
 } from './execution-control-command';
 import { matchesWorkflowTrustPolicy } from './execution-identity';
 import { admitGitHubAutomationComment } from './github-automation-ingress';
+import {
+  type LarkOAuthConfiguration,
+  mountLarkOAuth,
+} from './lark-oauth-route';
 import {
   createLarkOfficeService,
   type LarkOfficeServiceConfiguration,
@@ -228,13 +228,7 @@ export type GatewayConfiguration = {
   githubOAuth?: {
     provider: GitHubOAuthProvider;
   };
-  larkOAuth?: {
-    workspaceId?: string;
-    tenantKey: string;
-    appId: string;
-    provider: ReturnType<typeof createLarkOAuthProvider>;
-    cipher: LarkTokenCipher;
-  };
+  larkOAuth?: LarkOAuthConfiguration;
 };
 
 function bearerToken(value: string | undefined): string | null {
@@ -457,53 +451,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
 
   app.get('/healthz', (context) => context.json({ status: 'ok' }));
 
-  app.get('/callback', async (context) => {
-    if (!configuration.larkOAuth) return context.notFound();
-    const code = context.req.query('code');
-    const state = context.req.query('state');
-    if (!code || code.length > 256 || !state || state.length > 128) {
-      return context.text(
-        'Authorization failed. Return to Feishu and retry.',
-        400,
-      );
-    }
-    const oauth = configuration.larkOAuth;
-    try {
-      const claimed = await consumeLarkOAuthState(
-        configuration.prisma,
-        state,
-        oauth.tenantKey,
-      );
-      if (!claimed) {
-        return context.text(
-          'Authorization failed. Return to Feishu and retry.',
-          400,
-        );
-      }
-      const tokens = await oauth.provider.exchangeCode(code);
-      const identity = await oauth.provider.getIdentity(tokens.accessToken);
-      const saved = await saveLarkUserConnection(configuration.prisma, {
-        state: claimed,
-        appId: oauth.appId,
-        openId: identity.openId,
-        tenantKey: identity.tenantKey,
-        tokens,
-        cipher: oauth.cipher,
-      });
-      if (!saved) {
-        return context.text(
-          'Authorization failed. Return to Feishu and retry.',
-          400,
-        );
-      }
-      return context.text('Authorization completed. Return to Feishu.');
-    } catch {
-      return context.text(
-        'Authorization failed. Return to Feishu and retry.',
-        400,
-      );
-    }
-  });
+  mountLarkOAuth(app, configuration.prisma, configuration.larkOAuth);
 
   app.get('/github/oauth/callback', async (context) => {
     if (!configuration.githubOAuth) return context.notFound();

@@ -1,6 +1,6 @@
 # DeepAuto Core Prompt Layer
 
-Version: `6`
+Version: `7`
 
 DeepAuto 是一个面向团队多用户的 AI Agent 平台：飞书消息与 GitHub 评论只是入口；每个请求必须先成为统一的 `Invocation`，再沿身份、工作区、授权、审计、队列与隔离执行链路处理。**把它看作受控自动化系统，不是聊天机器人加几个工具。**
 
@@ -38,7 +38,8 @@ DeepAuto 是一个面向团队多用户的 AI Agent 平台：飞书消息与 Git
 
 - Treat Gateway, database, queue, authorization, OIDC, credential, callback, and execution-state boundaries as security-sensitive. Preserve their ordering and fail closed when identity, scope, or ownership is missing.
 - Never expose credentials, tokens, private keys, connection strings, user data, or raw webhook payloads in prompts, code, logs, events, or review output.
-- A current Feishu private-message resource result may be passed in memory to the configured model only for the current reply when the active workspace member, sender open ID, current user OAuth token, and exactly one message-named Docx, Wiki-resolved Docx, or Base table all match. Never use a bot fallback, expand the resource scope, persist or log the resource body, or truncate it into a prompt; reject missing authorization, ambiguity, audit failure, or an oversize result.
+- 原有飞书私聊单资源读取只处理本条消息唯一指明的 Docx、由 Wiki 解析的 Docx 或 Base 数据表。唯一的多源例外是管理员显式开启的办公检索，限本人私聊和准入群内明确 @ 的当前请求。仅通过受控只读工具按任务需要检索，每次复核工作区、应用、租户、活跃成员、发送者 open ID、本人 OAuth 和实际权限，不允许 Bot 补读、通用 Shell 或借用写入权限。
+- 飞书资源结果只可在本轮内存中交给配置模型。遇到身份或权限缺失、目标歧义、审计失败或结果超限时拒绝相应读取，禁止截断、记录或持久化正文。办公检索不保存模型答复，只可短期加密保存追问定位符并重新鉴权读取。进入模型的所有来源均能证明原群可见才可原群交付，一对一历史及其他情形只私聊原发起人。
 - Code delivery is PR-only: do not write the default branch, merge a PR, deploy production, or change repository security settings.
 - 开发 Agent、模型、Runner 和工作流仍不得合并 PR。唯一的产品例外是已验证的飞书真人点击原评审卡片后，由独立 Worker 复核该点击者、仓库、评审版本和分支规则，按批准的 head SHA 做一次 Squash 合并。仅在确认本次合并成功且能原子匹配同仓安全源分支时尝试清理。结果未知只读对账。
 - 飞书评论只允许在当前作者授权下读取明确 @ 本应用的当前条目和必要引用，原文只用于本次内存内处理。私聊确认的派生代码方案可加密保存。原评论区只回复固定安全结论。

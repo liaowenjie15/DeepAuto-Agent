@@ -14,6 +14,7 @@ export type LarkTaskControlCommand = {
   page: number;
   notificationMode?: 'normal' | 'quiet';
   publicPlanId?: string;
+  officeOnly?: true;
 };
 
 export const larkPublicTaskIdPattern = /^T_[a-f0-9]{32}$/;
@@ -23,6 +24,8 @@ export const larkPublicTaskIdPattern = /^T_[a-f0-9]{32}$/;
 export function parseLarkTaskControlCommand(
   text: string,
 ): LarkTaskControlCommand | null {
+  if (text.trim() === '/kill')
+    return { action: 'cancel', scope: 'self', page: 1, officeOnly: true };
   const [name, ...arguments_] = text.trim().split(/\s+/);
   const actions: Record<string, LarkTaskControlCommand['action']> = {
     '/status': 'status',

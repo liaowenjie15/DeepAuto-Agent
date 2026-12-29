@@ -12,6 +12,24 @@ export const silentLogger = {
   trace() {},
 };
 
+export class LarkDeliveryRejected extends Error {}
+
+// 仅依据明确的传输层拒绝分类。缺回执、网络故障、服务端超时或无法识别的响应均为未知。
+export function classifyDeliveryError(error: unknown): never {
+  if (error && typeof error === 'object' && 'response' in error) {
+    const response = error.response;
+    if (
+      response &&
+      typeof response === 'object' &&
+      'status' in response &&
+      typeof response.status === 'number' &&
+      [400, 401, 403, 404, 413, 415, 422, 429].includes(response.status)
+    )
+      throw new LarkDeliveryRejected('Lark delivery rejected');
+  }
+  throw error;
+}
+
 export type LarkReactionEmoji =
   | 'OK'
   | 'OnIt'
@@ -35,6 +53,7 @@ export type FeishuClient = {
     anchor: LarkMessageAnchor,
     text: string,
     deliveryKey: string,
+    requireChatMatch?: boolean,
   ): Promise<string>;
   replyStatusCard(
     anchor: LarkMessageAnchor,
@@ -128,20 +147,23 @@ export function createFeishuClient(configuration: {
         throw new Error('Lark acknowledgement was rejected');
       }
     },
-    async reply(anchor, text, key) {
+    async reply(anchor, text, key, requireChatMatch) {
       assertTenant(anchor);
-      const result = await client.im.message.reply({
-        path: { message_id: anchor.messageId },
-        data: {
-          content: JSON.stringify({ text }),
-          msg_type: 'text',
-          reply_in_thread: true,
-          uuid: deliveryUuid(key),
-        },
-      });
+      const result = await client.im.message
+        .reply({
+          path: { message_id: anchor.messageId },
+          data: {
+            content: JSON.stringify({ text }),
+            msg_type: 'text',
+            reply_in_thread: true,
+            uuid: deliveryUuid(key),
+          },
+        })
+        .catch(classifyDeliveryError);
       if (
         result.code !== 0 ||
         !result.data?.message_id ||
+        (requireChatMatch && !result.data.chat_id) ||
         (result.data.chat_id && result.data.chat_id !== anchor.chatId)
       ) {
         throw new Error('Lark reply was rejected');

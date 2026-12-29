@@ -9,6 +9,7 @@ import {
   createLarkPullRequestJob,
   finishLarkToolWrite,
   getLarkUserAccessToken,
+  getRetainedLarkOAuthScopes,
   isLarkChatSupplementText,
   type LarkChatSupplementScope,
   type LarkTokenCipher,
@@ -60,6 +61,7 @@ import {
 } from './lark-write-policy';
 
 export type LarkChatConfiguration = {
+  officeSearch?: import('./lark-office-search').OfficeServices;
   appId: string;
   appSecret: string;
   tenantKey: string;
@@ -346,17 +348,20 @@ export async function runLarkChatAgent(
   const provider = createLarkOAuthProvider(configuration);
   const dataClient = createLarkDataClient(configuration);
   async function authorizationLink(scopes: readonly string[]): Promise<string> {
-    const uniqueScopes = [...new Set(scopes)];
-    const state = await createLarkOAuthState(prisma, {
+    const owner = {
       workspaceId: input.workspaceId,
       actorId: input.actorId,
+      appId: configuration.appId,
       tenantKey: configuration.tenantKey,
-      scopes: uniqueScopes,
+      expectedOpenId: input.senderOpenId,
+    };
+    const retained = await getRetainedLarkOAuthScopes(prisma, owner);
+    const requested = [...new Set([...scopes, ...retained, 'offline_access'])];
+    const state = await createLarkOAuthState(prisma, {
+      ...owner,
+      scopes: requested,
     });
-    return provider.authorizationUrl(state, [
-      ...uniqueScopes,
-      'offline_access',
-    ]);
+    return provider.authorizationUrl(state, requested);
   }
   const analysisCommand = /^(?:\/analy[sz]e|分析仓库|分析代码)\s+(.+)$/isu.exec(
     input.instruction.trim(),
@@ -837,7 +842,8 @@ export async function runLarkChatAgent(
       input.chatType === 'p2p'
         ? await prisma.larkUserConnection.findUnique({
             where: {
-              workspaceId_actorId_appId_tenantKey: {
+              workspaceId_actorId_appId_tenantKey_officeRead: {
+                officeRead: false,
                 workspaceId: input.workspaceId,
                 actorId: input.actorId,
                 appId: configuration.appId,
