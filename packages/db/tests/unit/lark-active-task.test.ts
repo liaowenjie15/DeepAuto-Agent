@@ -4,6 +4,7 @@ import {
   codexSmokeRepositoryId,
   createAdmittedSnapshot,
   defaultExecutionCapabilityId,
+  officeReadSource,
   repositoryAnalysisBudgetDefaults,
 } from '@deepauto/contracts';
 import {
@@ -403,7 +404,22 @@ test('私聊直发、仅同根和群根消息不查询任务；私聊回复只�
       senderOpenId: 'sender',
       ingressSequence: { lt: 12n },
       invocation: { source: 'FEISHU', workspaceId: 'ws', actorId: 'member' },
-      OR: [{ messageId: 'original' }, { codexCardMessageId: 'original' }],
+      OR: [
+        { messageId: 'original' },
+        { codexCardMessageId: 'original' },
+        {
+          contextSource: officeReadSource,
+          notifications: {
+            some: {
+              workspaceId: 'ws',
+              kind: 'OFFICE_CARD',
+              version: '1',
+              state: 'SENT',
+              providerMessageId: 'original',
+            },
+          },
+        },
+      ],
     },
   });
   db.lookup.mockResolvedValueOnce([]);
