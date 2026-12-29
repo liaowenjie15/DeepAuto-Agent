@@ -14,6 +14,7 @@ import {
   isLarkRepositoryAnalysisInstruction,
   isSafeAnalysisQuestion,
   LarkMessageAdmissionRejected,
+  OfficeControlUnavailable,
   recordLarkFeedback,
   resolveLarkActiveTask,
 } from '@deepauto/db';
@@ -667,7 +668,23 @@ export function createLarkIngress(
       }
       return;
     }
-    if (configuration.taskControlEnabled === false && command) return;
+    // 裸命令只接受本人键入的纯文本。富文本的引用、代码块和附件说明没有停止权限。
+    if (
+      command?.officeOnly &&
+      (message.messageType !== 'text' ||
+        message.plainText?.trim() !== '/kill' ||
+        attachmentRequest)
+    )
+      return;
+    const officeControlOnly =
+      command?.officeOnly || configuration.taskControlEnabled === false;
+    if (
+      command &&
+      officeControlOnly &&
+      (command.scope !== 'self' ||
+        !['status', 'cancel'].includes(command.action))
+    )
+      return;
     if (
       configuration.conversationEnabled === false &&
       command &&
@@ -719,21 +736,33 @@ export function createLarkIngress(
             canAccept,
           }
         : undefined;
-    const persisted = await dependencies.createOrGetLarkMessage(prisma, {
-      authorized,
-      anchor: message.anchor,
-      senderOpenId: message.senderOpenId,
-      chatType: message.chatType,
-      chatReply,
-      conversationEnabled: configuration.conversationEnabled,
-      repositoryAnalysisEnabled: configuration.repositoryAnalysisEnabled,
-      githubAutomationGroup:
-        message.chatType === 'group' && Boolean(configuration.githubAutomation),
-      attachments: message.attachments,
-      attachmentCipher: configuration.attachmentCipher,
-    });
+    const persisted = await dependencies
+      .createOrGetLarkMessage(prisma, {
+        authorized,
+        anchor: message.anchor,
+        senderOpenId: message.senderOpenId,
+        chatType: message.chatType,
+        chatReply,
+        ...(command && {
+          controlTarget: {
+            officeOnly: officeControlOnly,
+            parentMessageId: message.parentMessageId,
+          },
+        }),
+        conversationEnabled: configuration.conversationEnabled,
+        repositoryAnalysisEnabled: configuration.repositoryAnalysisEnabled,
+        githubAutomationGroup:
+          message.chatType === 'group' &&
+          Boolean(configuration.githubAutomation),
+        attachments: message.attachments,
+        attachmentCipher: configuration.attachmentCipher,
+      })
+      .catch((error: unknown) => {
+        if (error instanceof OfficeControlUnavailable) return null;
+        throw error;
+      });
     if (
-      !persisted.created ||
+      !persisted?.created ||
       (persisted.kind !== 'CHAT' && persisted.kind !== 'CONVERSATION') ||
       (message.messageType !== 'text' && message.messageType !== 'post') ||
       !canAccept()

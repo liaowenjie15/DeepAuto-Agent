@@ -749,7 +749,11 @@ export function createLarkOfficeOperations(
       const scopes = [
         ...new Set([...oauthScopes, ...retained, 'offline_access']),
       ];
-      const state = await createLarkOAuthState(prisma, { ...scope, scopes });
+      const state = await createLarkOAuthState(prisma, {
+        ...scope,
+        expectedOpenId: scope.senderOpenId,
+        scopes,
+      });
       return oauth.authorizationUrl(state, scopes);
     },
   };

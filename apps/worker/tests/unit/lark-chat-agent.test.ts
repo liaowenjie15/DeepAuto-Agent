@@ -64,6 +64,7 @@ mock.module('@deepauto/db', () => ({
   finishLarkToolWrite,
   getLarkBaseFieldWriteCheckpoint,
   getLarkUserAccessToken,
+  getRetainedLarkOAuthScopes: mock(async () => []),
   isLarkChatSupplementText,
   larkBaseCreateAction,
   larkBaseFieldCreateAction,
@@ -562,8 +563,10 @@ test('creates an OAuth authorization link only in an authorized private chat', a
   expect(createLarkOAuthState).toHaveBeenCalledWith(privatePrisma, {
     workspaceId: input.workspaceId,
     actorId: input.actorId,
+    appId: configuration.appId,
+    expectedOpenId: input.senderOpenId,
     tenantKey: configuration.tenantKey,
-    scopes: [larkDocumentPermissionScope],
+    scopes: [larkDocumentPermissionScope, 'offline_access'],
   });
 });
 
@@ -725,7 +728,13 @@ test('creates one combined authorization request before resolving a Wiki node', 
   expect(createLarkOAuthState).toHaveBeenCalledWith(
     prisma,
     expect.objectContaining({
-      scopes: ['wiki:wiki:readonly', 'docx:document:readonly'],
+      appId: configuration.appId,
+      expectedOpenId: input.senderOpenId,
+      scopes: [
+        'wiki:wiki:readonly',
+        'docx:document:readonly',
+        'offline_access',
+      ],
     }),
   );
   expect(result.text).toContain('请先完成飞书授权');

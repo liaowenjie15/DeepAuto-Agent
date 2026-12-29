@@ -31,6 +31,7 @@ enum LarkDeliveryState {
 enum LarkProcessingState {
   QUEUED
   CLAIMED
+  WAITING_OAUTH
   WAITING_PR
   WAITING_ANALYSIS
   COMPLETED
@@ -234,6 +235,46 @@ model Workspace {
   members   WorkspaceMember[]
   repositories WorkspaceRepository[]
   feedbackChats LarkFeedbackChat[]
+  officePolicies LarkOfficePolicy[]
+}
+
+model LarkOfficePolicy {
+  workspaceId String
+  appId       String
+  tenantKey   String
+  enabled     Boolean @default(false)
+  budget      Json?
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@id([workspaceId, appId, tenantKey])
+}
+
+// 仅保存调度与额度事实。正文发送和业务终态仍由 LarkMessage 唯一决定。
+model LarkOfficeRun {
+  messageId String @id
+  message LarkMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  generation Int @default(1)
+  phase String @default("QUEUED")
+  createdAt DateTime @default(now())
+  availableAt DateTime? @default(now())
+  deadlineAt DateTime
+  leaseOwner String?
+  leaseUntil DateTime?
+  nextProgressAt DateTime?
+  pending Int @default(0)
+  steps Int @default(0)
+  inputTokens Int @default(0)
+  outputTokens Int @default(0)
+  usedScopes String[] @default([])
+  accepting Boolean @default(true)
+  privateOnly Boolean @default(false)
+  budget Json?
+  coverage String[] @default([])
+  reason String?
+  @@index([availableAt, messageId])
+  @@index([leaseUntil])
+  @@index([deadlineAt])
+  @@index([nextProgressAt])
 }
 
 model LarkFeedbackChat {
@@ -382,6 +423,12 @@ model GitHubAuthorizationSnapshot {
 
 model LarkOAuthState {
   stateHash   String   @id
+  sequence    BigInt   @unique @default(autoincrement())
+  appId       String?
+  expectedOpenId String?
+  officeRead  Boolean  @default(false)
+  resumeMessageId String? @unique
+  resumeMessage LarkMessage? @relation(fields: [resumeMessageId], references: [id], onDelete: Cascade)
   workspaceId String
   actorId     String
   tenantKey   String
@@ -392,6 +439,7 @@ model LarkOAuthState {
   member      WorkspaceMember @relation(fields: [actorId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
 
   @@index([expiresAt])
+  @@index([workspaceId, actorId, appId, tenantKey])
 }
 
 model LarkUserConnection {
@@ -406,12 +454,14 @@ model LarkUserConnection {
   accessExpiresAt        DateTime
   refreshExpiresAt       DateTime
   refreshUncertainAt     DateTime?
+  grantSequence          BigInt @default(0)
+  officeRead             Boolean @default(false)
   scopes                 String[]
   createdAt              DateTime        @default(now())
   updatedAt              DateTime        @updatedAt
   member                 WorkspaceMember @relation(fields: [actorId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
 
-  @@unique([workspaceId, actorId, appId, tenantKey])
+  @@unique([workspaceId, actorId, appId, tenantKey, officeRead], map: "LarkUserConnection_owner_purpose_key")
   @@index([workspaceId, tenantKey])
 }
 
@@ -570,6 +620,16 @@ model LarkMessage {
   finalReply         LarkDeliveryState @default(PENDING)
   finalReplyAt       DateTime?
   finalReplyMessageId String?
+  officeRun           LarkOfficeRun?
+  officeReplyTo       String?
+  officeQueuedAt      DateTime?
+  officeGrant         BigInt?
+  officeAuthorization LarkOAuthState?
+  officeContextEncrypted String?
+  officeTopicId       String?
+  officeFollowup      Boolean @default(false)
+  officeExpiresAt     DateTime?
+  officeDirectChatId  String?
   codexCardDelivery  LarkDeliveryState @default(SKIPPED)
   codexCardStage     LarkCodexCardStage?
   codexCardMessageId String?
@@ -606,6 +666,8 @@ model LarkMessage {
   ingressSequence    BigInt @unique @default(autoincrement())
 
   @@unique([appId, tenantKey, messageId])
+  @@index([appId, tenantKey, senderOpenId, officeExpiresAt], map: "LarkMessage_office_history_idx")
+  @@index([officeExpiresAt])
   @@index([supplementTargetId, supplementState, ingressSequence], map: "LarkMessage_supplements_idx")
   @@index([supplementExecutionId, supplementState, ingressSequence], map: "LarkMessage_codex_supplements_idx")
   @@index([appId, tenantKey, chatId])

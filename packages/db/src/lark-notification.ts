@@ -30,6 +30,15 @@ const text: Record<string, string> = {
 };
 
 const feedbackNotices = ['FEEDBACK_CARD', 'FEEDBACK_LIMIT'];
+const dedicatedNotices = [
+  ...feedbackNotices,
+  'OFFICE_AUTH',
+  'OFFICE_RECEIPT',
+  'OFFICE_CARD',
+  'OFFICE_PROGRESS',
+  'OFFICE_TERMINAL',
+  'OFFICE_REAUTHORIZE',
+];
 
 // 首卡和限频提示与普通进度通知共用投递记录，但只由反馈回执流程领取。
 export async function claimLarkFeedbackNotice(
@@ -212,7 +221,7 @@ export async function createNextLarkNotification(
     where: {
       appId: scope.appId,
       tenantKey: scope.tenantKey,
-      contextSource: { not: 'FEEDBACK' },
+      contextSource: { notIn: ['FEEDBACK', 'OFFICE_READ'] },
       ...managedLarkTasks,
       invocation: { source: 'FEISHU', workspaceId: scope.workspaceId },
       processingState: {
@@ -254,7 +263,7 @@ export async function createNextLarkNotification(
           id: candidate.id,
           appId: scope.appId,
           tenantKey: scope.tenantKey,
-          contextSource: { not: 'FEEDBACK' },
+          contextSource: { notIn: ['FEEDBACK', 'OFFICE_READ'] },
           ...managedLarkTasks,
           processingState: {
             in: ['QUEUED', 'CLAIMED', 'WAITING_PR', 'WAITING_ANALYSIS'],
@@ -380,7 +389,7 @@ export async function createNextLarkNotification(
       }
       const recent = await tx.larkNotification.count({
         where: {
-          kind: { notIn: feedbackNotices },
+          kind: { notIn: dedicatedNotices },
           workspaceId: scope.workspaceId,
           createdAt: { gte: new Date(now.getTime() - 60_000) },
         },
@@ -411,7 +420,7 @@ export async function claimLarkNotification(
     const policy = larkProgressPolicySchema.parse(scope.policy ?? {});
     const sent = await tx.larkNotification.count({
       where: {
-        kind: { notIn: feedbackNotices },
+        kind: { notIn: dedicatedNotices },
         workspaceId: scope.workspaceId,
         claimedAt: { gte: new Date(now.getTime() - 60_000) },
       },
@@ -421,7 +430,8 @@ export async function claimLarkNotification(
       SELECT n."id" FROM "LarkNotification" n JOIN "LarkMessage" m ON m."id" = n."messageId"
       JOIN "Invocation" i ON i."id" = m."invocationId"
       WHERE n."state" = 'PENDING'::"LarkNotificationState" AND n."workspaceId" = ${scope.workspaceId}
-        AND m."contextSource" <> 'FEEDBACK'
+        AND m."contextSource" NOT IN ('FEEDBACK','OFFICE_READ') AND n."kind" NOT LIKE 'OFFICE%'
+
         AND m."appId" = ${scope.appId} AND m."tenantKey" = ${scope.tenantKey} AND i."workspaceId" = ${scope.workspaceId}
       ORDER BY n."createdAt", n."id" FOR UPDATE OF n SKIP LOCKED LIMIT 1
     `;
@@ -507,6 +517,7 @@ export async function claimLarkNotification(
           })),
       );
     const allowed =
+      message.contextSource !== 'OFFICE_READ' &&
       repositoryAllowed &&
       preference?.enabled !== false &&
       versionMatches &&
@@ -568,7 +579,7 @@ export async function markStaleLarkNotificationsUnknown(
   await prisma.larkNotification.updateMany({
     where: {
       workspaceId: scope.workspaceId,
-      kind: { notIn: feedbackNotices },
+      kind: { notIn: dedicatedNotices },
       state: 'CLAIMED',
       claimedAt: { lt: before },
       message: { appId: scope.appId, tenantKey: scope.tenantKey },

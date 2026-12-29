@@ -1,6 +1,6 @@
 import * as lark from '@larksuiteoapi/node-sdk';
 import type { z } from 'zod';
-import { deliveryUuid, silentLogger } from './client';
+import { classifyDeliveryError, deliveryUuid, silentLogger } from './client';
 import type { commentFileType } from './doc-comment-event';
 
 export type DocumentEntry = {
@@ -118,10 +118,17 @@ export function createCollaborationClient(config: {
     msg_type: 'interactive' | 'text',
     key: string,
   ) {
-    const result = await client.im.message.create({
-      params: { receive_id_type: 'open_id' },
-      data: { receive_id: openId, msg_type, content, uuid: deliveryUuid(key) },
-    });
+    const result = await client.im.message
+      .create({
+        params: { receive_id_type: 'open_id' },
+        data: {
+          receive_id: openId,
+          msg_type,
+          content,
+          uuid: deliveryUuid(key),
+        },
+      })
+      .catch(classifyDeliveryError);
     if (result.code !== 0 || !result.data?.message_id || !result.data.chat_id)
       throw new Error('Private delivery unconfirmed');
     return { messageId: result.data.message_id, chatId: result.data.chat_id };

@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import { createGatewayApp } from '../../apps/gateway/src/app';
 import {
+  consumeLarkOAuthState,
+  createLarkOAuthState,
   larkDocumentPermissionScope,
   saveLarkUserConnection,
 } from '../../packages/db/src';
@@ -33,15 +35,28 @@ export const officeCommand = {
 };
 
 export async function prepareOfficeGrant(f: ExecutionFixture) {
-  const scopes = [larkDocumentPermissionScope, 'bitable:app:readonly'];
+  const scopes = [
+    larkDocumentPermissionScope,
+    'bitable:app:readonly',
+    'offline_access',
+  ];
+  const { workspaceId, appId, tenantKey } = f.scope;
+  const value = await createLarkOAuthState(f.prisma, {
+    workspaceId,
+    appId,
+    tenantKey,
+    actorId: f.actorId,
+    expectedOpenId: f.senderOpenId,
+    scopes,
+  });
+  const state = await consumeLarkOAuthState(f.prisma, value, {
+    workspaceId,
+    appId,
+    tenantKey,
+  });
+  if (!state) throw new Error('Synthetic grant unavailable');
   return saveLarkUserConnection(f.prisma, {
-    state: {
-      workspaceId: f.scope.workspaceId,
-      actorId: f.actorId,
-      tenantKey: f.scope.tenantKey,
-      expectedOpenId: f.senderOpenId,
-      scopes,
-    },
+    state,
     appId: f.scope.appId,
     openId: f.senderOpenId,
     tenantKey: f.scope.tenantKey,
@@ -190,6 +205,7 @@ export function runnerGateway(
     githubActions: workflow(code),
     codexProxy: proxy,
     larkOAuth: {
+      workspaceId: f.scope.workspaceId,
       tenantKey: f.scope.tenantKey,
       appId: f.scope.appId,
       cipher: f.cipher,

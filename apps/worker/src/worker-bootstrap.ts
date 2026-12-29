@@ -29,6 +29,8 @@ import {
   createCollaborationClient,
   createFeishuClient,
   createLarkDataClient,
+  createLarkOAuthProvider,
+  createOfficeReader,
 } from '@deepauto/lark';
 import {
   GitHubActionsAnalysisExecutor,
@@ -55,6 +57,7 @@ import {
 } from './lark-chat-runtime';
 import { processNextDocComment } from './lark-doc-comment-runtime';
 import { createCommentModel } from './lark-doc-intent';
+import { startLarkOfficeWorker } from './lark-office-worker';
 import { startLarkProgressRuntime } from './lark-progress-runtime';
 import { startLarkTaskControlRuntime } from './lark-task-control-runtime';
 import { startCollaborationRuntime } from './pr-merge-runtime';
@@ -95,6 +98,7 @@ const workerConfigurationSchema = z.object({
   LARK_TENANT_KEY: optionalText,
   LARK_WORKSPACE_ID: optionalText,
   LARK_ALLOWED_GROUP_CHAT_IDS: optionalText,
+  LARK_CODEX_OFFICE_CLI_PATH: optionalText,
   LARK_BASE_CLI_PROFILE: optionalText,
   LARK_BASE_CLI_CHAT_ID: optionalText,
   LARK_BASE_CLI_FOLDER_TOKEN: optionalText,
@@ -548,11 +552,40 @@ export function startWorkerRuntime(
       ? startLarkAttachmentRuntime(prisma, attachmentConfig, larkClient)
       : undefined;
 
+  const collaboration =
+    larkBaseConfiguration && createCollaborationClient(larkBaseConfiguration);
+  const officeServices =
+    larkConfiguration && collaboration
+      ? {
+          oauth: createLarkOAuthProvider(larkConfiguration),
+          reader: createOfficeReader({
+            appId: larkConfiguration.appId,
+            executable:
+              configuration.LARK_CODEX_OFFICE_CLI_PATH ??
+              '/usr/local/bin/lark-cli',
+          }),
+          direct: collaboration.openThread,
+        }
+      : undefined;
+  const officeRuntime =
+    larkConfiguration && larkClient && officeServices
+      ? startLarkOfficeWorker(
+          prisma,
+          larkConfiguration,
+          officeServices,
+          larkClient,
+          redis,
+        )
+      : undefined;
   const larkChatRuntime = larkBaseConfiguration
     ? startLarkChatRuntime(
         prisma,
         {
           ...(larkConfiguration ?? { ...larkBaseConfiguration, conversation }),
+          officeSearch:
+            officeServices && officeRuntime
+              ? { ...officeServices, wake: officeRuntime.wake }
+              : undefined,
           feedback:
             attachmentConfig && attachmentRuntime
               ? {
@@ -621,13 +654,13 @@ export function startWorkerRuntime(
       : undefined;
 
   const collaborationConfig =
-    larkBaseConfiguration && larkClient
+    larkBaseConfiguration && larkClient && collaboration
       ? {
           ...larkBaseConfiguration,
           botUserId: configuration.GITHUB_BOT_USER_ID,
           botOpenId: configuration.LARK_BOT_OPEN_ID,
           client: larkClient,
-          collaboration: createCollaborationClient(larkBaseConfiguration),
+          collaboration,
           provider: createGitHubMergeProvider(
             githubAppCredentials,
             larkBaseConfiguration,
@@ -671,6 +704,7 @@ export function startWorkerRuntime(
           async close() {
             await collaborationRuntime?.close();
             await attachmentRuntime?.close();
+            await officeRuntime?.close();
             if (larkChatRuntime) await larkChatRuntime.close();
             else larkClient.close();
           },
