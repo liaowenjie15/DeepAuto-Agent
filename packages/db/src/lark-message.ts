@@ -33,6 +33,7 @@ import {
   settleLarkChatSupplements,
 } from './lark-task-supplement';
 import type { LarkTokenCipher } from './lark-token-cipher';
+import { type LarkMention, larkMentions } from './team-directory';
 
 type LarkAnchor = {
   appId: string;
@@ -418,6 +419,7 @@ export async function createOrGetLarkMessage(
   prisma: PrismaClient,
   input: LarkMessageIdentity & {
     conversationEnabled?: boolean;
+    mentions?: readonly LarkMention[];
     controlTarget?: { officeOnly: boolean; parentMessageId?: string };
     repositoryAnalysisEnabled?: boolean;
     githubAutomation?: 'reserve' | 'authorized';
@@ -558,6 +560,10 @@ export async function createOrGetLarkMessage(
             ...input.anchor,
             senderOpenId: input.senderOpenId,
             chatType: input.chatType === 'p2p' ? 'P2P' : 'GROUP',
+            ...(input.mentions?.length &&
+              (kind === 'CHAT' || kind === 'CONVERSATION') && {
+                mentions: larkMentions.parse(input.mentions),
+              }),
             ...(input.chatReply && {
               officeReplyTo:
                 input.chatReply.parentMessageId ??
@@ -947,6 +953,7 @@ export async function finishLarkDelivery(
 
 export type ClaimedLarkMessage = {
   id: string;
+  mentions?: LarkMention[];
   invocationId: string;
   workspaceId: string;
   actorId: string;
@@ -1088,6 +1095,9 @@ export async function claimNextLarkMessage(
     actorId: candidate.invocation.actorId,
     senderOpenId: candidate.senderOpenId,
     instruction: candidate.invocation.instruction,
+    ...(candidate.mentions != null && {
+      mentions: larkMentions.parse(candidate.mentions),
+    }),
     ...(candidate.kind === 'FEEDBACK'
       ? {
           kind: candidate.kind,

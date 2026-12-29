@@ -31,6 +31,7 @@ const sdkMessageEventSchema = z.object({
         z.object({
           id: z.object({ open_id: z.string().trim().min(1) }),
           key: z.string().optional(),
+          tenant_key: z.string().optional(),
         }),
       )
       .optional(),
@@ -42,6 +43,7 @@ const textContentSchema = z.object({ text: z.string() });
 
 const postElementSchema = z.object({
   tag: z.string().trim().min(1),
+  user_id: z.string().optional(),
   text: z.string().trim().min(1).max(16_000).optional(),
   href: z.url().max(4_096).optional(),
   image_key: z.string().min(1).max(512).optional(),
@@ -68,6 +70,7 @@ export type ParsedLarkMessage = {
   chatType: 'p2p' | 'group';
   messageType: z.infer<typeof sdkMessageEventSchema>['message']['message_type'];
   mentionedBot: boolean;
+  mentions?: { key: string; openId: string }[];
   senderOpenId: string;
   rootMessageId?: string;
   parentMessageId?: string;
@@ -126,6 +129,7 @@ function feedbackContentDigest(
 function parseLarkMessageContent(
   message: { message_type: ParsedLarkMessage['messageType']; content: string },
   feedback: boolean,
+  postMentions?: ReadonlyMap<string, string>,
 ) {
   let content: unknown;
   try {
@@ -164,12 +168,9 @@ function parseLarkMessageContent(
     plainText = payload.data.text;
     instruction = text.data;
   } else {
-    // 反馈的入站事件和指定消息查询都可能直接返回单个语言的内容。
+    // 入站事件和指定消息查询都可能直接返回单个语言的内容。
     const post = postContentSchema.safeParse(
-      feedback &&
-        typeof content === 'object' &&
-        content !== null &&
-        'content' in content
+      typeof content === 'object' && content !== null && 'content' in content
         ? { single: content }
         : content,
     );
@@ -184,9 +185,19 @@ function parseLarkMessageContent(
     )
       return null;
     richText = locale;
-    const parts = locale.content.flatMap((line) =>
-      line.flatMap((element) => [element.text, element.href].filter(Boolean)),
-    );
+    const parts: string[] = [];
+    for (const element of locale.content.flat()) {
+      if (element.tag === 'at' && postMentions) {
+        // 富文本只接受能和本条事件提及清单对应的 at 节点，绝不采用节点里的显示名。
+        if (!element.user_id) return null;
+        const key = postMentions.get(element.user_id);
+        if (key === undefined) return null;
+        if (key) parts.push(key);
+      } else {
+        if (element.text) parts.push(element.text);
+        if (element.href) parts.push(element.href);
+      }
+    }
     const text = instructionSchema.safeParse(parts.join(' '));
     if (text.success) instruction = text.data;
     attachments = locale.content.flatMap((line) =>
@@ -308,7 +319,23 @@ export function parseLarkSdkMessage(
     !message.root_id &&
     !message.parent_id &&
     input.feedbackCandidateGroups?.has(message.chat_id) === true;
-  const parsedContent = parseLarkMessageContent(message, feedbackCandidate);
+  const people = new Map<string, string>();
+  const postMentions = new Map<string, string>();
+  for (const { key, id, tenant_key } of message.mentions ?? []) {
+    if (!key || !/^@_user_\d+$/.test(key)) continue;
+    if (tenant_key !== undefined && tenant_key !== input.tenantKey)
+      return reject(onRejected, 'tenant_mismatch');
+    if (postMentions.has(key)) return reject(onRejected, 'invalid_event');
+    const bot = id.open_id === input.botOpenId;
+    if (!bot) people.set(key, id.open_id);
+    postMentions.set(key, bot ? '' : key);
+    postMentions.set(id.open_id, bot ? '' : key);
+  }
+  const parsedContent = parseLarkMessageContent(
+    message,
+    feedbackCandidate,
+    feedbackCandidate ? undefined : postMentions,
+  );
   if (!parsedContent) return reject(onRejected, 'invalid_content');
   let { instruction, plainText } = parsedContent;
   const { attachments } = parsedContent;
@@ -337,6 +364,19 @@ export function parseLarkSdkMessage(
   if (!instruction && attachments.length)
     instruction = '已发送附件，请确认接收。';
   if (!instruction) return reject(onRejected, 'invalid_content');
+  // 句中或句末的机器人提及不属于查人目标。保留原始 plainText，避免改变精确命令准入。
+  if (mentionedBot && message.message_type === 'text')
+    instruction = instruction.replace(/@_user_\d+/g, (key) =>
+      postMentions.get(key) === '' ? '@机器人' : key,
+    );
+  const mentions: { key: string; openId: string }[] = [];
+  for (const [key] of instruction.matchAll(/@_user_\d+/g)) {
+    const openId = people.get(key);
+    if (!openId) continue;
+    if (mentions.some((mention) => mention.key === key))
+      return reject(onRejected, 'invalid_content');
+    mentions.push({ key, openId });
+  }
   const createdAt = Number(message.create_time);
   if (!Number.isSafeInteger(createdAt) || createdAt <= 0)
     return reject(onRejected, 'invalid_timestamp');
@@ -374,6 +414,7 @@ export function parseLarkSdkMessage(
     ...(message.parent_id ? { parentMessageId: message.parent_id } : {}),
     messageType: message.message_type,
     mentionedBot,
+    ...(mentions.length && { mentions }),
     attachments: attachments.length ? attachments : undefined,
     chatType: message.chat_type,
     senderOpenId: sender.sender_id.open_id,

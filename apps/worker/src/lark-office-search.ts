@@ -8,6 +8,7 @@ import {
   checkOfficeRead,
   finishOfficeSupplements,
   getLarkUserAccessToken,
+  type LarkMention,
   type LarkTokenCipher,
   OfficeBudgetExhausted,
   type OfficeCoverage,
@@ -15,6 +16,7 @@ import {
   type PrismaClient,
   recordOfficeRead,
   reportOfficeCoverage,
+  resolveTeamMembers,
   takeOfficeSupplements,
 } from '@deepauto/db';
 import {
@@ -37,19 +39,26 @@ import {
   officeSafeText,
 } from './lark-office-agent';
 import {
+  applyOfficePeople,
   boundOfficeQuery,
   createOfficeCoverage,
   emptyOfficePage,
   inOfficeWindow,
+  memberReferences,
+  memberSearchCommand,
+  mentionsAccountedFor,
   normalizeOfficePlan,
+  type OfficePlan,
   officeEvidence,
   officeWindow,
   openingOfficeQueries,
+  resolveOfficePeople,
 } from './lark-office-plan';
 
 type OfficeOAuth = ReturnType<typeof createLarkOAuthProvider>;
 export class OfficeIdentityChanged extends Error {}
 export class OfficeAuthorizationUnavailable extends Error {}
+class OfficeMemberClarification extends Error {}
 export type OfficeServices = {
   wake?: () => void;
   reader: OfficeReader;
@@ -102,6 +111,10 @@ const locator = z.strictObject({
   id: identifier,
 });
 const locators = z.array(locator).max(60);
+const references = z.union([
+  locators.transform((resources) => ({ resources, people: [] })),
+  z.strictObject({ resources: locators, people: memberReferences }),
+]);
 type Locator = z.infer<typeof locator>;
 const keys = new Map<string, Locator['type']>([
   ['doc', 'doc'],
@@ -169,7 +182,10 @@ function collectLocators(
   found: Map<string, Locator>,
   query: OfficeQuery,
   data: unknown,
+  scoped: boolean,
 ) {
+  // 按人的检索只允许沿同一来源继续读取详情，其他来源返回的同类定位符不能代替。
+  const source = scoped ? memberSearchCommand(query) : '';
   function add(type: Locator['type'], id: unknown) {
     if (
       found.size >= 60 ||
@@ -177,7 +193,7 @@ function collectLocators(
       typeof id !== 'string'
     )
       return;
-    found.set(`${type}:${id}`, { type, id });
+    found.set(`${source}:${type}:${id}`, { type, id });
   }
   for (const [flag, value] of query.flags) {
     const key = flag
@@ -298,6 +314,26 @@ function linksIn(text: string) {
   return (
     text.match(/https?:\/\/[^\s<>"'，。；、（）【】\]）)]+/giu) ?? []
   ).map((s) => s.replace(/[.,!?:]+$/u, ''));
+}
+
+// 每条追加消息的占位符都可能从 1 重新编号。合并原文前按本条事件重新分配，避免串人。
+function appendMentions(
+  text: string,
+  mentions: readonly LarkMention[],
+  combined: LarkMention[],
+) {
+  return text.replace(/@_user_\d+/g, (key) => {
+    const mention = mentions.find((m) => m.key === key);
+    if (!mention)
+      throw new OfficeMemberClarification(
+        '无法核实提及的成员，请重新 @ 对方。',
+      );
+    let n = combined.length + 1;
+    while (combined.some((m) => m.key === `@_user_${n}`)) n++;
+    const next = `@_user_${n}`;
+    combined.push({ key: next, openId: mention.openId });
+    return next;
+  });
 }
 
 export async function searchOffice(
@@ -422,7 +458,9 @@ export async function searchOffice(
     );
   if (!(await reader.verified(signal)))
     return closeWith('飞书检索组件暂不可用，请联系管理员核对安装版本。');
-  const previous = prior ? locators.parse(JSON.parse(prior.references)) : null;
+  const previous = prior
+    ? references.parse(JSON.parse(prior.references))
+    : null;
   const agent = createOfficeAgent(db, config, owner, async () => {
     await guard();
   });
@@ -434,6 +472,58 @@ export async function searchOffice(
   );
   if (plan.goal === 'clarify' || !plan.sources.length)
     return closeWith('请说明要查询的具体对象或时间范围，我会按你的要求检索。');
+  function peopleFor(
+    current: OfficePlan,
+    text: string,
+    mentions: readonly LarkMention[],
+    inherited: z.infer<typeof memberReferences> | undefined,
+    latest = text,
+  ) {
+    if (
+      !mentionsAccountedFor(
+        latest,
+        mentions,
+        current.memberFilters.flatMap((f) => f.targets),
+      )
+    )
+      return '无法核实提及的成员，请重新 @ 对方。';
+    return resolveOfficePeople(
+      current,
+      text,
+      owner.expectedOpenId,
+      mentions,
+      async (targets) => {
+        const op = await begin('team.member_lookup');
+        const matches = await resolveTeamMembers(
+          db,
+          owner.workspaceId,
+          targets,
+        );
+        await op.finish(
+          matches.every((r) => r.status === 'matched') ? 'ok' : 'rejected',
+          [],
+          true,
+        );
+        return matches;
+      },
+      inherited,
+    );
+  }
+  let mentions = run.mentions ?? [];
+  const initialPeople = await peopleFor(
+    plan,
+    question,
+    mentions,
+    previous?.people,
+  );
+  if (typeof initialPeople === 'string') return closeWith(initialPeople);
+  let people = initialPeople;
+  const currentPeople = () =>
+    people.map(({ role, value }) => ({
+      role,
+      openIds: value.split(','),
+    }));
+  if (people.length) privateOnly = true;
   let period = officeWindow(plan, question, run.receivedAt);
   let coverage = createOfficeCoverage(plan);
   const context = () => ({
@@ -442,7 +532,12 @@ export async function searchOffice(
     window: period,
     goal: plan.goal,
     currentGroup: owner.chatType === 'group' ? owner.chatId : null,
-    previousReferences: previous,
+    previousReferences:
+      !people.length ||
+      JSON.stringify(previous?.people) === JSON.stringify(currentPeople())
+        ? previous?.resources
+        : null,
+    memberFilters: plan.memberFilters,
     coverage: coverage.snapshot(),
     excluded: plan.exclude,
     previousEvidence: compacted,
@@ -593,7 +688,7 @@ export async function searchOffice(
           .update(JSON.stringify(result.data))
           .digest('hex'),
       );
-    collectLocators(found, q, result.data);
+    collectLocators(found, q, result.data, people.length > 0);
     const ref = `S${++evidenceCount}`;
     const source = officeEvidence(q, result.data, documents);
     if (!emptyOfficePage(result.data)) citations.set(ref, source);
@@ -603,7 +698,9 @@ export async function searchOffice(
       ref,
       metadataOnly: source.metadata,
       operation: q.operation.name,
-      filters: q.args,
+      filters: q.args.filter(
+        (arg) => !people.some((f) => arg === `--${f.flag}=${f.value}`),
+      ),
       result,
     });
   }
@@ -616,7 +713,8 @@ export async function searchOffice(
     const beforeCount = material.size;
     const beforePages = new Set(pendingPages);
     for (const original of queries) {
-      const q = boundOfficeQuery(original, period);
+      const timed = boundOfficeQuery(original, period);
+      const q = timed && applyOfficePeople(timed, people, found);
       if (
         q === null ||
         q.args.some((arg) => !officeSafeText(arg.replace(/^--[a-z_-]+=/u, '')))
@@ -706,17 +804,23 @@ export async function searchOffice(
     idle = advanced ? 0 : idle + 1;
   }
   const supplements: string[] = [];
+  let considering: string[] = [];
   async function incorporate(close: boolean) {
     const additions = await takeOfficeSupplements(db, owner, close);
     if (!additions.length) return false;
-    const ids = additions.map((a) => a.id);
-    const revised = [question, ...additions.map((a) => a.text)].join('\n');
+    // 取件后已进入 PROCESSING。人员解析中止时，本批也须明确结算为未纳入。
+    considering = additions.map((a) => a.id);
+    const combined = [...mentions];
+    const latest = additions
+      .map((a) => appendMentions(a.text, a.mentions ?? [], combined))
+      .join('\n');
+    const revised = [question, latest].join('\n');
     if (
       !officeSafeText(revised) ||
       Buffer.byteLength(revised) > 12000 ||
       reading.aborted
     ) {
-      await finishOfficeSupplements(db, owner, ids, false);
+      await finishOfficeSupplements(db, owner, considering, false);
       return true;
     }
     const next = normalizeOfficePlan(
@@ -724,6 +828,13 @@ export async function searchOffice(
       revised,
       true,
     );
+    if (
+      next.goal === 'clarify' &&
+      (people.length || next.memberFilters.length || /@_user_\d+/.test(latest))
+    )
+      throw new OfficeMemberClarification(
+        '请明确新的查询对象和人员条件，本次未沿用之前的资料。',
+      );
     const nextPeriod = officeWindow(next, revised, run.receivedAt, true);
     if (
       next.goal === 'clarify' ||
@@ -737,12 +848,26 @@ export async function searchOffice(
           Date.parse(nextPeriod.end) > Date.parse(period.end))) ||
       (plan.topic && plan.topic !== next.topic)
     ) {
-      await finishOfficeSupplements(db, owner, ids, false);
+      await finishOfficeSupplements(db, owner, considering, false);
       return true;
     }
-    supplements.push(...ids);
+    const resolved = await peopleFor(
+      next,
+      revised,
+      combined,
+      currentPeople(),
+      latest,
+    );
+    if (typeof resolved === 'string')
+      throw new OfficeMemberClarification(resolved);
+    const changedPeople = JSON.stringify(people) !== JSON.stringify(resolved);
+    people = resolved;
+    mentions = combined;
+    if (people.length) privateOnly = true;
+    supplements.push(...considering);
     // 缩小查询范围后不能沿用旧摘要。开始新一轮读取，权限和任务总预算仍然共用。
     const reset =
+      changedPeople ||
       JSON.stringify(plan.exclude) !== JSON.stringify(next.exclude) ||
       JSON.stringify(period) !== JSON.stringify(nextPeriod) ||
       next.sources.length !== plan.sources.length ||
@@ -754,7 +879,7 @@ export async function searchOffice(
     };
     if (!reset) return true;
     const samePeriod = JSON.stringify(period) === JSON.stringify(nextPeriod);
-    const previousPages = [...pages];
+    const previousPages = changedPeople ? [] : [...pages];
     pages.clear();
     period = nextPeriod;
     evidenceCount = 0;
@@ -772,7 +897,7 @@ export async function searchOffice(
     citations.clear();
     pendingPages.clear();
     missing.clear();
-    const opening = openingOfficeQueries(plan, period);
+    const opening = openingOfficeQueries(plan, period, people);
     for (const [q, item] of previousPages) {
       if (!coverage.allowed(q) || !item.result) continue;
       if (samePeriod) {
@@ -815,7 +940,7 @@ export async function searchOffice(
     await incorporate(false);
     await reportOfficeCoverage(db, owner, coverage.codes());
     started = true;
-    await batch(openingOfficeQueries(plan, period));
+    await batch(openingOfficeQueries(plan, period, people));
     while (!reading.aborted && idle < 3) {
       if (await incorporate(false)) continue;
       if (bytes > 180 * 1024 || evidence.length >= 20) await compact();
@@ -835,6 +960,15 @@ export async function searchOffice(
       await batch(action.queries);
     }
   } catch (error) {
+    if (error instanceof OfficeMemberClarification) {
+      await finishOfficeSupplements(
+        db,
+        owner,
+        [...supplements, ...considering],
+        false,
+      );
+      return closeWith(error.message);
+    }
     if (error instanceof OfficeBudgetExhausted) stopReason = error.limit;
     else if (
       error instanceof DOMException &&
@@ -1041,8 +1175,15 @@ export async function searchOffice(
     privateOnly,
     coverage: partial ? 'PARTIAL' : 'COMPLETE',
     required: [...used],
-    ...(found.size && {
-      references: JSON.stringify([...found.values()]),
+    ...((found.size || people.length) && {
+      references: JSON.stringify(
+        people.length
+          ? {
+              resources: [...found.values()],
+              people: currentPeople(),
+            }
+          : [...found.values()],
+      ),
       topic: prior?.topic,
     }),
   };

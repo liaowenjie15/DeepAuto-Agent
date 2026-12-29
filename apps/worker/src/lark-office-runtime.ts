@@ -10,6 +10,7 @@ import {
   claimOfficeResult,
   finishOfficeNotice,
   larkRefreshInProgress,
+  lookupLarkTeamMembers,
   type OfficeOwner,
   officeManagement,
   officeRoute,
@@ -21,7 +22,16 @@ import { isLarkBaseCreationPlan } from './lark-base-cli';
 import { parseLarkBaseFieldRequest } from './lark-base-request';
 import type { LarkChatConfiguration } from './lark-chat-agent';
 import { waitForLarkDelivery } from './lark-delivery';
-import { classifyOfficeRequest, officeSafeText } from './lark-office-agent';
+import {
+  classifyOfficeRequest,
+  type OfficeIntent,
+  officeSafeText,
+} from './lark-office-agent';
+import {
+  memberIssue,
+  memberLookups,
+  mentionsAccountedFor,
+} from './lark-office-plan';
 import { type OfficeServices, searchOffice } from './lark-office-search';
 
 function link(
@@ -129,14 +139,66 @@ async function manage(
   }
 }
 
+async function memberReply(
+  db: PrismaClient,
+  owner: OfficeOwner,
+  message: ClaimedLarkMessage,
+  query: OfficeIntent,
+) {
+  const mentions = message.mentions ?? [];
+  if (!mentionsAccountedFor(message.instruction, mentions, query.targets))
+    return '无法核实提及的成员，请重新 @ 对方。';
+  const lookups = memberLookups(
+    query.targets,
+    message.instruction,
+    owner.expectedOpenId,
+    mentions,
+  );
+  if (!lookups?.length)
+    return '请提供完整姓名、GitHub 登录名，或直接 @ 要查询的成员。';
+  const results = await lookupLarkTeamMembers(
+    db,
+    owner,
+    message.instruction,
+    lookups,
+  );
+  const issue = memberIssue(results);
+  if (issue) return issue;
+  const lines: string[] = [];
+  for (const result of results) {
+    if (result.status !== 'matched') continue;
+    const { name, githubLogin } = result.member;
+    const label = name || '姓名未登记';
+    if (query.requestedField === 'name') {
+      lines.push(label);
+    } else {
+      lines.push(
+        githubLogin
+          ? `${label} 的 GitHub 登录名是 ${githubLogin}`
+          : `${label} 暂无有效的 GitHub 绑定`,
+      );
+    }
+  }
+  const text = lines.join('\n');
+  if (
+    !officeSafeText(text) ||
+    /<at\b|<img\b|<script\b/i.test(text) ||
+    text.length > 3300
+  )
+    return '成员资料无法安全展示，请联系管理员核对登记信息。';
+  return text;
+}
+
 export async function processOfficeMessage(
   db: PrismaClient,
   config: LarkChatConfiguration,
-  services: OfficeServices,
+  services: OfficeServices | undefined,
   client: Pick<FeishuClient, 'reply'>,
   message: ClaimedLarkMessage,
 ): Promise<'handled' | { text: string } | null> {
   if (message.kind !== 'CHAT' && message.kind !== 'CONVERSATION') return null;
+  if (message.officeRead && !services)
+    throw new Error('Office search unavailable');
   const {
     anchor,
     instruction,
@@ -167,7 +229,9 @@ export async function processOfficeMessage(
   };
   const control = officeControl(instruction);
   if (control && !message.officeRead)
-    return { text: await manage(db, owner, control, services) };
+    return services
+      ? { text: await manage(db, owner, control, services) }
+      : null;
   if (
     !message.officeRead &&
     reservedRequest(
@@ -176,28 +240,39 @@ export async function processOfficeMessage(
     )
   )
     return null;
-  const route = await officeRoute(db, owner, instruction);
+  const route = services ? await officeRoute(db, owner, instruction) : null;
   if (!route) {
     if (message.officeRead) throw new Error('Office search disabled');
-    return null;
+    // 未开办公检索时，只有明确的人员问题需要额外分类，普通问答和原有命令保持原路径。
+    if (
+      !message.mentions?.length &&
+      !/谁|叫什[么麼]|名字|姓名|成员|同事|账号|帐号|登录名|github|找人|查一下|查查|查下|查询|帮我找|@_user_|\bwho\b/iu.test(
+        instruction,
+      )
+    )
+      return null;
   }
   if (!officeSafeText(instruction) || Buffer.byteLength(instruction) > 12000)
     return {
       text: '当前请求包含敏感信息或超出输入限制，请移除敏感信息或缩小范围。',
     };
-  const intent = route.resume
-    ? route.followup
-      ? 'followup'
-      : 'search'
-    : await classifyOfficeRequest(config, instruction, route.followup).catch(
-        () => null,
-      );
-  if (!intent)
-    return {
-      text: '暂时无法判断这条请求需要查询哪些资料，本次未执行，请稍后重新提问。',
-    };
-  if (intent === 'other') return null;
-  const followup = intent === 'followup';
+  let followup = route?.followup === true;
+  if (!route?.resume) {
+    const query = await classifyOfficeRequest(
+      config,
+      instruction,
+      followup,
+    ).catch(() => null);
+    if (!query)
+      return {
+        text: '暂时无法判断这条请求需要查询哪些资料，本次未执行，请稍后重新提问。',
+      };
+    if (query.intent === 'member_lookup')
+      return { text: await memberReply(db, owner, message, query) };
+    if (query.intent === 'other') return null;
+    followup = query.intent === 'followup';
+  }
+  if (!route || !services) return null;
   if (followup && !route.followup)
     return {
       text: '没有与本次请求匹配的有效资料引用，请说明需要查询的主题或重新发链接。',
@@ -205,7 +280,9 @@ export async function processOfficeMessage(
   const started = await beginOfficeRead(db, owner, instruction, followup);
   if (started.kind === 'expired')
     throw new Error('Office authorization expired');
-  async function privateNotice(noticeId: string, text: string) {
+  if (started.kind === 'wait') {
+    const { noticeId } = started;
+    const text = link(services, started.state, started.scopes, true);
     let sent: string | undefined;
     try {
       const key = `office-auth:${noticeId}`;
@@ -220,12 +297,6 @@ export async function processOfficeMessage(
     } finally {
       await finishOfficeNotice(db, owner, noticeId, sent);
     }
-  }
-  if (started.kind === 'wait') {
-    await privateNotice(
-      started.noticeId,
-      link(services, started.state, started.scopes, true),
-    );
     return 'handled';
   }
   // 提交后即移交。即使此处进程退出，办公队列扫描也能从已提交的待调度记录恢复。

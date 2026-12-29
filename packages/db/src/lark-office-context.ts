@@ -33,6 +33,11 @@ import {
 } from './lark-office-run';
 import { transitionLarkSupplements } from './lark-task-supplement';
 import type { LarkTokenCipher } from './lark-token-cipher';
+import {
+  larkMentions,
+  resolveTeamMembers,
+  type TeamMemberLookup,
+} from './team-directory';
 
 type Tx = Prisma.TransactionClient;
 export type OfficeOwner = LarkConnectionOwner & {
@@ -87,6 +92,7 @@ async function checkOwner(tx: Tx, owner: OfficeOwner) {
     select: {
       id: true,
       messageId: true,
+      mentions: true,
       officeQueuedAt: true,
       officeGrant: true,
       officeReplyTo: true,
@@ -115,6 +121,36 @@ async function checkOwner(tx: Tx, owner: OfficeOwner) {
 }
 
 export class OfficeAuditUnavailable extends Error {}
+
+// 内部成员资料独立于办公检索开关，仍需核实当前消息的发起者、工作区和会话。
+export function lookupLarkTeamMembers(
+  db: PrismaClient,
+  owner: OfficeOwner,
+  instruction: string,
+  lookups: readonly TeamMemberLookup[],
+) {
+  return db.$transaction(async (tx) => {
+    const { message } = await checkOwner(tx, owner);
+    if (message.officeQueuedAt || message.contextSource === officeReadSource)
+      throw new Error('Office request requires a valid lease');
+    const mentions = larkMentions.parse(message.mentions ?? []);
+    if (
+      message.invocation.instruction !== instruction ||
+      lookups.some(
+        ({ type, value }) =>
+          type === 'openId' &&
+          value !== owner.expectedOpenId &&
+          !mentions.some(
+            (m) => m.openId === value && instruction.includes(m.key),
+          ),
+      )
+    )
+      throw new Error('Lark member lookup outside the original message');
+    await audit(tx, owner, 'member_lookup', { count: lookups.length });
+    return resolveTeamMembers(tx, owner.workspaceId, lookups);
+  });
+}
+
 async function audit(
   tx: Tx,
   owner: OfficeOwner,
@@ -952,6 +988,7 @@ export async function takeOfficeSupplements(
         chatId: true,
         messageId: true,
         senderOpenId: true,
+        mentions: true,
         invocation: {
           select: {
             workspaceId: true,
@@ -990,7 +1027,11 @@ export async function takeOfficeSupplements(
         where: { messageId: run.messageId },
         data: { accepting: false, phase: 'CHECKING' },
       });
-    return pending.map((m) => ({ id: m.id, text: m.invocation.instruction }));
+    return pending.map((m) => ({
+      id: m.id,
+      text: m.invocation.instruction,
+      ...(m.mentions !== null && { mentions: larkMentions.parse(m.mentions) }),
+    }));
   });
 }
 

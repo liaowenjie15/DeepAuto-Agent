@@ -202,6 +202,7 @@ export async function saveLarkUserConnection(
     appId: string;
     openId: string;
     tenantKey: string;
+    displayName?: string;
     tokens: LarkStoredTokens;
     cipher: LarkTokenCipher;
   },
@@ -300,6 +301,20 @@ export async function saveLarkUserConnection(
       create: { ...key, ...data },
       update: data,
     });
+    // 只补齐本次授权者的空姓名，后续授权保留管理员修正的值。
+    const name = input.displayName?.trim();
+    if (name && name.length <= 128 && !/\p{Cc}/u.test(name)) {
+      await tx.workspaceMember.updateMany({
+        where: {
+          workspaceId: state.workspaceId,
+          id: state.actorId,
+          active: true,
+          larkOpenId: openId,
+          OR: [{ displayName: null }, { displayName: '' }],
+        },
+        data: { displayName: name },
+      });
+    }
     await tx.auditEvent.create({
       data: {
         workspaceId: key.workspaceId,

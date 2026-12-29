@@ -64,6 +64,7 @@ export * from './pr-review-dispatch';
 export * from './pr-review-execution';
 export * from './pr-review-publication';
 export * from './queued-execution';
+export * from './team-directory';
 export * from './test-environment';
 
 export function createPrismaClient(databaseUrl: string): PrismaClient {

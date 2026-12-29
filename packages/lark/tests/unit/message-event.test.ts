@@ -316,6 +316,74 @@ test('reports only a stable rejection category', () => {
   expect(rejected).toEqual(['tenant_mismatch']);
 });
 
+test('文字与富文本只传递本条消息中真实提及的成员，排除机器人和显示名', () => {
+  const mentions = [
+    { key: '@_user_1', id: { open_id: configuration.botOpenId } },
+    { key: '@_user_2', id: { open_id: 'ou_person' }, name: '不能作为身份' },
+  ];
+  const message = { ...event.message, chat_type: 'group', mentions };
+  for (const body of [
+    {
+      message_type: 'text',
+      content: JSON.stringify({ text: '@_user_1 @_user_2 是谁' }),
+    },
+    {
+      message_type: 'post',
+      content: JSON.stringify({
+        content: [
+          [
+            { tag: 'at', user_id: '@_user_1' },
+            { tag: 'at', user_id: 'ou_person', text: '错误显示名' },
+            { tag: 'text', text: '是谁' },
+          ],
+        ],
+      }),
+    },
+  ]) {
+    expect(
+      parseLarkSdkMessage(
+        { ...event, message: { ...message, ...body } },
+        configuration,
+      ),
+    ).toMatchObject({
+      invocation: { instruction: '@_user_2 是谁' },
+      mentions: [{ key: '@_user_2', openId: 'ou_person' }],
+    });
+  }
+  const trailingBot = parseLarkSdkMessage(
+    {
+      ...event,
+      message: {
+        ...message,
+        content: JSON.stringify({ text: '@_user_2 是谁 @_user_1' }),
+      },
+    },
+    configuration,
+  );
+  expect(trailingBot?.invocation.instruction).toBe('@_user_2 是谁 @机器人');
+  expect(trailingBot?.plainText).toBeUndefined();
+  expect(trailingBot?.mentions).toEqual([
+    { key: '@_user_2', openId: 'ou_person' },
+  ]);
+  const content = JSON.stringify({ text: '@_user_1 @_user_2 是谁' });
+  const collision = { key: '@_user_2', id: { open_id: 'ou_other' } };
+  expect(
+    parseLarkSdkMessage(
+      {
+        ...event,
+        message: { ...message, content, mentions: [...mentions, collision] },
+      },
+      configuration,
+    ),
+  ).toBeNull();
+  expect(
+    parseLarkSdkMessage(
+      { ...event, message: { ...event.message, content } },
+      configuration,
+    )?.mentions,
+  ).toBeUndefined();
+});
+
 test('preserves Docx URLs from a rich-text post message', () => {
   const parsed = parseLarkSdkMessage(
     {

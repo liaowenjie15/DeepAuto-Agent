@@ -1,3 +1,8 @@
+import type {
+  LarkMention,
+  TeamMemberLookup,
+  TeamMemberResult,
+} from '@deepauto/db';
 import { type OfficeQuery, parseOfficeQuery } from '@deepauto/lark';
 import { z } from 'zod';
 
@@ -16,9 +21,113 @@ export const officeDomains = [
 ] as const;
 export type OfficeDomain = (typeof officeDomains)[number];
 const domain = z.enum(officeDomains);
+export const memberTarget = z.strictObject({
+  type: z.enum(['self', 'name', 'githubLogin', 'mention']),
+  value: z.string().trim().min(1).max(128),
+});
+type MemberTarget = z.infer<typeof memberTarget>;
+
+// 只检查本条消息新出现的提及，追问允许明确替换先前的成员。
+export function mentionsAccountedFor(
+  text: string,
+  mentions: readonly LarkMention[],
+  targets: readonly MemberTarget[],
+) {
+  return Array.from(text.matchAll(/@_user_\d+/g), ([key]) => key).every(
+    (key) =>
+      mentions.some((m) => m.key === key) &&
+      targets.some((t) => t.type === 'mention' && t.value === key),
+  );
+}
+
+// 只有本条消息中的原文可以指名，身份值来自已核验的发送者和飞书提及关系。
+export function memberLookups(
+  targets: readonly MemberTarget[],
+  text: string,
+  senderOpenId: string,
+  mentions: readonly LarkMention[],
+): TeamMemberLookup[] | null {
+  const result: TeamMemberLookup[] = [];
+  for (const { type, value } of targets) {
+    if (!text.includes(value)) return null;
+    if (type === 'self') {
+      if (!/^(我|本人|自己|me|my|myself|i)$/iu.test(value)) return null;
+      if (value === '我' && !/(?<!帮|替|给|为)我(?!们)/u.test(text))
+        return null;
+      result.push({ type: 'openId', value: senderOpenId });
+    } else if (type === 'mention') {
+      const matching = mentions.filter((item) => item.key === value);
+      const [mention] = matching;
+      if (!mention || matching.length !== 1) return null;
+      result.push({ type: 'openId', value: mention.openId });
+    } else {
+      if (/@_user_|\p{Cc}/u.test(value)) return null;
+      if (
+        type === 'githubLogin' &&
+        !text.split(/[^a-z0-9_-]+/iu).includes(value)
+      )
+        return null;
+      result.push({ type, value });
+    }
+  }
+  return result;
+}
+
+export function memberIssue(results: readonly TeamMemberResult[]) {
+  if (results.some((r) => r.status === 'ambiguous'))
+    return '有多位同名成员，请直接 @ 对方或提供完整的 GitHub 登录名。';
+  if (results.some((r) => r.status === 'not_found'))
+    return '当前工作区未找到匹配的有效成员，请核对完整姓名或直接 @ 对方。';
+  return null;
+}
+
+const memberRoles = {
+  sender: ['im +messages-search', 'sender'],
+  document_owner: ['drive +search', 'creator-ids'],
+  document_creator: ['drive +search', 'original-creator-ids'],
+  meeting_participant: ['vc +search', 'participant-ids'],
+  meeting_organizer: ['vc +search', 'organizer-ids'],
+  minute_participant: ['minutes +search', 'participant-ids'],
+  minute_owner: ['minutes +search', 'owner-ids'],
+  task_assignee: ['task +search', 'assignee'],
+  task_creator: ['task +search', 'creator'],
+  attendee: ['calendar +search-event', 'attendee-ids'],
+} as const;
+
+const memberRole = z.enum([
+  'sender',
+  'document_owner',
+  'document_creator',
+  'meeting_participant',
+  'meeting_organizer',
+  'minute_participant',
+  'minute_owner',
+  'task_assignee',
+  'task_creator',
+  'attendee',
+]);
+const memberFilter = z.strictObject({
+  role: memberRole,
+  targets: z.array(memberTarget).min(1).max(10),
+});
+const openId = z
+  .string()
+  .regex(/^ou_[A-Za-z0-9_-]+$/)
+  .max(191);
+// 追问只保存角色和已解析的定位符，不保存人名，也不允许模型直接提供 open ID。
+export const memberReferences = z
+  .array(
+    z.strictObject({
+      role: memberRole,
+      openIds: z.array(openId).min(1).max(10),
+    }),
+  )
+  .max(10);
+
 export const planSchema = z.strictObject({
   sources: z.array(domain).max(officeDomains.length),
   exclude: z.array(domain).max(officeDomains.length),
+  memberFilters: z.array(memberFilter).max(10),
   topic: z.string().max(180),
   period: z.enum(['last_week_rolling', 'explicit', 'unspecified']),
   start: z.string().max(40),
@@ -28,6 +137,151 @@ export const planSchema = z.strictObject({
 });
 export type OfficePlan = z.infer<typeof planSchema>;
 export type OfficeWindow = { start: string; end: string };
+
+type PersonFilter = {
+  role: z.infer<typeof memberRole>;
+  command: string;
+  flag: string;
+  value: string;
+};
+const searchCommands: Partial<Record<OfficeDomain, string>> = {
+  docs: 'drive +search',
+  group: 'im +messages-search',
+  direct: 'im +messages-search',
+  chat: 'im +messages-search',
+  meetings: 'vc +search',
+  minutes: 'minutes +search',
+  tasks: 'task +search',
+  calendar: 'calendar +search-event',
+};
+
+export function memberSearchCommand(q: OfficeQuery) {
+  return searchCommands[officeDomain(q)];
+}
+
+export async function resolveOfficePeople(
+  plan: OfficePlan,
+  question: string,
+  senderOpenId: string,
+  mentions: readonly LarkMention[],
+  lookup: (targets: TeamMemberLookup[]) => Promise<TeamMemberResult[]>,
+  previous: z.infer<typeof memberReferences> = [],
+): Promise<PersonFilter[] | string> {
+  const filters: PersonFilter[] = [];
+  const clarify =
+    '请明确需要查询的成员及其身份，例如谁发送的消息、谁负责的任务。';
+  const requested = plan.memberFilters.map(({ role, targets }) => ({
+    role,
+    lookups: memberLookups(targets, question, senderOpenId, mentions),
+  }));
+  for (const { role, openIds } of previous) {
+    if (!requested.some((item) => item.role === role)) {
+      requested.push({
+        role,
+        lookups: openIds.map(
+          (value): TeamMemberLookup => ({ type: 'openId', value }),
+        ),
+      });
+    }
+  }
+  for (const { role, lookups } of requested) {
+    const [command, flag] = memberRoles[role];
+    if (
+      !lookups ||
+      !plan.sources.some((d) => searchCommands[d] === command) ||
+      filters.some((f) => f.command === command && f.flag === flag)
+    )
+      return clarify;
+    const results = await lookup(lookups);
+    const issue = memberIssue(results);
+    if (issue) return issue;
+    const ids: string[] = [];
+    for (const result of results) {
+      if (result.status !== 'matched') return clarify;
+      const parsed = openId.safeParse(result.member.openId);
+      if (!parsed.success) return '无法核实成员的飞书身份，请检查工作区绑定。';
+      ids.push(parsed.data);
+    }
+    if (!ids.length) return clarify;
+    filters.push({ role, command, flag, value: ids.sort().join(',') });
+  }
+  // 纪要会同时检索会议与妙记，两侧都必须限定人员，不能让另一侧退化成全量查询。
+  if (
+    plan.meetingNotes &&
+    plan.sources.includes('minutes') &&
+    plan.sources.includes('meetings') &&
+    filters.some((f) => f.command === searchCommands.meetings) !==
+      filters.some((f) => f.command === searchCommands.minutes)
+  )
+    return clarify;
+  return filters.sort((a, b) => a.role.localeCompare(b.role));
+}
+
+// 按人检索后，详情只能沿本轮已返回的定位符读取，不能改用列表命令绕开人员条件。
+const detailTargets = new Map<string, [string, string]>([
+  ['im +messages-mget', ['message-ids', 'message']],
+  ['docs +fetch', ['doc', 'doc']],
+  ['wiki +node-get', ['node-token', 'wiki']],
+  ['vc +detail', ['meeting-ids', 'meeting']],
+  ['vc +meeting-events', ['meeting-id', 'meeting']],
+  ['vc +recording', ['meeting-ids', 'meeting']],
+  ['note +detail', ['note-id', 'note']],
+  ['note +transcript', ['note-id', 'note']],
+  ['minutes +detail', ['minute-tokens', 'minute']],
+  ['task tasks get', ['task-guid', 'task']],
+  ['task subtasks list', ['task-guid', 'task']],
+  ['task comments list', ['resource-id', 'task']],
+  ['calendar +meeting', ['event-ids', 'event']],
+  ['calendar +list-attendees', ['event-id', 'event']],
+  ['calendar events get', ['event-id', 'event']],
+]);
+
+export function applyOfficePeople(
+  q: OfficeQuery,
+  filters: readonly PersonFilter[],
+  found: ReadonlyMap<string, unknown>,
+) {
+  const command = memberSearchCommand(q);
+  const required = filters.filter((f) => f.command === command);
+  if (!required.length) return q;
+  if (q.operation.name !== command) {
+    const target = detailTargets.get(q.operation.name);
+    if (!target) return null;
+    const ids = q.flags.get(target[0]);
+    return ids &&
+      ids.split(',').every((id) => found.has(`${command}:${target[1]}:${id}`))
+      ? q
+      : null;
+  }
+  const flags = new Map(q.flags);
+  for (const [key, value] of flags) {
+    if (
+      [
+        'mine',
+        'created-by-me',
+        'sharer-ids',
+        'at-chatter-ids',
+        'follower',
+        'is-at-me',
+      ].includes(key)
+    )
+      return null;
+    if (
+      Object.values(memberRoles).some(
+        ([op, flag]) => command === op && key === flag,
+      ) &&
+      !required.some((f) => f.flag === key && f.value === value)
+    )
+      return null;
+  }
+  if (required.every(({ flag, value }) => flags.get(flag) === value)) return q;
+  for (const { flag, value } of required) flags.set(flag, value);
+  // 通过统一解析器重建命令，避免重复传入内部的分页上限和默认选项。
+  return parseOfficeQuery([
+    ...q.operation.name.split(' '),
+    ...Array.from(flags, ([k, v]) => `--${k}=${v}`),
+  ]);
+}
 const labels: Record<OfficeDomain, string> = {
   docs: '文档',
   group: '群聊',
@@ -194,16 +448,23 @@ export function normalizeOfficePlan(
   }
   return {
     ...plan,
-    topic: question.includes(plan.topic) ? plan.topic : '',
+    topic:
+      question.includes(plan.topic) &&
+      !plan.memberFilters.some((f) =>
+        f.targets.some((t) => t.value === plan.topic),
+      )
+        ? plan.topic
+        : '',
     sources: [...named],
     exclude: [...excluded],
   };
 }
 
-// 首批只执行可由原题直接构造的检索。需要具体人员、日历或资源定位的读取留给后续步骤。
+// 人员查询和分页在执行前统一绑定已解析的身份，不能退化为无条件搜索。
 export function openingOfficeQueries(
   plan: OfficePlan,
   period: OfficeWindow | null,
+  people: readonly PersonFilter[],
 ) {
   if (plan.goal === 'clarify') return [];
   const args = plan.topic ? [`--query=${plan.topic}`] : [];
@@ -211,26 +472,24 @@ export function openingOfficeQueries(
     ? [...args, `--start=${period.start}`, `--end=${period.end}`]
     : args;
   const queries: OfficeQuery[] = [];
-  const entry: Partial<Record<OfficeDomain, string[]>> = {
-    docs: ['drive', '+search', ...args, '--sort=edit_time'],
-    group: ['im', '+messages-search', ...timed, '--chat-type=group'],
-    direct: ['im', '+messages-search', ...timed, '--chat-type=p2p'],
-    chat: ['im', '+messages-search', ...timed],
-    meetings: ['vc', '+search', ...timed],
-    minutes: ['minutes', '+search', ...timed],
-    tasks: ['task', '+search', ...args],
-    calendar: ['calendar', '+search-event', ...timed],
-  };
   for (const source of officeDomains) {
-    const command = entry[source];
+    const command = searchCommands[source];
     if (!command || !plan.sources.includes(source)) continue;
+    const filters = people.filter((f) => f.command === command);
     if (
       !plan.topic &&
+      !filters.length &&
       (!period ||
         !['meetings', 'minutes', 'group', 'direct', 'chat'].includes(source))
     )
       continue;
-    const parsed = parseOfficeQuery(command);
+    const options = source === 'docs' || source === 'tasks' ? args : timed;
+    const input = [...command.split(' '), ...options];
+    if (source === 'docs') input.push('--sort=edit_time');
+    if (source === 'group') input.push('--chat-type=group');
+    if (source === 'direct') input.push('--chat-type=p2p');
+    for (const { flag, value } of filters) input.push(`--${flag}=${value}`);
+    const parsed = parseOfficeQuery(input);
     if (parsed) queries.push(parsed);
   }
   return queries;

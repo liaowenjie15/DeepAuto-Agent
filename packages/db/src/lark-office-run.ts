@@ -9,6 +9,7 @@ import { larkRefreshInProgress, officeEnabled } from './lark-oauth';
 import type { OfficeRequest } from './lark-office-context';
 import { type OfficeScope, queueOfficeTerminal } from './lark-office-notice';
 import { settleLarkChatSupplements } from './lark-task-supplement';
+import { larkMentions } from './team-directory';
 
 type Tx = Prisma.TransactionClient;
 export type OfficeWake = { messageId: string; generation: number };
@@ -155,6 +156,7 @@ async function lockOfficeTarget(tx: Tx, scope: OfficeScope, wake: OfficeWake) {
       chatId: true,
       messageId: true,
       senderOpenId: true,
+      mentions: true,
       officeGrant: true,
       officeFollowup: true,
       finalReply: true,
@@ -411,6 +413,7 @@ export async function claimOfficeRun(
     return {
       request,
       originalMessageId: m.messageId,
+      ...(m.mentions !== null && { mentions: larkMentions.parse(m.mentions) }),
       instruction: m.invocation.instruction,
       receivedAt: m.invocation.receivedAt,
       followup: m.officeFollowup,
