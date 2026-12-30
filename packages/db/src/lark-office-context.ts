@@ -15,6 +15,7 @@ import {
   larkConnectionKey,
   larkRefreshInProgress,
   lockLarkMember,
+  officeAuthorizationStatus,
   officeEnabled,
   waitForLarkRefresh,
 } from './lark-oauth';
@@ -272,15 +273,6 @@ export async function officeManagement(
       await audit(tx, owner, command);
       return { kind: 'policy', enabled } as const;
     }
-    const connection = await tx.larkUserConnection.findFirst({
-      where: { ...key, openId: owner.expectedOpenId },
-      select: {
-        scopes: true,
-        refreshExpiresAt: true,
-        refreshUncertainAt: true,
-        officeRead: true,
-      },
-    });
     if (command === 'revoke') {
       // 同时清除正在换证的只读 state，迟到的回调不能恢复旧连接。写入和评论另行授权。
       await tx.larkOAuthState.deleteMany({ where: key });
@@ -307,10 +299,12 @@ export async function officeManagement(
       await audit(tx, owner, 'revoked');
       return { kind: 'revoked' } as const;
     }
-    const enabled = await officeEnabled(tx, owner);
     if (command === 'status')
-      return { kind: 'status', enabled, connection } as const;
-    if (!enabled) return { kind: 'disabled' } as const;
+      return {
+        kind: 'status',
+        ...(await officeAuthorizationStatus(tx, owner)),
+      } as const;
+    if (!(await officeEnabled(tx, owner))) return { kind: 'disabled' } as const;
     return { kind: 'authorization', ...(await authorize(tx, owner)) } as const;
   });
 }

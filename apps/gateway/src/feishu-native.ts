@@ -1,6 +1,7 @@
 import {
   codexFeishuNativeCallbackSchema,
   codexFeishuNativeClaimSchema,
+  codexFeishuNativeControlSchema,
   codexFeishuNativeReadSchema,
   officeSafeText,
 } from '@deepauto/contracts';
@@ -9,7 +10,10 @@ import {
   type ExecutionRunIdentity,
   getActiveExecutionBootstrap,
   getLarkUserAccessToken,
+  NativeCardPending,
+  nativeControl,
   prepareNativeAction,
+  rejectNativeIdentity,
 } from '@deepauto/db';
 import type { Hono } from 'hono';
 import { z } from 'zod';
@@ -125,6 +129,7 @@ function safeNativeFrame(item: z.infer<typeof frame>) {
 
 const claimRequest = z.discriminatedUnion('action', [
   codexFeishuNativeClaimSchema,
+  codexFeishuNativeControlSchema,
   codexFeishuNativeReadSchema,
 ]);
 async function claim(
@@ -138,6 +143,15 @@ async function claim(
   const oauth = config.larkOAuth;
   const parsed = claimRequest.safeParse(body);
   if (!parsed.success || !feishu?.native || !oauth) return denied(400);
+  if (parsed.data.action === 'control') {
+    const status = await nativeControl(
+      config.prisma,
+      run,
+      executionId,
+      parsed.data.attemptId,
+    );
+    return status ? json({ status }) : denied();
+  }
   if (parsed.data.action === 'read_finished') {
     const { attemptId, ...receipt } = parsed.data;
     await prepareNativeAction(
@@ -192,8 +206,10 @@ async function claim(
     if (
       identity.openId !== access.expectedOpenId ||
       identity.tenantKey !== access.tenantKey
-    )
+    ) {
+      await rejectNativeIdentity(config.prisma, access, access.grant);
       return unavailable();
+    }
     const current = await prepare('check_user');
     if (
       current.grant !== access.grant ||
@@ -203,6 +219,7 @@ async function claim(
     return json({
       authorized: true,
       appId: current.appId,
+      openId: current.expectedOpenId,
       accessToken: token,
       readId: current.auditId,
     });
@@ -333,7 +350,12 @@ export function mountNativeRoutes(
             body,
             request.signal,
           );
-        } catch {
+        } catch (error) {
+          if (error instanceof NativeCardPending)
+            return Response.json(
+              { status: 'card_pending' },
+              { status: 409, headers: noStore },
+            );
           return denied();
         }
       },

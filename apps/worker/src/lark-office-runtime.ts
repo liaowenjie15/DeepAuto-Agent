@@ -1,7 +1,7 @@
 import {
+  officeAuthorizationText,
   officeControl,
   officeRunLimits,
-  officeScopeGroups,
 } from '@deepauto/contracts';
 import {
   beginOfficeRead,
@@ -9,7 +9,6 @@ import {
   type ClaimedOfficeRun,
   claimOfficeResult,
   finishOfficeNotice,
-  larkRefreshInProgress,
   lookupLarkTeamMembers,
   type OfficeOwner,
   officeManagement,
@@ -115,31 +114,8 @@ async function manage(
       return '已解除本应用的办公检索授权，清除追问引用并停止待处理的查询。单独授权的写入和文档评论不受影响。';
     case 'authorization':
       return link(services, result.state, result.scopes, false);
-    case 'status': {
-      const c = result.connection;
-      const policy = result.enabled ? '已开启' : '未开启';
-      if (!c?.officeRead)
-        return (
-          '工作区办公检索' +
-          policy +
-          '。你尚未授权办公检索，可发送「授权飞书」。'
-        );
-      if (c.refreshUncertainAt && larkRefreshInProgress(c.refreshUncertainAt))
-        return `工作区办公检索${policy}。正在确认授权刷新结果，请稍后查看状态。`;
-      if (c.refreshUncertainAt || c.refreshExpiresAt <= new Date())
-        return `工作区办公检索${policy}。请发送「重新授权飞书」更新连接。`;
-      const rows = Object.entries(officeScopeGroups).map(([domain, scopes]) => {
-        const n = scopes.filter((scope) => c.scopes.includes(scope)).length;
-        return `${domain}　${n}/${scopes.length}`;
-      });
-      return (
-        '工作区办公检索' +
-        policy +
-        '。以下为实际获得的只读权限数，部分权限可互相替代，具体资料仍以飞书当前权限为准。\n' +
-        rows.join('\n') +
-        '\n可发送「补充飞书授权」或「解除飞书授权」。'
-      );
-    }
+    case 'status':
+      return officeAuthorizationText(result);
   }
 }
 

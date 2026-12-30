@@ -15,6 +15,7 @@ import {
   officeHistory,
   type PrismaClient,
   recordOfficeRead,
+  rejectNativeIdentity,
   reportOfficeCoverage,
   resolveTeamMembers,
   takeOfficeSupplements,
@@ -407,8 +408,10 @@ export async function searchOffice(
       if (
         identity.openId !== owner.expectedOpenId ||
         identity.tenantKey !== owner.tenantKey
-      )
+      ) {
+        await rejectNativeIdentity(db, owner, owner.grant);
         throw new OfficeIdentityChanged();
+      }
       verifiedToken = token;
     }
     return token;

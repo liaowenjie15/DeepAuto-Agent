@@ -69,6 +69,11 @@ export const codexFeishuNativeClaimSchema = z.strictObject({
   action: z.enum(['context', 'bot', 'user', 'delivery']),
 });
 export type NativeClaim = z.infer<typeof codexFeishuNativeClaimSchema>;
+// 只核对原运行的停止意图，不能取得上下文、身份或交付权限。
+export const codexFeishuNativeControlSchema = z.strictObject({
+  attemptId: attempt,
+  action: z.literal('control'),
+});
 // 只接受由本机官方帮助确认的命令名称。不能携带参数、资源标识或命令输出。
 export const codexFeishuNativeReadSchema = z.strictObject({
   attemptId: attempt,
@@ -98,6 +103,10 @@ export const codexFeishuNativeCallbackSchema = z.strictObject({
       card: z.enum(['UPDATED', 'UNKNOWN', 'UNAVAILABLE']),
     }),
     z.strictObject({ status: z.literal('UNKNOWN') }),
+    z.strictObject({
+      status: z.literal('CANCELLED'),
+      stopped: z.literal(true),
+    }),
     z.strictObject({ status: z.literal('FAILED') }),
     z.strictObject({ status: z.literal('TIMED_OUT') }),
   ]),

@@ -1,6 +1,11 @@
 import {
+  isOfficeReadGrant,
+  officeAuthorizationText,
+} from '@deepauto/contracts';
+import {
   consumeLarkOAuthState,
   type LarkTokenCipher,
+  officeAuthorizationStatus,
   type PrismaClient,
   saveLarkUserConnection,
 } from '@deepauto/db';
@@ -45,7 +50,10 @@ export function mountLarkOAuth(
         workspaceId,
       });
       if (!claimed) return reject();
-      const tokens = await provider.exchangeCode(code);
+      const tokens = await provider.exchangeCode(
+        code,
+        claimed.officeRead ? claimed.scopes : null,
+      );
       const identity = await provider.getIdentity(tokens.accessToken);
       if (
         !(await saveLarkUserConnection(prisma, {
@@ -57,10 +65,14 @@ export function mountLarkOAuth(
         }))
       )
         return reject();
+      if (!claimed.officeRead) return context.text('授权已保存，请返回飞书。');
+      const status = await officeAuthorizationStatus(prisma, claimed, {
+        sequence: claimed.sequence,
+        excess: !isOfficeReadGrant(tokens.scopes, claimed.scopes),
+      });
       return context.text(
-        claimed.resumeMessageId
-          ? '授权已保存，原只读请求已重新排队。请返回飞书查看结果。'
-          : '授权已保存，请返回飞书。',
+        (claimed.resumeMessageId ? '原只读请求已重新排队。\n' : '') +
+          officeAuthorizationText(status),
       );
     } catch {
       // 失败或换证结果未知时保留已消费状态，不重复交换，也不回显上游错误。

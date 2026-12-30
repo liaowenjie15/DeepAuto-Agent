@@ -33,6 +33,7 @@ export {
   markCodeTaskModelBatch,
   prepareCodeTask,
 } from './lark-code-supplement';
+export * from './lark-codex-card';
 export {
   type CodexSupplementPilot,
   prepareLarkCodexQuestion,
@@ -41,7 +42,12 @@ export * from './lark-doc-comment';
 export * from './lark-doc-plan';
 export * from './lark-feedback';
 export * from './lark-message';
-export { prepareNativeAction } from './lark-native';
+export {
+  NativeCardPending,
+  nativeControl,
+  prepareNativeAction,
+  rejectNativeIdentity,
+} from './lark-native';
 export * from './lark-notification';
 export * from './lark-oauth';
 export * from './lark-office-context';

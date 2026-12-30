@@ -35,6 +35,7 @@ import {
   type ExecutionRunIdentity,
   executionBindingWhere,
   type FeishuExecutionScope,
+  nativeControlScope,
   runWorkflowScope,
 } from './execution-scope';
 import {
@@ -52,7 +53,7 @@ import {
 import { beginJobAttemptInTransaction } from './job-lifecycle';
 import { settleCodeTask } from './lark-code-supplement';
 import { settleLarkCodexSupplements } from './lark-codex-supplement';
-import { settleNativeDelivery } from './lark-native';
+import { confirmNativeStop, settleNativeDelivery } from './lark-native';
 import {
   type QueuedExecutionPreflight,
   verifyClaimedExecution,
@@ -103,6 +104,7 @@ type CallbackAcceptanceOptions = {
   codeRepository?: string;
   generation?: CodexFeishuGeneration;
   nativeReceipt?: CodexFeishuNativeCallback['result'];
+  nativeStop?: ExecutionRunIdentity;
   executionId?: string;
   externalRunId?: bigint;
   externalRunAttempt?: number | null;
@@ -660,9 +662,11 @@ export async function acceptNativeCallback(
         failureCategory:
           status === 'COMPLETED'
             ? undefined
-            : status === 'TIMED_OUT'
-              ? 'TIMEOUT'
-              : 'VALIDATION_FAILED',
+            : status === 'CANCELLED'
+              ? 'CANCELLED'
+              : status === 'TIMED_OUT'
+                ? 'TIMEOUT'
+                : 'VALIDATION_FAILED',
         safeSummary: 'Native Feishu delivery: ' + result.status,
       },
       events:
@@ -789,7 +793,10 @@ async function acceptWorkflowCallback(
   nativeReceipt?: CodexFeishuNativeCallback['result'],
 ): Promise<ExecutionCallbackResult> {
   const now = input.now ?? new Date();
-  const capabilityWhere = runWorkflowScope(run);
+  const nativeStop = nativeReceipt?.status === 'CANCELLED' ? run : undefined;
+  const capabilityWhere = nativeStop
+    ? nativeControlScope(nativeStop, 'stopped')
+    : runWorkflowScope(run);
   const execution = await prisma.execution.findFirst({
     where: {
       id: input.executionId,
@@ -844,6 +851,7 @@ async function acceptWorkflowCallback(
     answerText,
     generation,
     nativeReceipt,
+    nativeStop,
     rejectCancellation: Boolean(run?.feishu),
     officeDeliveryInvocationId,
   };
@@ -943,6 +951,18 @@ async function acceptExecutionCallbackWithOptions(
 
     if (!execution) return { accepted: false };
 
+    // 控制回执与普通回调互斥。在原事务按成员、Job 顺序加锁并重新核对完整绑定和未领取事实。
+    if (
+      options.nativeStop &&
+      !(await confirmNativeStop(
+        transaction,
+        options.nativeStop,
+        execution.id,
+        execution.attemptId,
+      ))
+    )
+      return { accepted: false };
+
     const attempt = await transaction.jobAttempt.findUniqueOrThrow({
       where: { id: execution.attemptId },
       select: { jobId: true, number: true },
@@ -984,7 +1004,10 @@ async function acceptExecutionCallbackWithOptions(
           select: { id: true },
         }),
       );
-      if (options.rejectCancellation && cancellationRequested)
+      if (
+        options.rejectCancellation &&
+        cancellationRequested !== Boolean(options.nativeStop)
+      )
         return { accepted: false };
     }
     if (
@@ -1001,6 +1024,10 @@ async function acceptExecutionCallbackWithOptions(
     if (
       native &&
       (options.answerText !== undefined ||
+        // 主动回执必须确认停止。回调过期后，原绑定轮次的只读对账仍能独立证明取消。
+        (result.status === 'CANCELLED' &&
+          !options.nativeStop &&
+          !options.expiredCallback) ||
         (result.status === 'COMPLETED' &&
           options.nativeReceipt?.status !== 'COMPLETED') ||
         !(await settleNativeDelivery(
@@ -1143,8 +1170,13 @@ async function acceptExecutionCallbackWithOptions(
         now,
       );
     }
-    await transaction.executionCancellationRequest.updateMany({
-      where: { executionId: execution.id },
+    const closed = await transaction.executionCancellationRequest.updateMany({
+      where: {
+        executionId: execution.id,
+        ...(options.nativeStop && {
+          status: { in: ['REQUESTED', 'DISPATCHED'] },
+        }),
+      },
       data: {
         status:
           result.status === 'CANCELLED'
@@ -1152,6 +1184,8 @@ async function acceptExecutionCallbackWithOptions(
             : ExecutionCancellationRequestStatus.SUPERSEDED,
       },
     });
+    if (options.nativeStop && closed.count !== 1)
+      throw new Error('NATIVE_CANCELLATION_LOST');
     await transaction.executionEvent.createMany({
       data: input.events.map((event, index) => ({
         executionId: execution.id,

@@ -110,6 +110,7 @@ const codexCards = {
     status: 'info',
   },
   COMPLETED: { title: '完成', text: '回答将发回此会话。', status: 'success' },
+  CANCELLED: { title: '已取消', text: '任务已停止。', status: 'info' },
   FAILED: { title: '失败', text: '本次 Codex 问答未能完成。', status: 'error' },
   TIMED_OUT: {
     title: '超时',
@@ -509,16 +510,17 @@ export function startLarkChatRuntime(
         )
           return;
         const status = job.attempts[0]?.execution?.status;
-        const stage: LarkCodexCardStage =
-          message.codexCardDelivery === 'PENDING'
-            ? 'QUEUED'
-            : job.status === 'COMPLETED'
-              ? 'COMPLETED'
-              : status === 'TIMED_OUT'
-                ? 'TIMED_OUT'
-                : job.status === 'FAILED' || job.status === 'CANCELLED'
-                  ? 'FAILED'
-                  : 'RUNNING';
+        const native = job.capabilityId === codexFeishuNativeCapabilityId;
+        // 原生执行可在首次领取或终态时直接发出当前阶段。旧问答仍由 Worker 先发排队卡再更新。
+        const queued =
+          message.codexCardDelivery === 'PENDING' &&
+          (!native ||
+            (job.status === 'RUNNING' && !message.nativeRun?.workflowSha));
+        const stage: LarkCodexCardStage = queued
+          ? 'QUEUED'
+          : job.status === 'FAILED' && status === 'TIMED_OUT'
+            ? 'TIMED_OUT'
+            : job.status;
         const claimedAt = await claimLarkCodexCard(
           prisma,
           configuration,
@@ -527,27 +529,31 @@ export function startLarkChatRuntime(
         if (!claimedAt) return;
         let messageId: string | undefined;
         try {
-          const card =
-            job.capabilityId === codexFeishuNativeCapabilityId
+          const card = native
+            ? {
+                ...codexCards[stage],
+                text:
+                  message.finalReply === 'UNKNOWN'
+                    ? '回复送达状态未确认，请核对原会话。'
+                    : {
+                        QUEUED: '已接收，正在准备云端执行。',
+                        RUNNING: '云端已领取任务，正在执行。',
+                        COMPLETED: '本次云端执行已完成。',
+                        CANCELLED: '本次任务已取消。',
+                        TIMED_OUT: '等待云端执行结果超时。',
+                        FAILED: '本次云端执行未能完成。',
+                      }[stage],
+              }
+            : message.kind === 'CODEX_FEISHU_OFFICE' &&
+                (stage === 'COMPLETED' || stage === 'FAILED')
               ? {
                   ...codexCards[stage],
                   text:
-                    message.finalReply === 'UNKNOWN'
-                      ? '回复送达状态未确认，请核对原会话。'
-                      : stage === 'QUEUED'
-                        ? '已接收，正在准备云端执行。'
-                        : '本次云端执行已结束。',
+                    stage === 'COMPLETED'
+                      ? '办公操作结果将发回此会话。'
+                      : '本次办公请求未能完成。',
                 }
-              : message.kind === 'CODEX_FEISHU_OFFICE' &&
-                  (stage === 'COMPLETED' || stage === 'FAILED')
-                ? {
-                    ...codexCards[stage],
-                    text:
-                      stage === 'COMPLETED'
-                        ? '办公操作结果将发回此会话。'
-                        : '本次办公请求未能完成。',
-                  }
-                : codexCards[stage];
+              : codexCards[stage];
           const existing = message.codexCardMessageId;
           const send = existing
             ? client

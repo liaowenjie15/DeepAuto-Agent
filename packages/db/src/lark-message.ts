@@ -4,7 +4,6 @@ import {
   codexFeishuNativeTextSchema,
   codexFeishuOfficeCapabilityId,
   codexFeishuPilotTextSchema,
-  codexFeishuQuestionIds,
   codexFeishuSupplementTextSchema,
   codexSmokeRepositoryId,
   createAdmittedSnapshot,
@@ -16,7 +15,6 @@ import {
 } from '@deepauto/contracts';
 import type { AuthorizedInvocation } from './authorization';
 import type {
-  LarkCodexCardStage,
   LarkMessageKind,
   Prisma,
   PrismaClient,
@@ -51,7 +49,6 @@ type LarkAnchor = {
 };
 
 const githubAutomationRoutePrefix = 'GITHUB_AUTOMATION_ROUTE:';
-type LarkScope = { appId: string; tenantKey: string; workspaceId: string };
 
 type PersistedLarkMessage = {
   invocationId: string;
@@ -67,186 +64,6 @@ export function isLarkRepositoryAnalysisInstruction(
   return /^(?:\/analy[sz]e|\/analysis|分析仓库|分析代码)(?:\s|$)|^PR编号|^最近.*PR/i.test(
     instruction.trim(),
   );
-}
-
-const codexCapabilityIds = [
-  ...codexFeishuQuestionIds,
-  codexFeishuNativeCapabilityId,
-  codexFeishuOfficeCapabilityId,
-];
-const codexJobWhere = { capabilityId: { in: codexCapabilityIds } };
-const terminalJobStatuses = ['COMPLETED', 'FAILED', 'CANCELLED'] as const;
-
-export function larkCodexMessageWhere(scope: LarkScope) {
-  return {
-    appId: scope.appId,
-    tenantKey: scope.tenantKey,
-    kind: { in: ['CODEX_FEISHU_QA', 'CODEX_FEISHU_OFFICE'] },
-    invocation: {
-      source: 'FEISHU',
-      workspaceId: scope.workspaceId,
-      repositoryId: codexSmokeRepositoryId,
-      job: { is: codexJobWhere },
-    },
-  } satisfies Prisma.LarkMessageWhereInput;
-}
-
-export function terminalLarkCodexJobs() {
-  return { ...codexJobWhere, status: { in: [...terminalJobStatuses] } };
-}
-
-export async function listPendingLarkCodexCards(
-  prisma: PrismaClient,
-  scope: LarkScope,
-) {
-  const where = larkCodexMessageWhere(scope);
-  return prisma.larkMessage.findMany({
-    where: {
-      ...where,
-      OR: [
-        { codexCardDelivery: 'PENDING' },
-        {
-          codexCardDelivery: 'SENT',
-          nativeRun: { is: null },
-          codexCardStage: 'QUEUED',
-          invocation: {
-            ...where.invocation,
-            job: {
-              is: {
-                ...codexJobWhere,
-                status: 'RUNNING',
-                attempts: {
-                  some: {
-                    status: 'RUNNING',
-                    execution: {
-                      is: {
-                        ...codexJobWhere,
-                        status: 'RUNNING',
-                        externalRunId: { not: null },
-                        bootstrapUsedAt: { not: null },
-                      },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-        {
-          codexCardDelivery: 'SENT',
-          codexCardStage: { in: ['QUEUED', 'RUNNING'] },
-          invocation: {
-            ...where.invocation,
-            job: { is: terminalLarkCodexJobs() },
-          },
-        },
-      ],
-    },
-    orderBy: { ingressSequence: 'asc' },
-    take: 20,
-    select: {
-      id: true,
-      kind: true,
-      invocationId: true,
-      appId: true,
-      tenantKey: true,
-      chatId: true,
-      chatType: true,
-      messageId: true,
-      senderOpenId: true,
-      codexCardStage: true,
-      finalReply: true,
-      codexCardMessageId: true,
-      codexCardDelivery: true,
-      invocation: {
-        select: {
-          actorId: true,
-          job: {
-            select: {
-              capabilityId: true,
-              status: true,
-              attempts: {
-                orderBy: { number: 'desc' },
-                take: 1,
-                select: { execution: { select: { status: true } } },
-              },
-            },
-          },
-        },
-      },
-    },
-  });
-}
-
-export async function claimLarkCodexCard(
-  prisma: PrismaClient,
-  scope: LarkScope,
-  candidate: Pick<
-    Awaited<ReturnType<typeof listPendingLarkCodexCards>>[number],
-    'id' | 'codexCardDelivery' | 'codexCardStage' | 'codexCardMessageId'
-  >,
-): Promise<Date | null> {
-  if (
-    candidate.codexCardDelivery !== 'PENDING' &&
-    candidate.codexCardDelivery !== 'SENT'
-  )
-    return null;
-  const now = new Date();
-  const claimed = await prisma.larkMessage.updateMany({
-    where: {
-      ...larkCodexMessageWhere(scope),
-      id: candidate.id,
-      codexCardDelivery: candidate.codexCardDelivery,
-      codexCardStage: candidate.codexCardStage,
-      codexCardMessageId: candidate.codexCardMessageId,
-    },
-    data: { codexCardDelivery: 'CLAIMED', codexCardClaimedAt: now },
-  });
-  return claimed.count === 1 ? now : null;
-}
-
-export async function finishLarkCodexCard(
-  prisma: PrismaClient,
-  scope: LarkScope,
-  input: {
-    id: string;
-    claimedAt: Date;
-    stage: LarkCodexCardStage;
-    messageId?: string;
-  },
-): Promise<void> {
-  await prisma.larkMessage.updateMany({
-    where: {
-      ...larkCodexMessageWhere(scope),
-      id: input.id,
-      codexCardDelivery: 'CLAIMED',
-      codexCardClaimedAt: input.claimedAt,
-    },
-    data: input.messageId
-      ? {
-          codexCardDelivery: 'SENT',
-          codexCardMessageId: input.messageId,
-          codexCardStage: input.stage,
-        }
-      : { codexCardDelivery: 'UNKNOWN' },
-  });
-}
-
-export async function markStaleLarkCodexCardsUnknown(
-  prisma: PrismaClient,
-  scope: LarkScope,
-  before: Date,
-): Promise<void> {
-  await prisma.larkMessage.updateMany({
-    where: {
-      ...larkCodexMessageWhere(scope),
-      codexCardDelivery: 'CLAIMED',
-      codexCardClaimedAt: { lt: before },
-      // Runner 已同时领取正文与更新权时，两者只能由同一份回执或原执行对账结算。
-      OR: [{ nativeRun: { is: null } }, { finalReply: { not: 'CLAIMED' } }],
-    },
-    data: { codexCardDelivery: 'UNKNOWN' },
-  });
 }
 
 function isUniqueConstraintError(error: unknown): boolean {
