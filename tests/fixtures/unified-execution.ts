@@ -5,6 +5,7 @@ import { executeQueuedGitHubActionsJob } from '../../apps/worker/src/execute-job
 import { startExecutionControlWorkerRuntime } from '../../apps/worker/src/execution-control-worker-runtime';
 import { startGitHubActionsWorkerRuntime } from '../../apps/worker/src/github-actions-worker-runtime';
 import { startLarkChatRuntime } from '../../apps/worker/src/lark-chat-runtime';
+import { processLarkResponder } from '../../apps/worker/src/lark-responder';
 import { createWorkerExecutionRouter } from '../../apps/worker/src/worker-bootstrap';
 import {
   larkOfficePilotSchema,
@@ -12,6 +13,7 @@ import {
 } from '../../packages/contracts/src';
 import {
   beginConversationTurn,
+  claimNextLarkMessage,
   createExecutionControlQueue,
   createJobQueue,
   createLarkPullRequestJob,
@@ -33,13 +35,17 @@ import type {
 } from '../../packages/github/src';
 import type { FeishuClient } from '../../packages/lark/src';
 import {
-  executionMatrix,
   type ExpectedExecution,
+  executionMatrix,
   syntheticRepository,
 } from './execution-matrix';
 
-export const [smoke, qa, office, analysis, code] = executionMatrix;
-export const question = '请回答合成验收问题。';
+import { reactStep, withResponderModel } from './feishu-responder';
+
+export const [smoke, qa, office, analysis, code, agent] = executionMatrix;
+export const referenceQuestion =
+  '项目接入飞书时，能结合 lark-doc 说明解释 docs +fetch 的参数吗？';
+export const question = '项目的异步队列为什么需要幂等键？';
 export const answer = '这是合成验收回答。';
 export const field = {
   operation: 'field',
@@ -354,7 +360,7 @@ export async function executionFixture() {
       botOpenId,
       client,
       codexPilot: enabled
-        ? { memberId: actorId, groupChatId: chatId, texts: [question] }
+        ? { memberId: actorId, groupChatId: chatId }
         : undefined,
       office: {
         pilot,
@@ -381,6 +387,21 @@ export async function executionFixture() {
         mentions: [{ key: '@_user_1', id: { open_id: botOpenId } }],
       },
     });
+  }
+  async function respond(
+    connection = prisma,
+    target: 'codex' | 'codex_agent' = 'codex',
+  ) {
+    const message = await claimNextLarkMessage(connection, scope);
+    if (!message?.responder) return null;
+    return withResponderModel(
+      (model) =>
+        processLarkResponder(connection, larkTrust, model, client, message),
+      [
+        [reactStep],
+        [{ name: 'dispatch', input: { target, effort: 'medium' } }],
+      ],
+    );
   }
   const message = (messageId: string) =>
     prisma.larkMessage.findFirstOrThrow({
@@ -457,8 +478,18 @@ export async function executionFixture() {
   ) {
     if (row.id === smoke.id)
       return (await enqueueCodexSmoke(prisma, workspaceId, reference)).job.id;
-    if (row.id === qa.id || row.id === office.id) {
-      await receive(reference, row.id === office.id ? field.text : question);
+    if (row.id === qa.id || row.id === office.id || row.id === agent.id) {
+      await receive(
+        reference,
+        row.id === office.id
+          ? field.text
+          : row.id === agent.id
+            ? referenceQuestion
+            : question,
+      );
+      const target = row.id === agent.id ? 'codex_agent' : 'codex';
+      if (row.id !== office.id && (await respond(prisma, target)) !== target)
+        throw new Error('Missing responder dispatch');
       const saved = await message(reference);
       if (!saved.invocation.job || saved.kind !== row.kind)
         throw new Error('Incorrect first reception');
@@ -724,6 +755,9 @@ export async function executionFixture() {
     });
     await db.conversationContext.deleteMany({ where: { workspaceId } });
     await db.auditEvent.deleteMany({ where: { workspaceId } });
+    await db.invocation.deleteMany({
+      where: { workspaceId, larkMessage: { is: { kind: 'SUPPLEMENT' } } },
+    });
     await db.job.deleteMany({ where: { invocation: { workspaceId } } });
     await db.invocation.deleteMany({ where: { workspaceId } });
     await db.workspace.delete({ where: { id: workspaceId } });
@@ -743,6 +777,7 @@ export async function executionFixture() {
     receipts,
     poll,
     receive,
+    respond,
     receiveGitHub,
     permission,
     analysisConfig,

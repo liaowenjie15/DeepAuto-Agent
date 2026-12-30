@@ -2,13 +2,30 @@ import { z } from 'zod';
 import { codexSmokeFailureStageSchema } from './codex-smoke';
 import { classifyConversationSource } from './conversation-context';
 import { isSafeExecutionSummary } from './execution-summary-safety';
+import { officeSafeText } from './lark-office-read';
 
 export const codexFeishuCapabilityId = 'codex.feishu-qa.v1';
 export const codexFeishuWorkflow = 'deepauto-feishu-codex.yml';
 export const codexFeishuAudience = 'deepauto-codex-feishu-v1';
+export const codexFeishuAgentCapabilityId = 'codex.feishu-agent.v1';
+export const codexFeishuAgentWorkflow = 'deepauto-feishu-agent.yml';
+export const codexFeishuAgentAudience = 'deepauto-codex-feishu-agent-v1';
+export const codexFeishuAgentTools = ['read_skill', 'cli_help'] as const;
+export const codexFeishuAgentToolLimit = 8;
+export const codexFeishuQuestionIds = [
+  codexFeishuCapabilityId,
+  codexFeishuAgentCapabilityId,
+] as const;
+export function isFeishuQuestionCapability(
+  id: unknown,
+): id is (typeof codexFeishuQuestionIds)[number] {
+  return codexFeishuQuestionIds.some((value) => value === id);
+}
 export const codexFeishuRunAttempt = 1;
 export const codexFeishuAnswerLimit = 3_500;
 export const codexFeishuSupplementVersion = 1;
+export const codexFeishuEffortSchema = z.enum(['low', 'medium', 'high']);
+export type CodexFeishuEffort = z.infer<typeof codexFeishuEffortSchema>;
 export const codexFeishuGenerationSchema = z.literal([1, 2]);
 export type CodexFeishuGeneration = z.infer<typeof codexFeishuGenerationSchema>;
 
@@ -56,3 +73,14 @@ export const codexFeishuCallbackSchema = z.strictObject({
 });
 
 export type CodexFeishuCallback = z.infer<typeof codexFeishuCallbackSchema>;
+
+// 工具执行必须绑定轮次，不能按旧工作流的无轮次协议交付。
+export const codexFeishuAgentCallbackSchema = codexFeishuCallbackSchema
+  .extend({
+    version: z.literal('codex-feishu-agent-result.v1'),
+    generation: codexFeishuGenerationSchema,
+  })
+  .refine(
+    ({ result }) =>
+      result.status !== 'COMPLETED' || officeSafeText(result.answerText),
+  );

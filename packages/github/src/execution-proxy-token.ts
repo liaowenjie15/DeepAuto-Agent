@@ -17,7 +17,12 @@ const officeRunSchema = boundRunSchema.extend({
 // 旧问答凭证没有生成轮次。新版必须同时绑定 Attempt 和生成轮次。
 const feishuRunSchema = z.union([
   boundRunSchema.strict(),
-  officeRunSchema.extend({ generation: codexFeishuGenerationSchema }).strict(),
+  officeRunSchema
+    .extend({
+      generation: codexFeishuGenerationSchema,
+      agent: z.literal(true).optional(),
+    })
+    .strict(),
 ]);
 
 const issueInputSchema = z.object({

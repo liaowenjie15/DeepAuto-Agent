@@ -1,10 +1,13 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
+  codexFeishuAgentCapabilityId,
   codexFeishuCapabilityId,
+  type codexFeishuQuestionIds,
   codexFeishuRunAttempt,
   codexSmokeRepositoryId,
   defaultExecutionCapabilityId,
   isCurrentRepositoryAnalysisBudget,
+  isFeishuQuestionCapability,
   officeReadSource,
   resolveStoredExecution,
 } from '@deepauto/contracts';
@@ -379,6 +382,7 @@ function matchesCapability(
   const { actorId, repositoryId } = target.invocation;
   const { planConfirmation: plan, repositoryAnalysis: analysis } = job;
   switch (job.capabilityId) {
+    case codexFeishuAgentCapabilityId:
     case codexFeishuCapabilityId:
       return (
         !plan &&
@@ -572,7 +576,7 @@ async function inspectTarget(
   )
     return unbound;
 
-  const codex = job.capabilityId === codexFeishuCapabilityId;
+  const codex = isFeishuQuestionCapability(job.capabilityId);
   const repo = input.repository;
   if (
     codex
@@ -733,6 +737,7 @@ export async function lockLarkCodexJob(
   tx: Transaction,
   scope: { workspaceId: string; appId: string; tenantKey: string },
   executionId: string,
+  capabilityId: (typeof codexFeishuQuestionIds)[number],
 ) {
   const [job] = await tx.$queryRaw<{ id: string }[]>`
     SELECT j."id" FROM "Job" j
@@ -741,12 +746,13 @@ export async function lockLarkCodexJob(
     JOIN "Invocation" i ON i."id" = j."invocationId"
     WHERE e."id" = ${executionId} AND i."workspaceId" = ${scope.workspaceId}
       AND j."status" = 'RUNNING' AND j."cancelledAt" IS NULL
-      AND j."capabilityId" = ${codexFeishuCapabilityId}
+      AND j."capabilityId" = ${capabilityId}
     FOR UPDATE OF j`;
   if (!job) return null;
   const [current] = await tx.$queryRaw<
     {
       id: string;
+      jobId: string;
       invocationId: string;
       ownerId: string;
       chatType: LarkChatType;
@@ -758,7 +764,7 @@ export async function lockLarkCodexJob(
       phase: CodexSupplementPhase | null;
     }[]
   >`
-    SELECT m."id", m."invocationId", i."actorId" AS "ownerId",
+    SELECT m."id", j."id" AS "jobId", m."invocationId", i."actorId" AS "ownerId",
       m."chatType", m."chatId", i."conversationKey", m."ingressSequence",
       a."id" AS "attemptId", e."externalRunId" AS "runId", e."codexSupplementPhase" AS phase
     FROM "Job" j
@@ -772,6 +778,8 @@ export async function lockLarkCodexJob(
     JOIN "WorkspaceRepository" repo ON repo."workspaceId" = i."workspaceId"
       AND repo."providerRepositoryId" = i."repositoryId" AND repo."enabled"
     WHERE j."id" = ${job.id} AND e."id" = ${executionId} AND e."capabilityId" = j."capabilityId"
+      AND e."capabilityPolicyHash" = j."capabilityPolicyHash"
+      AND e."capabilityPolicy" = j."capabilityPolicy"
       AND e."status" = 'RUNNING' AND e."finishedAt" IS NULL AND e."bootstrapUsedAt" IS NOT NULL
       AND e."externalRunId" > 0 AND e."externalRunAttempt" = ${codexFeishuRunAttempt}
       AND (e."remoteObservedAt" IS NULL OR e."remoteActive")
@@ -911,19 +919,32 @@ export async function inspectLarkChatSupplement(
   }
   if (input.analysisOnly) return null;
   if (target.kind === 'CODEX_FEISHU_QA') {
-    const execution = target.invocation.job?.attempts[0]?.execution;
+    const job = target.invocation.job;
+    const execution = job?.attempts[0]?.execution;
     if (!execution || execution.codexSupplementPhase === null) return null;
+    if (target.processingState === 'UNKNOWN') return unbound;
+    // 已有确定终态的问答不能继续接收补充。当前消息按自身身份重新准入，
+    // 但仍先核验被引用消息的作用域，避免将异常引用静默改投新任务。
     if (
-      target.processingState === 'UNKNOWN' ||
-      (execution.remoteObservedAt && !execution.remoteActive)
-    )
-      return unbound;
+      target.cancelledAt ||
+      job?.cancelledAt ||
+      job?.status === 'COMPLETED' ||
+      job?.status === 'FAILED' ||
+      job?.status === 'CANCELLED'
+    ) {
+      const closed = await inspectTarget(tx, input, target, reason);
+      if (closed.kind === 'NEW') return null;
+      return closed.kind === 'VERIFY' ? unbound : closed;
+    }
+    if (execution.remoteObservedAt && !execution.remoteActive) return unbound;
     const decision = await inspectTarget(tx, input, target, reason);
     if (decision.kind !== 'APPEND' || !decision.round) return unbound;
+    if (!isFeishuQuestionCapability(job?.capabilityId)) return unbound;
     const current = await lockLarkCodexJob(
       tx,
       input,
       decision.round.executionId,
+      job.capabilityId,
     );
     if (
       !current ||

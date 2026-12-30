@@ -16,14 +16,12 @@ type AuthorizedMessage = Pick<
 
 export type AdmittedFeishuCodex = AuthorizedMessage & {
   idempotencyKey: string;
-} & (
-    | { kind: 'qa'; officePolicyHash?: never; officePilot?: never }
-    | { kind: 'office'; officePolicyHash: string; officePilot: LarkOfficePilot }
-  );
+  kind: 'office';
+  officePolicyHash: string;
+  officePilot: LarkOfficePilot;
+};
 
-function matchesOfficeBinding(
-  input: Extract<AdmittedFeishuCodex, { kind: 'office' }>,
-) {
+function matchesOfficeBinding(input: AdmittedFeishuCodex) {
   const pilot = input.officePilot;
   const request = pilot?.requests.find(
     ({ text }) => text === input.authorized.instruction,
@@ -39,9 +37,7 @@ function matchesOfficeBinding(
   );
 }
 
-// Internal only. The caller has already verified the SDK event, membership,
-// pilot, exact text, group/DM scope, command precedence and leadership.
-// Return the first persisted route, even when a pilot has since changed.
+// 只有绑定了操作和策略的办公试点可在入站时直接入队。普通问答由 Worker 分诊。
 export async function admitFeishuCodex(
   prisma: PrismaClient,
   input: AdmittedFeishuCodex,
@@ -53,10 +49,8 @@ export async function admitFeishuCodex(
     authorized.anchor !== 'message' ||
     !codexFeishuPilotTextSchema.safeParse(authorized.instruction).success ||
     !idempotencyKey ||
-    (input.kind !== 'qa' && input.kind !== 'office') ||
-    (input.kind === 'qa' &&
-      ('officePolicyHash' in input || 'officePilot' in input)) ||
-    (input.kind === 'office' && !matchesOfficeBinding(input))
+    input.kind !== 'office' ||
+    !matchesOfficeBinding(input)
   )
     throw new LarkMessageAdmissionRejected('INVALID_FEISHU_CODEX_ADMISSION');
 
@@ -66,10 +60,7 @@ export async function admitFeishuCodex(
       anchor,
       senderOpenId,
       chatType,
-      codexFeishu:
-        input.kind === 'office'
-          ? { idempotencyKey, officePolicyHash: input.officePolicyHash }
-          : { idempotencyKey },
+      codexFeishu: { idempotencyKey, officePolicyHash: input.officePolicyHash },
     });
     return { created, kind, jobId };
   } catch (error) {

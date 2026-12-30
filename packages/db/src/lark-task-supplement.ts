@@ -149,6 +149,7 @@ export async function admitLarkChatSupplement(
     },
     data: {
       kind: 'SUPPLEMENT',
+      responderBinding: null,
       processingState: 'RECORDED',
       supplementTargetId: targetId,
       supplementExecutionId: linked && round ? round.executionId : null,

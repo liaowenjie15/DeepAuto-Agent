@@ -12,6 +12,7 @@ import {
   getActiveGitHubIdentityBinding,
   getLarkFeedbackChatId,
   isLarkRepositoryAnalysisInstruction,
+  isLarkResponderText,
   isSafeAnalysisQuestion,
   LarkMessageAdmissionRejected,
   OfficeControlUnavailable,
@@ -62,7 +63,7 @@ export type LarkIngressConfiguration = {
   codexPilot?: {
     memberId: string;
     groupChatId: string;
-    texts: readonly string[];
+    texts?: readonly string[];
   };
   officeReservedTexts?: readonly string[];
   office?: Pick<
@@ -629,45 +630,6 @@ export function createLarkIngress(
       return;
     }
     const pilot = configuration.codexPilot;
-    const plainText = message.plainText;
-    if (
-      pilot &&
-      !attachmentRequest &&
-      !command &&
-      !isLarkRepositoryAnalysisInstruction(authorized.instruction) &&
-      authorized.workspaceId === configuration.workspaceId &&
-      authorized.actorId === pilot.memberId &&
-      (message.chatType === 'p2p' ||
-        message.anchor.chatId === pilot.groupChatId) &&
-      plainText !== undefined &&
-      authorized.instruction === plainText &&
-      pilot.texts.includes(plainText)
-    ) {
-      if (!canAccept()) return;
-      try {
-        await admitFeishuCodex(
-          prisma,
-          {
-            kind: 'qa',
-            authorized,
-            anchor: message.anchor,
-            senderOpenId: message.senderOpenId,
-            chatType: message.chatType,
-            idempotencyKey: message.invocation.idempotencyKey,
-          },
-          dependencies.createOrGetLarkMessage,
-        );
-      } catch (error) {
-        if (error instanceof LarkMessageAdmissionRejected) {
-          reportRejected('feishu_codex_admission_rejected');
-          return;
-        }
-        // SDK 会把正常返回当作协议成功。落库未确认时只传递脱敏异常。
-        reportRejected('feishu_codex_admission_failed');
-        throw error;
-      }
-      return;
-    }
     // 裸命令只接受本人键入的纯文本。富文本的引用、代码块和附件说明没有停止权限。
     if (
       command?.officeOnly &&
@@ -717,6 +679,33 @@ export function createLarkIngress(
     )
       return;
 
+    // 只登记本条纯文本的分诊资格。回复关系和运行中的补充在同一个入站事务内优先裁决。
+    const responder =
+      pilot &&
+      !attachmentRequest &&
+      !command &&
+      !message.mentions?.length &&
+      message.messageType === 'text' &&
+      authorized.actorId === pilot.memberId &&
+      (message.chatType === 'p2p' ||
+        (message.mentionedBot &&
+          message.anchor.chatId === pilot.groupChatId)) &&
+      (pilot.texts
+        ? message.plainText === authorized.instruction &&
+          pilot.texts.includes(authorized.instruction)
+        : message.invocation.instruction === authorized.instruction) &&
+      !isLarkRepositoryAnalysisInstruction(authorized.instruction) &&
+      !isGitHubAutomationRequest(authorized.instruction) &&
+      !isGitHubDevelopmentRequest(authorized.instruction) &&
+      isLarkResponderText(authorized.instruction)
+        ? {
+            memberId: pilot.memberId,
+            groupChatId: pilot.groupChatId,
+            idempotencyKey: message.invocation.idempotencyKey,
+            canAccept,
+          }
+        : undefined;
+    if (!canAccept()) return;
     const chatReply =
       !attachmentRequest &&
       !command &&
@@ -743,6 +732,7 @@ export function createLarkIngress(
         senderOpenId: message.senderOpenId,
         chatType: message.chatType,
         mentions: message.mentions,
+        responder,
         chatReply,
         ...(command && {
           controlTarget: {
@@ -760,7 +750,13 @@ export function createLarkIngress(
       })
       .catch((error: unknown) => {
         if (error instanceof OfficeControlUnavailable) return null;
-        throw error;
+        if (!responder) throw error;
+        if (error instanceof LarkMessageAdmissionRejected) {
+          reportRejected('feishu_codex_admission_rejected');
+          return null;
+        }
+        reportRejected('feishu_codex_admission_failed');
+        throw new Error('FEISHU_CODEX_ADMISSION_FAILED');
       });
     if (
       !persisted?.created ||

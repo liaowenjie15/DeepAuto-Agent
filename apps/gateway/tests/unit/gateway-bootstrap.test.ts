@@ -331,6 +331,15 @@ test('A06 Feishu ingress works with admission disabled and preserves exact pilot
     LARK_CODEX_PILOT_CHAT_ID: 'authorized',
     LARK_CODEX_PILOT_TEXT: 'synthetic',
   };
+  expect(
+    parseGatewayConfiguration({
+      ...enabled,
+      LARK_CODEX_PILOT_TEXT: undefined,
+    }).lark?.codexPilot,
+  ).toEqual({
+    memberId: 'member',
+    groupChatId: 'authorized',
+  });
   expect(parseGatewayConfiguration(enabled).lark?.codexPilot?.texts).toEqual([
     'synthetic',
   ]);

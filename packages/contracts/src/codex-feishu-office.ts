@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import {
-  codexFeishuCapabilityId,
   codexFeishuPilotTextSchema,
+  isFeishuQuestionCapability,
 } from './codex-feishu';
 import { codexSmokeFailureStageSchema } from './codex-smoke';
 import { isSafeExecutionSummary } from './execution-summary-safety';
@@ -60,7 +60,7 @@ const officeDocumentContent = z
   .refine(
     (value) =>
       value.trim().length > 0 &&
-      !/^[\s]*@|[<>\[\]]|https?:\/\//iu.test(value) &&
+      !/^[\s]*@|[<>[\]]|https?:\/\//iu.test(value) &&
       !/\p{Cc}/u.test(value.replace(/[\n\t]/g, '')) &&
       isSafeExecutionSummary(value),
   );
@@ -122,7 +122,7 @@ export const codexFeishuOfficeCallbackSchema = z.strictObject({
 
 export function isFeishuCodexCapability(capabilityId: string | null) {
   return (
-    capabilityId === codexFeishuCapabilityId ||
+    isFeishuQuestionCapability(capabilityId) ||
     capabilityId === codexFeishuOfficeCapabilityId
   );
 }

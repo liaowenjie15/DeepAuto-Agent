@@ -4,6 +4,7 @@ import {
   registeredExecutionCapabilities,
   validateExecutionCapabilityRegistry,
 } from '../packages/contracts/src/capability-registry';
+import { codexFeishuAgentCapabilityId } from '../packages/contracts/src/codex-feishu';
 import {
   codexFeishuOfficeCapabilityId,
   larkOfficeCliVersion,
@@ -11,6 +12,7 @@ import {
 } from '../packages/contracts/src/codex-feishu-office';
 import { executionProfiles } from '../packages/contracts/src/execution-profile';
 import { checkExecutionWorkflow } from './execution-profile-checks';
+import { feishuRuntime } from './workflow-boundary';
 
 const root = process.cwd();
 const errors: string[] = [];
@@ -44,6 +46,7 @@ for (const profile of executionProfiles) {
         )
       : '';
   const office = capability.id === codexFeishuOfficeCapabilityId;
+  const agent = capability.id === codexFeishuAgentCapabilityId;
   const officeAdapterPath = '.github/scripts/lark-office-runner.mjs';
   const officeAdapter =
     office && existsSync(join(root, officeAdapterPath))
@@ -74,9 +77,12 @@ for (const profile of executionProfiles) {
         ).includes("'--network', 'none', '--read-only'")
       : capability.id === 'codex.smoke.v1' ||
           capability.id === 'codex.feishu-qa.v1' ||
-          office
+          office ||
+          agent
         ? !/'exec',\s*'--ephemeral',\s*'--sandbox',\s*'read-only'/.test(
-            office ? officeAdapter : workflow,
+            office || agent
+              ? readFileSync(join(root, feishuRuntime), 'utf8')
+              : workflow,
           )
         : !workflow.includes(
             `codex exec --ephemeral --sandbox ${capability.sandbox}`,

@@ -1,6 +1,10 @@
 import {
   type CodexFeishuGeneration,
+  codexFeishuAgentCapabilityId,
+  codexFeishuAgentToolLimit,
+  codexFeishuAgentTools,
   codexFeishuCapabilityId,
+  codexFeishuQuestionIds,
   codexFeishuRunAttempt,
   codexFeishuSupplementTextSchema,
 } from '@deepauto/contracts';
@@ -11,6 +15,7 @@ import type {
   PrismaClient,
 } from './generated/prisma/client';
 import { lockLarkCodexJob } from './lark-active-task';
+import { isLarkAgentText } from './lark-responder';
 import {
   isLarkSupplementCandidate,
   transitionLarkSupplements,
@@ -28,6 +33,18 @@ type Request = {
   | { action: 'session' }
   | { action: 'after-first' }
   | {
+      action: 'tool';
+      generation: CodexFeishuGeneration;
+      name: (typeof codexFeishuAgentTools)[number];
+      digest: string;
+    }
+  | {
+      action: 'continue';
+      generation: CodexFeishuGeneration;
+      digests: string[];
+      fitsInput: (supplements: string[]) => boolean;
+    }
+  | {
       action: 'generate';
       generation?: CodexFeishuGeneration;
       fitsInput: (supplements: string[]) => boolean;
@@ -37,6 +54,7 @@ type Decision =
   | { kind: 'legacy' }
   | { kind: 'session'; generation: CodexFeishuGeneration }
   | { kind: 'final' }
+  | { kind: 'tool' }
   | { kind: 'generate'; supplements: string[] };
 
 // 会话只取得轮次。代理真正发起请求时再领取，避免把只签发了凭证的消息计为已投递。
@@ -49,12 +67,17 @@ export async function prepareLarkCodexQuestion(
   if (
     !scope ||
     scope.office ||
+    (!scope.agent &&
+      (request.action === 'tool' || request.action === 'continue')) ||
+    (scope.agent &&
+      request.action === 'generate' &&
+      request.generation === undefined) ||
     run.externalRunAttempt !== codexFeishuRunAttempt
   )
     return null;
   // 旧协议沿用原有准入。领取后版本不可变，无轮次凭证绝不能用于已经开放补充的问答。
   if (
-    request.action === 'session' ||
+    (!scope.agent && request.action === 'session') ||
     (request.action === 'generate' && request.generation === undefined)
   ) {
     const bound = await db.execution.findFirst({
@@ -75,7 +98,12 @@ export async function prepareLarkCodexQuestion(
   }
   return db.$transaction(
     async (tx): Promise<Decision | null> => {
-      const question = await lockLarkCodexJob(tx, scope, executionId);
+      const question = await lockLarkCodexJob(
+        tx,
+        scope,
+        executionId,
+        scope.agent ? codexFeishuAgentCapabilityId : codexFeishuCapabilityId,
+      );
       if (
         !question ||
         question.attemptId !== attemptId ||
@@ -89,6 +117,42 @@ export async function prepareLarkCodexQuestion(
       const { phase } = question;
       if (request.action === 'session')
         return phase === 'OPEN' ? { kind: 'session', generation: 1 } : null;
+      if (request.action === 'tool' || request.action === 'continue') {
+        if (
+          phase !==
+          (request.generation === 1 ? 'FIRST_RUNNING' : 'SECOND_RUNNING')
+        )
+          return null;
+        const record = () =>
+          recordAgentReference(
+            tx,
+            question,
+            scope.workspaceId,
+            executionId,
+            request,
+          );
+        if (request.action === 'tool')
+          return (await record()) ? { kind: 'tool' } : null;
+
+        // 同轮的 MCP 往返只复核已领取的补充。中途新到的消息必须留到下一轮。
+        const rows = pilot
+          ? await eligibleSupplements(tx, scope, executionId, question, true)
+          : [];
+        const count = await tx.larkMessage.count({
+          where: {
+            supplementExecutionId: executionId,
+            supplementState: 'PROCESSING',
+          },
+        });
+        const supplements = rows.map((row) => row.instruction);
+        if (
+          count !== rows.length ||
+          !request.fitsInput(supplements) ||
+          !(await record())
+        )
+          return null;
+        return { kind: 'generate', supplements };
+      }
       const afterFirst = request.action === 'after-first';
       if (
         afterFirst
@@ -97,6 +161,21 @@ export async function prepareLarkCodexQuestion(
       )
         return null;
 
+      if (
+        scope.agent &&
+        afterFirst &&
+        (
+          await agentProgress(
+            tx,
+            scope.workspaceId,
+            question.jobId,
+            attemptId,
+            executionId,
+            1,
+          )
+        ).pending
+      )
+        return null;
       // 关闭试点不撤销已授权的原题。缺少当前试点范围时不再取出补充正文。
       const rows = pilot
         ? await eligibleSupplements(tx, scope, executionId, question)
@@ -154,11 +233,110 @@ export async function prepareLarkCodexQuestion(
   );
 }
 
+const agentTool = 'lark.codex_agent_tool';
+const agentContinued = 'lark.codex_agent_continued';
+
+// 已持有 Job 行锁。每次只允许一个未交给模型的结果，关窗和成功回调也不能跨过它。
+async function agentProgress(
+  tx: Transaction,
+  workspaceId: string,
+  jobId: string,
+  attemptId: string,
+  executionId: string,
+  generation: CodexFeishuGeneration,
+) {
+  const events = await tx.$queryRaw<
+    { action: string; digest: string | null; step: number }[]
+  >`
+    SELECT action, metadata->>'digest' AS digest, (metadata->>'step')::int AS step
+    FROM "AuditEvent"
+    WHERE "workspaceId"=${workspaceId} AND "jobId"=${jobId}
+      AND "attemptId"=${attemptId} AND action IN (${agentTool},${agentContinued})
+      AND metadata->>'executionId'=${executionId} AND metadata->>'generation'=${String(generation)}
+    ORDER BY step, (action = ${agentContinued})`;
+  if (
+    events.length > 2 * codexFeishuAgentToolLimit ||
+    events.some(
+      (event, i) =>
+        event.step !== Math.floor(i / 2) + 1 ||
+        event.action !== (i % 2 ? agentContinued : agentTool),
+    )
+  )
+    throw new Error('INVALID_AGENT_TOOL_HISTORY');
+  const calls = events.filter((event) => event.action === agentTool);
+  return { calls, pending: events.length % 2 === 1 };
+}
+
+// 只保留工具名、序号和结果绑定摘要，不保存参数、正文或模型历史。
+async function recordAgentReference(
+  tx: Transaction,
+  question: Question,
+  workspaceId: string,
+  executionId: string,
+  request: Extract<Request, { action: 'tool' | 'continue' }>,
+) {
+  const { jobId, attemptId, ownerId: actorId } = question;
+  const { generation } = request;
+  const { calls, pending } = await agentProgress(
+    tx,
+    workspaceId,
+    jobId,
+    attemptId,
+    executionId,
+    generation,
+  );
+  if (request.action === 'tool') {
+    const step = calls.length + 1;
+    if (
+      pending ||
+      step > codexFeishuAgentToolLimit ||
+      !codexFeishuAgentTools.includes(request.name) ||
+      !/^[a-f0-9]{64}$/.test(request.digest)
+    )
+      return false;
+    await tx.auditEvent.create({
+      data: {
+        workspaceId,
+        actorId,
+        jobId,
+        attemptId,
+        action: agentTool,
+        metadata: {
+          executionId,
+          generation,
+          step,
+          name: request.name,
+          digest: request.digest,
+        },
+      },
+    });
+    return true;
+  }
+  if (
+    !pending ||
+    calls.length !== request.digests.length ||
+    calls.some((call, index) => call.digest !== request.digests[index])
+  )
+    return false;
+  await tx.auditEvent.create({
+    data: {
+      workspaceId,
+      actorId,
+      jobId,
+      attemptId,
+      action: agentContinued,
+      metadata: { executionId, generation, step: calls.length },
+    },
+  });
+  return true;
+}
+
 async function eligibleSupplements(
   tx: Transaction,
-  scope: { workspaceId: string; appId: string; tenantKey: string },
+  scope: NonNullable<ExecutionRunIdentity['feishu']>,
   executionId: string,
   target: Question,
+  continuing = false,
 ) {
   const rows = await tx.$queryRaw<
     {
@@ -173,8 +351,8 @@ async function eligibleSupplements(
       AND a."id" = i."actorId" AND a."larkOpenId" = m."senderOpenId" AND a."active"
     WHERE m."supplementExecutionId" = ${executionId} AND m."supplementTargetId" = ${target.id}
       AND m."kind" = 'SUPPLEMENT' AND m."processingState" = 'RECORDED'
-      AND (m."supplementState" = 'PENDING'
-        OR (${target.phase === 'SECOND_READY'} AND m."supplementState" = 'PROCESSING'))
+      AND ((${!continuing} AND m."supplementState" = 'PENDING')
+        OR (${continuing || target.phase === 'SECOND_READY'} AND m."supplementState" = 'PROCESSING'))
       AND m."cancelledAt" IS NULL
       AND m."ingressSequence" > ${target.ingressSequence}
       AND m."appId" = ${scope.appId} AND m."tenantKey" = ${scope.tenantKey}
@@ -185,10 +363,11 @@ async function eligibleSupplements(
       AND i."sourceEventId" = concat(m."appId", ':', m."tenantKey", ':', m."messageId")
       AND NOT EXISTS (SELECT 1 FROM "Job" j WHERE j."invocationId" = i."id")
     ORDER BY m."ingressSequence" FOR SHARE OF a`;
-  return rows.filter(
-    (row) =>
-      isLarkSupplementCandidate(row.instruction) &&
-      codexFeishuSupplementTextSchema.safeParse(row.instruction).success,
+  return rows.filter((row) =>
+    scope.agent
+      ? isLarkAgentText(row.instruction)
+      : isLarkSupplementCandidate(row.instruction) &&
+        codexFeishuSupplementTextSchema.safeParse(row.instruction).success,
   );
 }
 
@@ -232,13 +411,16 @@ export async function settleLarkCodexSupplements(
   const execution = await tx.execution.findUniqueOrThrow({
     where: {
       id: executionId,
-      capabilityId: codexFeishuCapabilityId,
+      capabilityId: { in: [...codexFeishuQuestionIds] },
       status: 'RUNNING',
     },
     select: {
+      capabilityId: true,
+      attemptId: true,
       codexSupplementPhase: true,
       attempt: {
         select: {
+          jobId: true,
           job: {
             select: {
               invocation: {
@@ -261,6 +443,21 @@ export async function settleLarkCodexSupplements(
         (phase === 'CLOSED' && generation === 1) ||
         (phase === 'SECOND_RUNNING' && generation === 2)
       )
+    )
+      return false;
+    if (
+      execution.capabilityId === codexFeishuAgentCapabilityId &&
+      generation === 2 &&
+      (
+        await agentProgress(
+          tx,
+          execution.attempt.job.invocation.workspaceId,
+          execution.attempt.jobId,
+          execution.attemptId,
+          executionId,
+          generation,
+        )
+      ).pending
     )
       return false;
   } else if (

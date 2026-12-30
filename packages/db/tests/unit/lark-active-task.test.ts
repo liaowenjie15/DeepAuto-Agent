@@ -819,6 +819,33 @@ test('云端问答以当前执行和已发送的卡片为准，试点限制继�
   expect(db.readPermission).not.toHaveBeenCalled();
 });
 
+test('回复已完成的云端问答作为新请求保留 Responder 准入，不写入补充状态', async () => {
+  const { target, job } = remote(codexFeishuCapabilityId, direct, 'OPEN');
+  const store = offline([
+    {
+      ...target,
+      invocation: {
+        ...target.invocation,
+        job: { ...job, status: 'COMPLETED' },
+      },
+    },
+  ]);
+  const input = {
+    ...direct,
+    parentMessageId: target.messageId,
+    codexPilot: { memberId: direct.actorId, groupChatId: group.chatId },
+  };
+
+  expect(await admitReply(store.db, input, '请解释新的技术问题')).toMatchObject(
+    {
+      kind: 'CHAT',
+      created: true,
+    },
+  );
+  expect(store.route).not.toHaveBeenCalled();
+  expect(store.readPermission).not.toHaveBeenCalled();
+});
+
 test('云端问答允许试点群另一位成员补充方案文字，只关联当前执行，关窗和敏感文字均不得另起任务', async () => {
   const { target, execution } = remote(codexFeishuCapabilityId, group, 'OPEN');
   const store = offline([target]);

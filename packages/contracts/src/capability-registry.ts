@@ -1,6 +1,13 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { codexFeishuCapabilityId, codexFeishuWorkflow } from './codex-feishu';
+import {
+  codexFeishuAgentCapabilityId,
+  codexFeishuAgentToolLimit,
+  codexFeishuAgentTools,
+  codexFeishuAgentWorkflow,
+  codexFeishuCapabilityId,
+  codexFeishuWorkflow,
+} from './codex-feishu';
 import {
   codexFeishuOfficeCapabilityId,
   codexFeishuOfficeWorkflow,
@@ -99,6 +106,21 @@ const codexFeishuExecutionCapabilitySchema =
     callbackSchema: z.literal('codex-feishu-result.v1'),
   });
 
+const codexFeishuAgentExecutionCapabilitySchema =
+  codexFeishuExecutionCapabilitySchema.extend({
+    id: z.literal(codexFeishuAgentCapabilityId),
+    workflow: z.literal(codexFeishuAgentWorkflow),
+    workflowPath: z.literal(`.github/workflows/${codexFeishuAgentWorkflow}`),
+    promptAdapter: z.literal('gateway-feishu-agent-project-text-v1'),
+    toolProfile: z.literal('codex-feishu-reference'),
+    tools: z.tuple([
+      z.literal(codexFeishuAgentTools[0]),
+      z.literal(codexFeishuAgentTools[1]),
+    ]),
+    maxToolsPerGeneration: z.literal(codexFeishuAgentToolLimit),
+    callbackSchema: z.literal('codex-feishu-agent-result.v1'),
+  });
+
 const codexFeishuOfficeExecutionCapabilitySchema =
   codexFeishuExecutionCapabilitySchema.extend({
     id: z.literal(codexFeishuOfficeCapabilityId),
@@ -115,6 +137,7 @@ export const executionCapabilitySchema = z.discriminatedUnion('id', [
   repositoryAnalysisCapabilitySchema,
   codexSmokeExecutionCapabilitySchema,
   codexFeishuExecutionCapabilitySchema,
+  codexFeishuAgentExecutionCapabilitySchema,
   codexFeishuOfficeExecutionCapabilitySchema,
 ]);
 
@@ -230,6 +253,30 @@ export const registeredExecutionCapabilities: readonly ExecutionCapability[] = [
     writePolicy: 'none',
     validationTargets: ['verify:capabilities'],
     callbackSchema: 'codex-feishu-result.v1',
+    owner: 'platform-security',
+    risk: 'high',
+    securityReview: 'required',
+  },
+  {
+    id: codexFeishuAgentCapabilityId,
+    allowedSources: ['feishu'],
+    repositoryAllowlist: 'workspace-enabled',
+    executor: 'github-actions-codex',
+    workflow: codexFeishuAgentWorkflow,
+    workflowPath: `.github/workflows/${codexFeishuAgentWorkflow}`,
+    workflowRef: 'main',
+    promptAdapter: 'gateway-feishu-agent-project-text-v1',
+    toolProfile: 'codex-feishu-reference',
+    tools: [...codexFeishuAgentTools],
+    maxToolsPerGeneration: codexFeishuAgentToolLimit,
+    sandbox: 'read-only',
+    allowsAdditionalWritableDirectories: false,
+    usesUserConfig: false,
+    persistsSession: false,
+    maximumDurationMinutes: 10,
+    writePolicy: 'none',
+    validationTargets: ['verify:capabilities'],
+    callbackSchema: 'codex-feishu-agent-result.v1',
     owner: 'platform-security',
     risk: 'high',
     securityReview: 'required',

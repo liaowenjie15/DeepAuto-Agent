@@ -62,16 +62,21 @@ for (const row of executionMatrix) {
   test(`P2-A07: ${row.id} detects isolated adapter, callback, audience and CLI drift`, () => {
     const profile = executionProfile(row.id);
     const office = row.id === 'codex.feishu-office.v1';
+    const agent = row.id === 'codex.feishu-agent.v1';
     const analysis = row.id === 'repository.analyze.v1';
     const workflow = `.github/workflows/${row.workflow}`;
     const runner = office
       ? '.github/scripts/lark-office-runner.mjs'
-      : analysis
-        ? '.github/scripts/repository-analysis-runner.mjs'
-        : workflow;
+      : agent
+        ? '.github/scripts/feishu-agent-runner.mjs'
+        : analysis
+          ? '.github/scripts/repository-analysis-runner.mjs'
+          : workflow;
     const cli = analysis
       ? '.github/scripts/repository-analysis-model.mjs'
-      : runner;
+      : agent || office
+        ? '.github/scripts/feishu-codex-runtime.mjs'
+        : runner;
     const edits = [
       { file: cli, from: row.sandbox, to: 'different-sandbox' },
       { file: runner, from: row.audience, to: 'wrong-audience' },
@@ -85,8 +90,14 @@ for (const row of executionMatrix) {
         to: 'unbound',
       },
     ];
-    if (office || analysis)
+    if (office || analysis || agent)
       edits.push({ file: workflow, from: runner, to: 'another.mjs' });
+    if (agent)
+      edits.push(
+        { file: runner, from: 'cli_help', to: 'lark_cli' },
+        { file: runner, from: row.callback, to: 'codex-feishu-result.v1' },
+        { file: cli, from: 'shell_tool = false', to: 'shell_tool = true' },
+      );
     if (analysis)
       edits.push({
         file: runner,

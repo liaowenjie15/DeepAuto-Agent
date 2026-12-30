@@ -7,6 +7,8 @@ COPY apps ./apps
 COPY packages ./packages
 COPY scripts ./scripts
 COPY .github ./.github
+COPY .agents/skills /skills
+RUN mkdir -p /app/.agents/skills && cd /skills && cp --parents lark-*/SKILL.md lark-*/references/*.md /app/.agents/skills/
 COPY biome.json turbo.json tsconfig.base.json ./
 
 RUN bun install --frozen-lockfile

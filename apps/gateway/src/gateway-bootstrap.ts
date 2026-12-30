@@ -358,6 +358,19 @@ function parseLarkCodexPilot(
   if (environment.LARK_CODEX_PILOT_ENABLED !== 'true') return undefined;
   const memberId = environment.LARK_CODEX_PILOT_MEMBER_ID;
   const groupChatId = environment.LARK_CODEX_PILOT_CHAT_ID;
+  if (
+    !codexFeishu ||
+    !memberId ||
+    !groupChatId ||
+    !allowedGroups.includes(groupChatId)
+  )
+    throw new Error('Gateway Feishu Codex configuration is invalid');
+  // 旧部署的问句清单仍然收窄准入，不能因升级就扩大已授权的正文范围。
+  if (
+    environment.LARK_CODEX_PILOT_TEXT === undefined &&
+    environment.LARK_CODEX_PILOT_TEXTS === undefined
+  )
+    return { memberId, groupChatId };
   let entries: unknown = [environment.LARK_CODEX_PILOT_TEXT];
   if (environment.LARK_CODEX_PILOT_TEXTS) {
     try {
@@ -371,13 +384,7 @@ function parseLarkCodexPilot(
     .min(1)
     .max(10)
     .safeParse(entries);
-  if (
-    !codexFeishu ||
-    !memberId ||
-    !groupChatId ||
-    !allowedGroups.includes(groupChatId) ||
-    !texts.success
-  )
+  if (!texts.success)
     throw new Error('Gateway Feishu Codex configuration is invalid');
   return { memberId, groupChatId, texts: texts.data };
 }
@@ -435,7 +442,7 @@ function parseLarkOffice(
     if (
       !allowedGroups.includes(pilot.groupChatId) ||
       new Set(texts).size !== texts.length ||
-      texts.some((text) => qa?.texts.includes(text) || text.startsWith('/')) ||
+      texts.some((text) => qa?.texts?.includes(text) || text.startsWith('/')) ||
       pilot.requests.some(
         (request) =>
           request.operation === 'read' &&
@@ -446,7 +453,9 @@ function parseLarkOffice(
     return {
       ...feishu,
       scope: {
-        ...feishu.scope,
+        workspaceId: feishu.scope.workspaceId,
+        appId: feishu.scope.appId,
+        tenantKey: feishu.scope.tenantKey,
         office: { memberId: pilot.memberId, groupChatId: pilot.groupChatId },
       },
       oidcTrustPolicy: workflowTrustPolicy(codexFeishuOfficeCapabilityId),

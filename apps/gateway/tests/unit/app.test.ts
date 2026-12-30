@@ -750,7 +750,8 @@ test('飞书新会话只向上游交付受信输入，拒绝错轮凭证、错�
     if (request.action === 'session') return { kind: 'session', generation: 1 };
     if (request.action === 'after-first')
       return { kind: 'session', generation: 2 };
-    if (request.generation !== next) return null;
+    if (request.action !== 'generate' || request.generation !== next)
+      return null;
     expect(request.fitsInput(supplements)).toBe(true);
     expect(request.fitsInput(['字'.repeat(400_000)])).toBe(false);
     return { kind: 'generate', supplements: supplements.slice(0, next++) };

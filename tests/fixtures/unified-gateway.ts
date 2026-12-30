@@ -13,6 +13,7 @@ import {
   syntheticRepository,
 } from './execution-matrix';
 import {
+  agent,
   analysis,
   answer,
   code,
@@ -21,6 +22,7 @@ import {
   office,
   qa,
   question,
+  referenceQuestion,
   smoke,
 } from './unified-execution';
 
@@ -82,18 +84,23 @@ function policy(row: ExpectedExecution) {
   };
 }
 
-// All five policies are enabled together. Only cryptographic verification and
+// All six policies are enabled together. Only cryptographic verification and
 // provider calls are replaced. The real Gateway still validates every claim,
 // application scope, persistent binding, claim expiry and result contract.
 export function runnerGateway(
   f: ExecutionFixture,
   executionId: string,
   unknownWrite = false,
+  supplement?: string,
 ) {
   const { runId, run, capability } = f.actions.runFor(executionId);
   const { row } = run;
+  const offeredTools: number[] = [];
+  const userMessages: number[] = [];
   const calls = {
     model: 0,
+    offeredTools,
+    userMessages,
     writes: 0,
     readbacks: 0,
     userChecks: 0,
@@ -162,7 +169,36 @@ export function runnerGateway(
     if (row !== code) calls.safe &&= body.store === false;
     if (row === qa || row === smoke || row === analysis)
       calls.safe &&= Array.isArray(body.tools) && body.tools.length === 0;
-    if (row === qa) calls.safe &&= body.input === question;
+    if (row === agent) {
+      const inputs: unknown[] = body.input;
+      const isUser = (item: unknown) =>
+        item !== null &&
+        typeof item === 'object' &&
+        'role' in item &&
+        item.role === 'user';
+      calls.userMessages.push(inputs.filter(isUser).length);
+      calls.offeredTools.push(body.tools.length);
+      calls.safe &&=
+        (body.tools.length === 0 ||
+          (body.tools.length === 2 &&
+            body.tools[0].name === 'mcp__office__read_skill' &&
+            body.tools[1].name === 'mcp__office__cli_help')) &&
+        body.input?.[0]?.content?.[0]?.text === referenceQuestion &&
+        !JSON.stringify(body).includes('Untrusted runner input') &&
+        body.parallel_tool_calls === false &&
+        body.reasoning?.effort === 'medium';
+    }
+    if (row === qa) {
+      const expected = supplement
+        ? [question, supplement].map((text) => ({
+            role: 'user',
+            content: [{ type: 'input_text', text }],
+          }))
+        : question;
+      calls.safe &&=
+        JSON.stringify(body.input) === JSON.stringify(expected) &&
+        body.reasoning?.effort === 'medium';
+    }
     if (row === smoke)
       calls.safe &&=
         typeof body.input === 'string' && body.input.includes('17 + 25');
@@ -212,7 +248,12 @@ export function runnerGateway(
       provider: oauth,
     },
     codexSmoke: { ...workflow(smoke), workspaceId: f.scope.workspaceId, proxy },
-    codexFeishu: { ...workflow(qa), scope: f.scope, proxy },
+    codexFeishu: {
+      ...workflow(qa),
+      scope: f.scope,
+      proxy,
+      supplementPilot: { memberId: f.actorId, groupChatId: f.chatId },
+    },
     codexFeishuOffice: {
       ...workflow(office),
       scope: {
@@ -259,33 +300,75 @@ export function runnerGateway(
     identity: ExpectedExecution = row,
   ) => post(`${base}/${path}`, body, identity.id);
   const bootstrap = (identity: ExpectedExecution = row) =>
-    request('bootstrap', { capability: capability() }, identity);
+    request(
+      'bootstrap',
+      {
+        capability: capability(),
+        ...((supplement || identity === agent) && { supplementVersion: 1 }),
+      },
+      identity,
+    );
   const proxyPath =
     row === analysis
       ? '/codex/analysis-proxy/v1/responses'
       : '/codex/proxy/v1/responses';
-  async function session() {
-    const response = await request('codex/session');
+  async function session(body = {}) {
+    const response = await request('codex/session', body);
     if (response.status !== 200) throw new Error('Model session rejected');
-    const { accessToken } = (await response.json()) as { accessToken: string };
-    if (!accessToken) throw new Error('Missing model session');
+    const payload: unknown = await response.json();
+    if (
+      !payload ||
+      typeof payload !== 'object' ||
+      !('accessToken' in payload) ||
+      typeof payload.accessToken !== 'string' ||
+      !payload.accessToken
+    )
+      throw new Error('Missing model session');
+    const { accessToken } = payload;
+    const tools: unknown[] =
+      'tools' in payload && Array.isArray(payload.tools) ? payload.tools : [];
+    const functions = tools.map((item) => {
+      if (
+        !item ||
+        typeof item !== 'object' ||
+        !('name' in item) ||
+        typeof item.name !== 'string'
+      )
+        throw new Error('Invalid tool declaration');
+      return { type: 'function', name: `mcp__office__${item.name}` };
+    });
     return {
-      model: () =>
+      model: (history: unknown[] = []) =>
         post(
           proxyPath,
-          row === office
-            ? { input: [] }
-            : row === analysis
-              ? { input: 'Synthetic analysis', max_output_tokens: 100 }
-              : {
-                  input: 'Untrusted runner input',
-                  model: 'untrusted',
-                  tools: [{ type: 'function' }],
-                },
+          row === agent
+            ? {
+                input: [
+                  { role: 'user', content: 'Untrusted runner input' },
+                  ...history,
+                ],
+                tools: [
+                  ...functions,
+                  { type: 'function', name: 'mcp__office__lark_cli' },
+                  { type: 'function', name: 'shell' },
+                ],
+              }
+            : row === office
+              ? { input: [] }
+              : row === analysis
+                ? { input: 'Synthetic analysis', max_output_tokens: 100 }
+                : {
+                    input: 'Untrusted runner input',
+                    model: 'untrusted',
+                    reasoning: { effort: 'high' },
+                    tools: [{ type: 'function' }],
+                  },
           accessToken,
         ),
       tool: () =>
         post('/codex/proxy/v1/lark-office/tool', officeCommand, accessToken),
+      reference: (call: unknown) =>
+        post('/codex/proxy/v1/feishu-agent/tool', call, accessToken),
       crossProxy: () =>
         post(
           row === analysis

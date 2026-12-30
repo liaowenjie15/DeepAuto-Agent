@@ -306,6 +306,11 @@ test('E05 pinned question runs preserve remote timeouts without cancelling or gu
       'DeepAuto Feishu Codex',
     ],
     [
+      'codex.feishu-agent.v1',
+      'deepauto-feishu-agent.yml',
+      'DeepAuto Feishu Agent',
+    ],
+    [
       'codex.feishu-office.v1',
       'deepauto-feishu-office.yml',
       'DeepAuto Feishu Office',
@@ -545,7 +550,7 @@ test('P2-PR R05/R06/R08 read the bound attempt and never cancel a rerun', async 
   }
 });
 
-test('P2-D06 all five adapters preserve provider status and conclusion mappings', async () => {
+test('P2-D06 all six adapters preserve provider status and conclusion mappings', async () => {
   for (const row of executionMatrix) {
     const pinned = row.callbackMinutes === 17;
     for (const [status, conclusion, expected] of [

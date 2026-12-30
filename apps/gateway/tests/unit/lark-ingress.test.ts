@@ -441,7 +441,7 @@ test('admits distinct exact Codex texts across a group thread and private chat',
     async (_prisma, input) => ({
       invocationId: input.authorized.sourceEventId,
       larkMessageId: input.anchor.messageId,
-      kind: input.codexFeishu ? 'CODEX_FEISHU_QA' : 'CHAT',
+      kind: 'CHAT',
       created: true,
     }),
   );
@@ -500,13 +500,18 @@ test('admits distinct exact Codex texts across a group thread and private chat',
       expect.anything(),
       expect.objectContaining({
         authorized: expect.objectContaining({ conversationKey }),
-        codexFeishu: {
+        responder: expect.objectContaining({
           idempotencyKey: `feishu:message:cli_test_app:tenant_test:${messageId}`,
-        },
+          memberId,
+          groupChatId: 'chat-allowed',
+        }),
       }),
     );
   }
-  expect(persist.mock.calls[3]?.[1].codexFeishu).toBeUndefined();
+  expect(persist.mock.calls[3]?.[1].responder).toBeUndefined();
+  expect(persist.mock.calls.every(([, input]) => !input.codexFeishu)).toBe(
+    true,
+  );
 });
 
 test('a persisted Codex route stops a redelivery from reaching legacy GitHub automation', async () => {
@@ -570,9 +575,7 @@ test('a persisted Codex route stops a redelivery from reaching legacy GitHub aut
     1,
     expect.anything(),
     expect.objectContaining({
-      codexFeishu: {
-        idempotencyKey: 'feishu:message:cli_test_app:tenant_test:om-pilot',
-      },
+      githubAutomation: 'reserve',
     }),
   );
   expect(persist).toHaveBeenNthCalledWith(
@@ -1178,11 +1181,11 @@ test('uses the idempotent acceptance receipt when a repeated message reuses its 
   );
 });
 
-test('F01 only a mentioned pilot member with exact authorized text enters group Codex admission', async () => {
+test('F01 配置问句时只标记试点群内明确提及且逐字命中的成员消息', async () => {
   const records: boolean[] = [];
   const text = 'Synthetic question';
   let actorId = 'pilot';
-  const build = (enabled: boolean) =>
+  const build = (enabled: boolean, restrict = true) =>
     createLarkIngress(
       {} as never,
       {
@@ -1193,7 +1196,11 @@ test('F01 only a mentioned pilot member with exact authorized text enters group 
         allowedGroupChatIds: ['chat-allowed'],
         client: {} as never,
         codexPilot: enabled
-          ? { memberId: 'pilot', groupChatId: 'chat-allowed', texts: [text] }
+          ? {
+              memberId: 'pilot',
+              groupChatId: 'chat-allowed',
+              texts: restrict ? [text] : undefined,
+            }
           : undefined,
       },
       {
@@ -1205,11 +1212,11 @@ test('F01 only a mentioned pilot member with exact authorized text enters group 
           memberRole: 'MEMBER',
         }),
         async createOrGetLarkMessage(_prisma, input) {
-          records.push(Boolean(input.codexFeishu));
+          records.push(Boolean(input.responder));
           return {
             invocationId: 'fixture',
             larkMessageId: input.anchor.messageId,
-            kind: input.codexFeishu ? 'CODEX_FEISHU_QA' : 'CHAT',
+            kind: 'CHAT',
             created: true,
           };
         },
@@ -1232,6 +1239,25 @@ test('F01 only a mentioned pilot member with exact authorized text enters group 
   actorId = 'other';
   await enabled.handle(feishuGroupMention('other-member', text));
   expect(records).toEqual([false, true, false, false]);
+  actorId = 'pilot';
+  const natural = build(true, false);
+  await natural.handle(
+    feishuGroupMention('open', '这个项目的队列重试为什么需要幂等？'),
+  );
+  expect(records.pop()).toBe(true);
+  for (const instruction of [
+    '请读取文档并分析接口',
+    '请帮我创建一个飞书多维表格',
+    '请读取 https://example.test/docx/synthetic',
+    '/cancel',
+    '分析仓库 看看当前代码',
+    '查一下我昨天的聊天记录',
+    '请联系 synthetic@example.test',
+    '如何排查这个问题？'.repeat(130),
+  ]) {
+    await natural.handle(feishuGroupMention('reserved', instruction));
+    expect(records.pop()).toBe(false);
+  }
 });
 
 test('P2-B03/B05 private exact text and reserved commands keep their original routes', async () => {
@@ -1272,12 +1298,12 @@ test('P2-B03/B05 private exact text and reserved commands keep their original ro
           : null,
       async createOrGetLarkMessage(_prisma, input) {
         const id = input.anchor.messageId;
-        if (input.codexFeishu) admitted.push(id);
+        if (input.responder) admitted.push(id);
         else nonCodex.push(id);
         return {
           invocationId: id,
           larkMessageId: id,
-          kind: input.codexFeishu ? 'CODEX_FEISHU_QA' : 'CHAT',
+          kind: 'CHAT',
           created: true,
         };
       },
@@ -1379,6 +1405,7 @@ test('P2-B04/B06: a server-selected admission cannot silently change kind or rep
         url: 'https://sample.feishu.cn/docx/synthetic2',
       }),
     },
+    { kind: 'qa' },
     { kind: 'qa', officePolicyHash: hash },
     { kind: 'qa', officePilot },
     { kind: 'other' },
@@ -1392,24 +1419,26 @@ test('P2-B04/B06: a server-selected admission cannot silently change kind or rep
     ).rejects.toThrow('INVALID_FEISHU_CODEX_ADMISSION');
   }
   expect(persist).not.toHaveBeenCalled();
-  for (const choice of [
-    { kind: 'office', officePilot, officePolicyHash: hash },
-    { kind: 'qa' },
-  ] as const) {
-    expect(
-      await admitFeishuCodex({} as never, { ...context, ...choice }, persist),
-    ).toEqual({ created: false, kind: 'CHAT', jobId: undefined });
-  }
+  expect(
+    await admitFeishuCodex(
+      offlineClient(),
+      {
+        ...context,
+        kind: 'office',
+        officePilot,
+        officePolicyHash: hash,
+      },
+      persist,
+    ),
+  ).toEqual({ created: false, kind: 'CHAT', jobId: undefined });
   expect(persist.mock.calls[0]?.[1].codexFeishu).toEqual({
     idempotencyKey: 'fixture',
     officePolicyHash: hash,
   });
-  expect(persist.mock.calls[1]?.[1].codexFeishu).toEqual({
-    idempotencyKey: 'fixture',
-  });
+  expect(persist).toHaveBeenCalledTimes(1);
 });
 
-test('P2-B07: losing leadership or failing to enqueue never falls through to legacy chat', async () => {
+test('P2-B07: losing leadership or failing to persist an eligible message never falls through to legacy chat', async () => {
   const persist = mock<LarkIngressDependencies['createOrGetLarkMessage']>(
     async () => {
       throw new Error('synthetic DB failure');
@@ -1452,10 +1481,10 @@ test('P2-B07: losing leadership or failing to enqueue never falls through to leg
     'FEISHU_CODEX_ADMISSION_FAILED',
   );
   expect(persist).toHaveBeenCalledTimes(1);
-  expect(persist.mock.calls[0]?.[1].codexFeishu).toBeDefined();
+  expect(persist.mock.calls[0]?.[1].responder).toBeDefined();
 
   persist.mockRejectedValueOnce(new LarkMessageAdmissionRejected());
   await ingress.handle(event);
   expect(persist).toHaveBeenCalledTimes(2);
-  expect(persist.mock.calls[1]?.[1].codexFeishu).toBeDefined();
+  expect(persist.mock.calls[1]?.[1].responder).toBeDefined();
 });
