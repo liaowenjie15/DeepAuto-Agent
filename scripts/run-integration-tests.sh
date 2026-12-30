@@ -10,4 +10,5 @@ bun scripts/assert-test-environment.ts
 bun run build
 bun run db:generate
 bun run --cwd packages/db migrate:deploy
-bun test tests/integration
+# 每个文件自行关闭测试连接，不能沿用上一个文件已释放的客户端。
+bun test --isolate tests/integration

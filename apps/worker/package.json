@@ -16,7 +16,7 @@
     "start": "bun dist/main.js",
     "lint": "biome check src tests package.json tsconfig.json tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test:unit": "bun test tests/unit"
+    "test:unit": "bun test --isolate tests/unit"
   },
   "dependencies": {
     "@ai-sdk/openai": "^4.0.109",
