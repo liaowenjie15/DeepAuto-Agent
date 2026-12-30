@@ -9,6 +9,7 @@ export const nativeRunner = '.github/scripts/feishu-native-runner.mjs';
 export const nativeModel = '.github/scripts/feishu-native-model.mjs';
 export const nativeCli = '.github/scripts/feishu-native-cli.mjs';
 export const nativeSend = '.github/scripts/feishu-native-send.mjs';
+const nativeSearch = '.github/scripts/feishu-native-search-acceptance.mjs';
 export const feishuTools = '.github/scripts/feishu-tools.mjs';
 const nativeWorkflow = '.github/workflows/deepauto-feishu-native.yml';
 
@@ -99,15 +100,27 @@ export function inspectNativeWorkflow(read: (path: string) => string) {
   const model = read(nativeModel);
   const cli = read(nativeCli);
   const sender = read(nativeSend);
+  const search = read(nativeSearch);
   const runtime = read(feishuRuntime);
   const tools = read(feishuTools);
-  const source = [workflow, runner, model, cli, sender, runtime, tools].join(
-    '\n',
-  );
+  const source = [
+    workflow,
+    runner,
+    model,
+    cli,
+    sender,
+    search,
+    runtime,
+    tools,
+  ].join('\n');
   const readGate = runner.indexOf(
     'if (!(await isReadCommand(executable, command.command)))',
   );
-  const identity = runner.indexOf('await claim(command.identity)');
+  const acceptance = runner.indexOf(
+    'const page = search ? search.page(command) : null;',
+  );
+  const rejected = runner.indexOf('if (page === 0) return unavailable();');
+  const identity = runner.search(/await claim\(\s*command\.identity,/);
   const executeRead = runner.indexOf('await read(command, auth)');
   const audit = runner.indexOf("await claim('read_finished'");
   const output = runner.indexOf(
@@ -141,6 +154,7 @@ export function inspectNativeWorkflow(read: (path: string) => string) {
           nativeModel,
           nativeCli,
           nativeSend,
+          nativeSearch,
           "'.agents/skills/lark-*'",
         ].join(' '),
     ) ||
@@ -194,7 +208,25 @@ export function inspectNativeWorkflow(read: (path: string) => string) {
       model,
     ) ||
     /read_skill|cli_help|lark_cli|lark_batch|serveOfficeMcp|mcp_servers/.test(
-      [model, runner, cli, sender].join('\n'),
+      [model, runner, cli, sender, search].join('\n'),
+    ) ||
+    !runner.includes(
+      'nativeSearchAcceptance(bootstrap.searchAcceptance, task)',
+    ) ||
+    !/await serveNativeBridge\([^;]+,\s*search,\s*\);/.test(runner) ||
+    !runner.includes(
+      'page === null ? undefined : { searchAcceptancePage: page }',
+    ) ||
+    /searchAcceptance|feishu-native-search-acceptance/.test(
+      [
+        model,
+        cli,
+        runtime,
+        runner.slice(
+          runner.indexOf('async function install('),
+          runner.indexOf('async function isolated('),
+        ),
+      ].join('\n'),
     ) ||
     !cli.includes('LARKSUITE_CLI_STRICT_MODE') ||
     !cli.includes('LARKSUITE_CLI_USER_ACCESS_TOKEN') ||
@@ -202,7 +234,9 @@ export function inspectNativeWorkflow(read: (path: string) => string) {
     !cli.includes('^Risk: read') ||
     !(
       readGate >= 0 &&
-      readGate < identity &&
+      readGate < acceptance &&
+      acceptance < rejected &&
+      rejected < identity &&
       identity < executeRead &&
       executeRead < audit &&
       audit < output

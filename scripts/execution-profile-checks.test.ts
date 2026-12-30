@@ -136,6 +136,20 @@ for (const row of executionMatrix) {
           to: '--dangerously-bypass-approvals-and-sandbox',
         },
         { file: runner, from: 'await isReadCommand', to: 'await allowAll' },
+        { file: runner, from: 'search.page(command)', to: '1' },
+        { file: runner, from: 'if (page === 0)', to: 'if (false)' },
+        { file: runner, from: '      search,\n    );', to: '    );' },
+        { file: runner, from: 'bootstrap.searchAcceptance', to: 'undefined' },
+        {
+          file: workflow,
+          from: 'feishu-native-search-acceptance.mjs',
+          to: 'missing.mjs',
+        },
+        {
+          file: runner,
+          from: "'feishu-native-model.mjs',",
+          to: "'feishu-native-search-acceptance.mjs',",
+        },
         { file: runner, from: "'read_finished'", to: "'untracked'" },
         { file: cli, from: '--ephemeral', to: '--keep-session' },
       );
