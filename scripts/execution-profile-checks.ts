@@ -105,6 +105,7 @@ function checksForAdapter(
       const runner = executable(read(nativeRunner));
       const setup = steps[1];
       if (
+        policy.sandbox !== 'docker' ||
         steps.length !== 3 ||
         job['runs-on'] !== 'ubuntu-24.04' ||
         !keys(env, ['EXECUTION_ID', variable]) ||

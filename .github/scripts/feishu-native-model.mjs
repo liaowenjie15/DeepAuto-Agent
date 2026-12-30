@@ -1,10 +1,52 @@
 import { spawn } from 'node:child_process';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { networkInterfaces } from 'node:os';
 import { codexConfig, readCodexFinal } from './feishu-codex-runtime.mjs';
 
-// 此进程只看临时工作区及本次作业的 Unix socket，不能取得 OIDC 或飞书身份。
-export async function runNativeModel(task, paths) {
-  const { home, work, codex, socket, bin } = paths;
+const socket = '/bridge/native.sock';
+const home = '/tmp/agent';
+const bin = '/opt/bin';
+
+// Docker 默认禁止嵌套创建命名空间。由作业容器实施隔离，缺少任一边界时禁止启动 Shell。
+async function requireModelContainer() {
+  const interfaces = Object.keys(networkInterfaces());
+  if (
+    process.platform !== 'linux' ||
+    process.getuid() !== 65534 ||
+    process.getgid() !== 65534 ||
+    interfaces.length !== 1 ||
+    interfaces[0] !== 'lo' ||
+    !(await stat(socket)).isSocket()
+  )
+    throw new Error();
+  const status = await readFile('/proc/self/status', 'utf8');
+  if (
+    !/^CapBnd:\s+0+$/m.test(status) ||
+    !/^NoNewPrivs:\s+1$/m.test(status) ||
+    !/^Seccomp:\s+2$/m.test(status)
+  )
+    throw new Error();
+  const mounts = new Map();
+  for (const line of (await readFile('/proc/self/mountinfo', 'utf8'))
+    .trim()
+    .split('\n')) {
+    const [, , , , path, flags] = line.split(' ');
+    mounts.set(path, {
+      flags: flags.split(','),
+      type: line.split(' - ')[1].split(' ')[0],
+    });
+  }
+  for (const path of ['/', bin, '/work/.agents/skills', '/bridge'])
+    if (!mounts.get(path)?.flags.includes('ro')) throw new Error();
+  for (const path of ['/work', '/tmp']) {
+    const mount = mounts.get(path);
+    if (mount?.type !== 'tmpfs' || !mount.flags.includes('rw'))
+      throw new Error();
+  }
+}
+
+async function runNativeModel(task) {
+  await requireModelContainer();
   await mkdir(home, { recursive: true, mode: 0o700 });
   const relay = Bun.serve({
     hostname: '127.0.0.1',
@@ -35,15 +77,13 @@ export async function runNativeModel(task, paths) {
     await writeFile(
       home + '/config.toml',
       [
+        'allow_login_shell = false',
         ...config,
         'set = {PATH = ' +
           JSON.stringify(bin + ':/usr/local/bin:/usr/bin:/bin') +
           ', HOME = ' +
           JSON.stringify(home) +
           ', LANG = "C.UTF-8", TZ = "Asia/Shanghai"}',
-        // 此开关只允许连接作业内桥接。容器使用 --network none，工作区和 HOME 都是 tmpfs。
-        '[sandbox_workspace_write]',
-        'network_access = true',
       ].join('\n'),
       { mode: 0o600 },
     );
@@ -62,18 +102,17 @@ export async function runNativeModel(task, paths) {
       }),
     ].join('\n');
     const child = spawn(
-      codex,
+      '/opt/bin/codex',
       [
         'exec',
         '--ephemeral',
-        '--sandbox',
-        'workspace-write',
+        '--dangerously-bypass-approvals-and-sandbox',
         '--skip-git-repo-check',
         '--json',
         '-',
       ],
       {
-        cwd: work,
+        cwd: '/work',
         env: {
           HOME: home,
           CODEX_HOME: home,
@@ -105,13 +144,7 @@ export async function runNativeModel(task, paths) {
 if (import.meta.main) {
   try {
     const task = JSON.parse(await Bun.stdin.text());
-    const answer = await runNativeModel(task, {
-      home: '/tmp/agent',
-      work: '/work',
-      bin: '/opt/bin',
-      codex: '/opt/bin/codex',
-      socket: '/bridge/native.sock',
-    });
+    const answer = await runNativeModel(task);
     process.stdout.write(answer);
   } catch {
     process.exitCode = 1;

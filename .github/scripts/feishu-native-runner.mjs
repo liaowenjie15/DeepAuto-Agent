@@ -30,7 +30,7 @@ const mount = (src, dst) => [
   `type=bind,src=${src},dst=${dst},readonly`,
 ];
 
-async function install(state, env) {
+async function install(state, env, deadline) {
   const bin = join(state, 'bin');
   const skills = join(state, 'skills');
   await mkdir(bin);
@@ -42,6 +42,12 @@ async function install(state, env) {
   await writeFile(join(state, 'package.json'), '{"private":true}', {
     mode: 0o600,
   });
+  // 冷启动需要下载平台二进制和镜像，仍受原执行的绝对截止时间约束。
+  const downloadTimeout = () => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error();
+    return Math.min(300_000, remaining);
+  };
   runQuiet(
     process.execPath,
     [
@@ -53,14 +59,14 @@ async function install(state, env) {
     ],
     state,
     env,
+    downloadTimeout(),
   );
-  await copyFile(
-    join(
-      state,
-      'node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex',
-    ),
-    join(bin, 'codex'),
+  const vendor = join(
+    state,
+    'node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl',
   );
+  await copyFile(join(vendor, 'bin/codex'), join(bin, 'codex'));
+  await copyFile(join(vendor, 'codex-path/rg'), join(bin, 'rg'));
   await installLark(state, env, state, larkVersion);
   await copyFile(join(state, 'lark-cli'), join(bin, 'lark-official'));
   for (const name of [
@@ -73,10 +79,11 @@ async function install(state, env) {
     join(bin, 'lark-cli'),
     '#!/bin/sh\nexec /usr/local/bin/bun --no-env-file /opt/bin/feishu-native-cli.mjs "$@"\n',
   );
-  for (const file of ['lark-cli', 'codex', 'lark-official'])
+  for (const file of ['lark-cli', 'codex', 'rg', 'lark-official'])
     await chmod(join(bin, file), 0o755);
+  await chmod(bin, 0o755);
   await chmod(skills, 0o755);
-  runQuiet('docker', ['pull', image], state, env);
+  runQuiet('docker', ['pull', image], state, env, downloadTimeout());
   return { bin, skills };
 }
 
@@ -280,7 +287,7 @@ async function main() {
       throw new Error();
     state = await mkdtemp(join(process.env.RUNNER_TEMP, 'deepauto-native-'));
     const env = { PATH: process.env.PATH, HOME: state, LANG: 'C.UTF-8' };
-    const { bin, skills } = await install(state, env);
+    const { bin, skills } = await install(state, env, task.deadline);
     const dir = join(state, 'bridge');
     await mkdir(dir, { mode: 0o755 });
     const bridge = await serveNativeBridge(

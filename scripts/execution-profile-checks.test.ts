@@ -85,7 +85,11 @@ for (const row of executionMatrix) {
           ? '.github/scripts/feishu-codex-runtime.mjs'
           : runner;
     const edits = [
-      { file: cli, from: row.sandbox, to: 'different-sandbox' },
+      {
+        file: native ? runner : cli,
+        from: row.sandbox,
+        to: 'different-sandbox',
+      },
       { file: runner, from: row.audience, to: 'wrong-audience' },
       {
         file: runner,
@@ -106,6 +110,31 @@ for (const row of executionMatrix) {
         },
         { file: runner, from: row.callback, to: 'codex-feishu-result.v1' },
         { file: runner, from: '--read-only', to: '--privileged' },
+        { file: runner, from: '65534:65534', to: '0:0' },
+        { file: runner, from: 'no-new-privileges', to: 'unconfined' },
+        { file: runner, from: "'ALL'", to: "'NET_RAW'" },
+        { file: runner, from: ',readonly`', to: '`' },
+        { file: runner, from: "'/work:rw", to: "'/data:rw" },
+        { file: runner, from: "'/bridge'", to: "'/another'" },
+        { file: cli, from: 'await requireModelContainer();', to: '' },
+        { file: cli, from: "interfaces[0] !== 'lo'", to: 'false' },
+        { file: cli, from: '/proc/self/mountinfo', to: '/tmp/mountinfo' },
+        { file: cli, from: '/proc/self/status', to: '/tmp/status' },
+        {
+          file: cli,
+          from: 'allow_login_shell = false',
+          to: 'allow_login_shell = true',
+        },
+        {
+          file: cli,
+          from: '--dangerously-bypass-approvals-and-sandbox',
+          to: '--dangerously-bypass-hook-trust',
+        },
+        {
+          file: runner,
+          from: '--no-env-file',
+          to: '--dangerously-bypass-approvals-and-sandbox',
+        },
         { file: runner, from: 'await isReadCommand', to: 'await allowAll' },
         { file: runner, from: "'read_finished'", to: "'untracked'" },
         { file: cli, from: '--ephemeral', to: '--keep-session' },

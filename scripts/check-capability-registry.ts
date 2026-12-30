@@ -15,7 +15,7 @@ import {
 } from '../packages/contracts/src/codex-feishu-office';
 import { executionProfiles } from '../packages/contracts/src/execution-profile';
 import { checkExecutionWorkflow } from './execution-profile-checks';
-import { feishuRuntime, nativeModel } from './workflow-boundary';
+import { feishuRuntime } from './workflow-boundary';
 
 const root = process.cwd();
 const errors: string[] = [];
@@ -68,32 +68,30 @@ for (const profile of executionProfiles) {
       `${capability.id}: workflow is missing the registered CLI and Skills adapter`,
     );
   }
+  // 原生飞书的 Docker 及其内部唯一的 CLI 启动点由 checkExecutionWorkflow 一起检查。
   if (
-    capability.id === codexFeishuNativeCapabilityId
-      ? !/'exec',\s*'--ephemeral',\s*'--sandbox',\s*'workspace-write'/.test(
-          readFileSync(join(root, nativeModel), 'utf8'),
-        )
-      : capability.id === 'repository.analyze.v1'
-        ? !analysisAdapter.includes(
-            "'exec', '--ephemeral', '--sandbox', 'read-only'",
-          ) ||
-          !workflow.includes('repository-analysis-runner.mjs') ||
-          !readFileSync(
-            join(root, '.github/scripts/repository-analysis-runner.mjs'),
-            'utf8',
-          ).includes("'--network', 'none', '--read-only'")
-        : capability.id === 'codex.smoke.v1' ||
-            capability.id === 'codex.feishu-qa.v1' ||
-            office ||
-            agent
-          ? !/'exec',\s*'--ephemeral',\s*'--sandbox',\s*'read-only'/.test(
-              office || agent
-                ? readFileSync(join(root, feishuRuntime), 'utf8')
-                : workflow,
-            )
-          : !workflow.includes(
-              `codex exec --ephemeral --sandbox ${capability.sandbox}`,
-            )
+    capability.id !== codexFeishuNativeCapabilityId &&
+    (capability.id === 'repository.analyze.v1'
+      ? !analysisAdapter.includes(
+          "'exec', '--ephemeral', '--sandbox', 'read-only'",
+        ) ||
+        !workflow.includes('repository-analysis-runner.mjs') ||
+        !readFileSync(
+          join(root, '.github/scripts/repository-analysis-runner.mjs'),
+          'utf8',
+        ).includes("'--network', 'none', '--read-only'")
+      : capability.id === 'codex.smoke.v1' ||
+          capability.id === 'codex.feishu-qa.v1' ||
+          office ||
+          agent
+        ? !/'exec',\s*'--ephemeral',\s*'--sandbox',\s*'read-only'/.test(
+            office || agent
+              ? readFileSync(join(root, feishuRuntime), 'utf8')
+              : workflow,
+          )
+        : !workflow.includes(
+            `codex exec --ephemeral --sandbox ${capability.sandbox}`,
+          ))
   ) {
     errors.push(`${capability.id}: workflow sandbox does not match registry`);
   }

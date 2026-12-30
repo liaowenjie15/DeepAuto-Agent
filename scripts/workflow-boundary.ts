@@ -113,6 +113,10 @@ export function inspectNativeWorkflow(read: (path: string) => string) {
   const output = runner.indexOf(
     'return Response.json({ ok: result.ok, text: result.text })',
   );
+  // 仅模型容器内这一处固定启动参数可将隔离交给 Docker，其他脚本和工作流仍禁止使用。
+  const launch = model.indexOf('const child = spawn(');
+  const guard = model.indexOf('await requireModelContainer();');
+  const modelArgs = model.slice(launch).replace(/\s+/g, ' ');
   const errors: string[] = [];
   for (const { message, pattern } of FORBIDDEN_PATTERNS)
     if (pattern.test(source)) errors.push(message);
@@ -141,27 +145,46 @@ export function inspectNativeWorkflow(read: (path: string) => string) {
         ].join(' '),
     ) ||
     !workflow.includes('run: bun --no-env-file ' + nativeRunner) ||
-    /upload-artifact|actions\/cache|GITHUB_STEP_SUMMARY|--output-last-message|--add-dir|--dangerously-bypass-|--privileged|\.\.\.process\.env|\$\{\{\s*inputs\.bootstrap_capability/.test(
+    /upload-artifact|actions\/cache|GITHUB_STEP_SUMMARY|--output-last-message|--add-dir|--privileged|--cap-add|--device|--net(?:work)?=|--pid\b|--ipc|--userns|--volumes-from|docker\.sock|unconfined|\.\.\.process\.env|\$\{\{\s*inputs\.bootstrap_capability/.test(
       source,
     )
   )
     errors.push('native workflow scope');
   if (
-    !/['"]--network['"],\s*['"]none['"]/.test(runner) ||
+    !/spawn\(\s*'docker',\s*\[\s*'run',\s*'--rm',\s*'--pull=never'/.test(
+      runner,
+    ) ||
+    !/'--network',\s*'none',\s*'--tmpfs',\s*'\/work:rw,nosuid,nodev,size=128m,mode=1777'/.test(
+      runner,
+    ) ||
+    runner.match(/'--network'/g)?.length !== 1 ||
     !runner.includes("'--read-only'") ||
-    !runner.includes("'--log-driver'") ||
-    !runner.includes("'no-new-privileges'") ||
-    !runner.includes("'--cap-drop'") ||
-    !runner.includes("'--tmpfs'") ||
+    !/'--log-driver',\s*'none'/.test(runner) ||
+    !/'--user',\s*'65534:65534',\s*'--cap-drop',\s*'ALL',\s*'--security-opt',\s*'no-new-privileges'/.test(
+      runner,
+    ) ||
+    !runner.includes("'/tmp:rw,nosuid,nodev,size=128m,mode=1777'") ||
+    !/type=bind,src=\$\{src\},dst=\$\{dst\},readonly`/.test(runner) ||
+    !runner.includes("...mount(bin, '/opt/bin')") ||
+    !runner.includes("...mount(skills, '/work/.agents/skills')") ||
+    !runner.includes("...mount(dir, '/bridge')") ||
+    !runner.includes("['/opt/bin/feishu-native-model.mjs']") ||
     !runner.includes('oven/bun@sha256:') ||
     !runner.includes('await assembleSkills(') ||
     !runner.includes('await installLark(') ||
     !tools.includes("hash.digest('hex') !== larkArchiveHash") ||
     !runner.includes("'@openai/codex@0.163.0'") ||
     !runner.includes("'--ignore-scripts'") ||
-    !/'exec',\s*'--ephemeral',\s*'--sandbox',\s*'workspace-write'/.test(
-      model,
+    source.match(/--dangerously-bypass-/g)?.length !== 1 ||
+    guard < 0 ||
+    guard >= launch ||
+    !modelArgs.startsWith(
+      "const child = spawn( '/opt/bin/codex', [ 'exec', '--ephemeral', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check', '--json', '-', ],",
     ) ||
+    !model.includes("interfaces[0] !== 'lo'") ||
+    !model.includes("'/proc/self/mountinfo'") ||
+    !model.includes("'/proc/self/status'") ||
+    !model.includes("'allow_login_shell = false'") ||
     !runtime.includes("'shell_tool = true'") ||
     !runtime.includes("'unified_exec = true'") ||
     !runtime.includes("'shell_tool = false'") ||

@@ -101,10 +101,10 @@ export const executionMatrix = [
     minutes: 90,
     callbackMinutes: 97,
     callback: 'codex-feishu-native-result.v1',
-    sandbox: 'workspace-write',
+    sandbox: 'docker',
     write: 'runner-feishu-receipt',
     policyHash:
-      '3d4a7833816f890bd43eb122f4cfcc8dc0faf8fda95f5c53c5390d127db37ad1',
+      '787485835730b7d3642b236cc34cbf770c88ebd06b0c35b269afa4ed7e4e44b0',
   },
 ] as const;
 
