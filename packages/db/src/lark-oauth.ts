@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
+  isOfficeReadGrant,
   larkOAuthTokenTimeoutMs,
   officeReadScopes,
   officeReadSource,
@@ -138,6 +139,7 @@ export async function issueLarkGrant(
   const allowed = input.officeRead ? officeScopes : legacyScopes;
   if (
     scopes.some((scope) => !allowed.has(scope)) ||
+    (input.officeRead && !isOfficeReadGrant(scopes)) ||
     (input.resumeMessageId && !input.officeRead)
   )
     throw new Error('Lark OAuth scope is not registered');
@@ -184,11 +186,12 @@ export async function consumeLarkOAuthState(
     select: { id: true },
   });
   if (!member) return null;
+  if (stored.officeRead && !isOfficeReadGrant(stored.scopes)) return null;
   return {
     ...scope,
     actorId: stored.actorId,
     expectedOpenId: stored.expectedOpenId,
-    scopes: stored.scopes,
+    scopes: [...new Set(stored.scopes)],
     sequence: stored.sequence,
     officeRead: stored.officeRead,
     resumeMessageId: stored.resumeMessageId,
@@ -208,6 +211,7 @@ export async function saveLarkUserConnection(
   },
 ): Promise<boolean> {
   const { state, tokens, openId, cipher } = input;
+  if (state.officeRead && !isOfficeReadGrant(state.scopes)) return false;
   const allowed = state.officeRead ? officeScopes : legacyScopes;
   const actual = [
     ...new Set(
@@ -224,9 +228,7 @@ export async function saveLarkUserConnection(
     !tokens.refreshToken ||
     !tokens.accessToken ||
     (state.officeRead
-      ? !officeReadScopes.some(
-          (s) => s !== 'offline_access' && actual.includes(s),
-        )
+      ? !isOfficeReadGrant(actual)
       : state.scopes.some((scope) => !actual.includes(scope)))
   )
     return false;
@@ -295,7 +297,7 @@ export async function saveLarkUserConnection(
       refreshUncertainAt: null,
       scopes: actual,
       nativeReadVerified:
-        state.officeRead && tokens.scopes.every((s) => actual.includes(s)),
+        state.officeRead && isOfficeReadGrant(tokens.scopes, actual),
       grantSequence: state.sequence,
     };
     await tx.larkUserConnection.upsert({
@@ -326,6 +328,11 @@ export async function saveLarkUserConnection(
           officeRead: state.officeRead,
           resumed: Boolean(state.resumeMessageId),
           scopeCount: actual.length,
+          ...(state.officeRead && {
+            requestedCount: new Set(grant.scopes).size,
+            returnedCount: new Set(tokens.scopes).size,
+            nativeReadVerified: data.nativeReadVerified,
+          }),
         },
       },
     });
@@ -360,6 +367,65 @@ export async function getRetainedLarkOAuthScopes(
 
 export function larkRefreshInProgress(since: Date) {
   return since.getTime() + larkOAuthTokenTimeoutMs > Date.now();
+}
+
+function officeConnectionState(
+  connection: {
+    scopes: string[];
+    nativeReadVerified: boolean;
+    refreshUncertainAt: Date | null;
+    refreshExpiresAt: Date;
+  } | null,
+) {
+  if (!connection) return 'missing';
+  if (connection.refreshUncertainAt)
+    return larkRefreshInProgress(connection.refreshUncertainAt)
+      ? 'refreshing'
+      : 'uncertain';
+  if (connection.refreshExpiresAt <= new Date()) return 'expired';
+  return connection.nativeReadVerified && isOfficeReadGrant(connection.scopes)
+    ? 'ready'
+    : 'unverified';
+}
+
+// 状态查询只读当前事实。历史连接只保留交集，只有本次回调才知道是否额外返回了权限。
+export async function officeAuthorizationStatus(
+  db: Prisma.TransactionClient,
+  owner: LarkConnectionOwner,
+  callback?: { sequence: bigint; excess: boolean },
+) {
+  const { workspaceId, appId, tenantKey } = owner;
+  const policy = await db.larkOfficePolicy.findUnique({
+    where: { workspaceId_appId_tenantKey: { workspaceId, appId, tenantKey } },
+    select: { enabled: true, nativeEnabled: true },
+  });
+  const connection = await db.larkUserConnection.findFirst({
+    where: {
+      ...larkConnectionKey(owner),
+      openId: owner.expectedOpenId,
+      officeRead: true,
+      member: { is: { active: true, larkOpenId: owner.expectedOpenId } },
+    },
+    select: {
+      grantSequence: true,
+      scopes: true,
+      nativeReadVerified: true,
+      refreshExpiresAt: true,
+      refreshUncertainAt: true,
+    },
+  });
+  const state = officeConnectionState(connection);
+  return {
+    enabled: policy?.enabled === true,
+    nativeEnabled: policy?.nativeEnabled === true,
+    state:
+      state === 'unverified' &&
+      callback?.excess &&
+      callback.sequence === connection?.grantSequence
+        ? 'excess'
+        : state,
+    scopes: connection?.scopes ?? [],
+  } as const;
 }
 
 // 换证领取在网络请求前已提交。竞争者只等同一版授权的领取标记清除，不能持锁等待、
@@ -405,7 +471,10 @@ export async function getLarkUserAccessToken(
     requiredScopes: readonly string[];
     officeGrant?: bigint;
     cipher: LarkTokenCipher;
-    refresh: (refreshToken: string) => Promise<LarkStoredTokens>;
+    refresh: (
+      refreshToken: string,
+      officeScopes: readonly string[] | null,
+    ) => Promise<LarkStoredTokens>;
   },
 ): Promise<string | null> {
   const key = {
@@ -467,6 +536,11 @@ export async function getLarkUserAccessToken(
   }
   if (connection.refreshExpiresAt.getTime() <= Date.now()) return null;
 
+  // 操作所需的最低权限只用于准入。整个连接续期以上一轮保留范围为上限，策略新增项不能补给旧授权。
+  const requested = key.officeRead
+    ? [...new Set(connection.scopes.filter((s) => officeScopes.has(s)))]
+    : null;
+  if (requested !== null && !isOfficeReadGrant(requested)) return null;
   // 先持久化领取再调用飞书。即使外部已轮换而本地进程退出或提交失败，也不能重复消费旧刷新令牌。
   const claimedAt = new Date();
   const { count } = await prisma.larkUserConnection.updateMany({
@@ -485,6 +559,7 @@ export async function getLarkUserAccessToken(
   try {
     tokens = await input.refresh(
       input.cipher.decrypt(connection.refreshTokenEncrypted, context),
+      requested,
     );
   } catch {
     // 结果未确认时保留领取标记，只有本人重新授权才能恢复。
@@ -498,29 +573,52 @@ export async function getLarkUserAccessToken(
     tokens.refreshExpiresAt <= new Date()
   )
     return null;
-  const scopes = connection.scopes.filter((scope) =>
+  const scopes = (requested ?? connection.scopes).filter((scope) =>
     tokens.scopes.includes(scope),
   );
-  const saved = await prisma.larkUserConnection.updateMany({
-    where: {
-      ...binding,
-      refreshUncertainAt: claimedAt,
-      scopes: { equals: connection.scopes },
-    },
-    data: {
-      accessTokenEncrypted: input.cipher.encrypt(tokens.accessToken, context),
-      refreshTokenEncrypted: input.cipher.encrypt(tokens.refreshToken, context),
-      accessExpiresAt: tokens.accessExpiresAt,
-      refreshExpiresAt: tokens.refreshExpiresAt,
-      scopes,
-      nativeReadVerified:
-        connection.nativeReadVerified &&
-        tokens.scopes.every((s) => scopes.includes(s)),
-      refreshUncertainAt: null,
-    },
+  const withinGrant =
+    requested !== null && isOfficeReadGrant(tokens.scopes, requested);
+  const saved = await prisma.$transaction(async (tx) => {
+    const [rotated] = await tx.larkUserConnection.updateManyAndReturn({
+      where: {
+        ...binding,
+        refreshUncertainAt: claimedAt,
+        scopes: { equals: connection.scopes },
+      },
+      data: {
+        accessTokenEncrypted: input.cipher.encrypt(tokens.accessToken, context),
+        refreshTokenEncrypted: input.cipher.encrypt(
+          tokens.refreshToken,
+          context,
+        ),
+        accessExpiresAt: tokens.accessExpiresAt,
+        refreshExpiresAt: tokens.refreshExpiresAt,
+        scopes,
+        // 续期只能撤下资格，绝不把刷新期间因本人身份不符而失效的标记写回为真。
+        ...(!withinGrant && { nativeReadVerified: false }),
+        refreshUncertainAt: null,
+      },
+      select: { nativeReadVerified: true },
+    });
+    if (rotated && requested !== null) {
+      await tx.auditEvent.create({
+        data: {
+          workspaceId: key.workspaceId,
+          actorId: key.actorId,
+          action: 'lark.oauth_refreshed',
+          metadata: {
+            officeRead: true,
+            requestedCount: requested.length,
+            returnedCount: new Set(tokens.scopes).size,
+            scopeCount: scopes.length,
+            nativeReadVerified: rotated.nativeReadVerified,
+          },
+        },
+      });
+    }
+    return Boolean(rotated);
   });
-  return saved.count === 1 &&
-    input.requiredScopes.every((scope) => scopes.includes(scope))
+  return saved && input.requiredScopes.every((scope) => scopes.includes(scope))
     ? tokens.accessToken
     : null;
 }

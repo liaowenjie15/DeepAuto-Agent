@@ -77,6 +77,69 @@ export const officeReadScopes = [
   ...Object.values(officeScopeGroups).flat(),
 ] as const;
 export type OfficeReadScope = (typeof officeReadScopes)[number];
+const officeScopeSet = new Set<string>(officeReadScopes);
+
+// 只读资格要求完整的实授集合合规。仅检查交集会漏掉同一应用历史授权中的写权限。
+export function isOfficeReadGrant(
+  scopes: readonly string[],
+  requested: readonly string[] = officeReadScopes,
+) {
+  return (
+    scopes.includes('offline_access') &&
+    scopes.some((s) => s !== 'offline_access') &&
+    scopes.every((s) => officeScopeSet.has(s) && requested.includes(s))
+  );
+}
+
+export function officeAuthorizationText(status: {
+  enabled: boolean;
+  nativeEnabled: boolean;
+  state:
+    | 'missing'
+    | 'refreshing'
+    | 'uncertain'
+    | 'expired'
+    | 'unverified'
+    | 'excess'
+    | 'ready';
+  scopes: readonly string[];
+}) {
+  const { enabled, nativeEnabled, state, scopes } = status;
+  const policy = `工作区办公检索${enabled ? '已开启' : '未开启'}，云端执行${nativeEnabled ? '已开启' : '未开启'}。`;
+  const guidance = {
+    missing: enabled
+      ? '你尚未授权办公检索，可私聊发送「授权飞书」。'
+      : '你尚未授权办公检索，请联系管理员开启服务后再授权。',
+    refreshing: '正在确认授权刷新结果，请稍后查看状态。',
+    uncertain: '上次刷新结果未确认，请私聊发送「重新授权飞书」建立新连接。',
+    expired: '办公连接已过期，请私聊发送「重新授权飞书」。',
+    unverified:
+      '办公连接尚未通过云端只读验证。请使用更新后的授权流程，私聊发送「重新授权飞书」。',
+    excess:
+      '办公连接已保存。实际权限超出本次申请范围，云端私人查询未启用。请联系管理员核对权限范围，无需重复点击授权。',
+    ready:
+      '本人只读授权已就绪。' +
+      (enabled && nativeEnabled
+        ? '后续新请求可以按需查询。'
+        : '云端私人查询需同时开启办公检索和云端执行。'),
+  };
+  const summary = policy + guidance[state];
+  if (state !== 'ready' && state !== 'unverified' && state !== 'excess')
+    return summary;
+  const coverage = Object.entries(officeScopeGroups).map(([domain, group]) => {
+    const n = group.filter((s) => scopes.includes(s)).length;
+    return `${domain}　${n}/${group.length}`;
+  });
+  return [
+    summary,
+    '办公连接保留的只读权限如下，具体资料仍以飞书当前权限为准。',
+    ...coverage,
+    `文档检索权限${scopes.includes('search:docs:read') ? '已获得' : '未获得'}。`,
+    ...(state === 'ready'
+      ? ['可发送「补充飞书授权」或「解除飞书授权」。']
+      : []),
+  ].join('\n');
+}
 
 export type OfficeSource = keyof typeof officeScopeGroups;
 export const officeReadSource = 'OFFICE_READ';

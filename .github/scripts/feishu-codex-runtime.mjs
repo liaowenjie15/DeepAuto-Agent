@@ -18,12 +18,17 @@ export function createGatewayPost(audience) {
     endpoint,
     payload,
     stream = false,
+    signal,
   ) {
+    const deadline = (ms) =>
+      signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(ms)])
+        : AbortSignal.timeout(ms);
     const oidcUrl = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
     oidcUrl.searchParams.set('audience', audience);
     const oidc = await fetch(oidcUrl, {
       redirect: 'error',
-      signal: AbortSignal.timeout(10_000),
+      signal: deadline(10_000),
       headers: {
         authorization: `Bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}`,
       },
@@ -37,7 +42,7 @@ export function createGatewayPost(audience) {
       {
         method: 'POST',
         redirect: 'error',
-        signal: AbortSignal.timeout(stream ? 125_000 : 30_000),
+        signal: deadline(stream ? 125_000 : 30_000),
         headers: {
           authorization: `Bearer ${value}`,
           'content-type': 'application/json',
@@ -45,6 +50,14 @@ export function createGatewayPost(audience) {
         body: payload === undefined ? undefined : JSON.stringify(payload),
       },
     );
+    if (
+      response.status === 409 &&
+      endpoint === 'native/claim' &&
+      payload.action === 'delivery'
+    ) {
+      const body = await response.json();
+      if (body?.status === 'card_pending') return { status: 'card_pending' };
+    }
     if (!response.ok) throw new Error();
     return stream ? response : response.json();
   };

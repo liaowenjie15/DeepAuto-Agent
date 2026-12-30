@@ -9,12 +9,14 @@ import {
   codexFeishuSupplementTextSchema,
   codexSmokeRepositoryId,
   createAdmittedSnapshot,
+  isOfficeReadGrant,
   officeBudget,
   officeSafeText,
 } from '@deepauto/contracts';
 import type { Prisma, PrismaClient } from './generated/prisma/client';
 import { enqueueInvocationJob, invocationJobData } from './invocation-service';
 import type { ClaimedLarkMessage } from './lark-message';
+import { larkRefreshInProgress } from './lark-oauth';
 import { isSafeAnalysisQuestion } from './lark-repository-analysis';
 import {
   githubAutomationGroupContext,
@@ -115,13 +117,20 @@ export async function recordNativeAdmission(
         openId: scope.senderOpenId,
         officeRead: true,
         nativeReadVerified: true,
+        refreshExpiresAt: { gt: new Date() },
       },
-      select: { grantSequence: true },
+      select: { grantSequence: true, scopes: true, refreshUncertainAt: true },
     }));
   await tx.larkNativeRun.create({
     data: {
       messageId: scope.messageId,
-      grant: connection ? connection.grantSequence : null,
+      grant:
+        connection &&
+        isOfficeReadGrant(connection.scopes) &&
+        (!connection.refreshUncertainAt ||
+          larkRefreshInProgress(connection.refreshUncertainAt))
+          ? connection.grantSequence
+          : null,
       privateOnly: scope.chatType === 'p2p',
       deadlineAt: new Date(Date.now() + budget.minutes * 60_000),
       stepsLeft: budget.steps,

@@ -192,6 +192,14 @@ export function executionWorkflowScope(
   scope?: BootstrapScope,
   phase: 'bootstrap' | 'bound' = 'bootstrap',
 ): Prisma.ExecutionWhereInput {
+  return workflowScope(scope, phase);
+}
+
+function workflowScope(
+  scope: BootstrapScope | undefined,
+  phase: 'bootstrap' | 'bound',
+  stopMode?: 'control' | 'stopped',
+): Prisma.ExecutionWhereInput {
   // An independent startExecution may also back a short-lived artifact
   // transfer. Only the verified analysis route supplies the repository scope.
   if (scope === 'repository.analyze.v1')
@@ -286,6 +294,12 @@ export function executionWorkflowScope(
   if ('feishu' in scope) {
     const office = scope.feishu.office;
     const native = scope.feishu.native;
+    const noCancellation = { cancellationRequest: { is: null } };
+    const cancelling: Prisma.ExecutionWhereInput = {
+      cancellationRequest: {
+        is: { status: { in: ['REQUESTED', 'DISPATCHED'] } },
+      },
+    };
     const policy = native
       ? nativePolicy
       : scope.feishu.agent
@@ -301,7 +315,11 @@ export function executionWorkflowScope(
     return {
       capabilityId,
       ...policy,
-      cancellationRequest: { is: null },
+      ...(native && phase === 'bound' && stopMode
+        ? stopMode === 'control'
+          ? { OR: [noCancellation, cancelling] }
+          : cancelling
+        : noCancellation),
       attempt: {
         job: {
           capabilityId,
@@ -385,4 +403,13 @@ export function runWorkflowScope(
           : undefined,
     'bound',
   );
+}
+
+// 只给原生停止信号和停止回执使用。普通领取、模型代理、业务回调仍要求从未登记取消。
+export function nativeControlScope(
+  run: ExecutionRunIdentity,
+  mode: 'control' | 'stopped',
+): Prisma.ExecutionWhereInput {
+  if (!run.feishu?.native) throw new Error('NATIVE_CONTROL_SCOPE_DENIED');
+  return workflowScope({ feishu: run.feishu }, 'bound', mode);
 }

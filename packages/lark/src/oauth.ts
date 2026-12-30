@@ -1,4 +1,7 @@
-import { larkOAuthTokenTimeoutMs } from '@deepauto/contracts';
+import {
+  isOfficeReadGrant,
+  larkOAuthTokenTimeoutMs,
+} from '@deepauto/contracts';
 import { z } from 'zod';
 
 const tokenResponseSchema = z.object({
@@ -37,7 +40,11 @@ export function createLarkOAuthProvider(configuration: {
 
   async function tokenRequest(
     input: Record<string, string>,
+    officeScopes: readonly string[] | null,
   ): Promise<LarkOAuthTokens> {
+    // 仅写入和评论用途沿用原协议。办公连接每次签发都要限制范围，刷新不会继承上次收窄。
+    if (officeScopes !== null && !isOfficeReadGrant(officeScopes))
+      throw new Error('Invalid office OAuth scope');
     let response: Response;
     try {
       response = await request(
@@ -48,6 +55,9 @@ export function createLarkOAuthProvider(configuration: {
           headers: { 'content-type': 'application/json; charset=utf-8' },
           body: JSON.stringify({
             ...input,
+            ...(officeScopes !== null && {
+              scope: [...new Set(officeScopes)].join(' '),
+            }),
             client_id: configuration.appId,
             client_secret: configuration.appSecret,
           }),
@@ -75,7 +85,7 @@ export function createLarkOAuthProvider(configuration: {
       refreshExpiresAt: new Date(
         now + parsed.data.refresh_token_expires_in * 1_000,
       ),
-      scopes: parsed.data.scope.split(/\s+/).filter(Boolean),
+      scopes: [...new Set(parsed.data.scope.split(/\s+/).filter(Boolean))],
     };
   }
 
@@ -91,18 +101,30 @@ export function createLarkOAuthProvider(configuration: {
       url.searchParams.set('scope', [...new Set(scopes)].join(' '));
       return url.toString();
     },
-    exchangeCode(code: string): Promise<LarkOAuthTokens> {
-      return tokenRequest({
-        grant_type: 'authorization_code',
-        code,
-        redirect_uri: configuration.redirectUri,
-      });
+    exchangeCode(
+      code: string,
+      officeScopes: readonly string[] | null,
+    ): Promise<LarkOAuthTokens> {
+      return tokenRequest(
+        {
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: configuration.redirectUri,
+        },
+        officeScopes,
+      );
     },
-    refresh(refreshToken: string): Promise<LarkOAuthTokens> {
-      return tokenRequest({
-        grant_type: 'refresh_token',
-        refresh_token: refreshToken,
-      });
+    refresh(
+      refreshToken: string,
+      officeScopes: readonly string[] | null,
+    ): Promise<LarkOAuthTokens> {
+      return tokenRequest(
+        {
+          grant_type: 'refresh_token',
+          refresh_token: refreshToken,
+        },
+        officeScopes,
+      );
     },
     async getIdentity(accessToken: string, signal?: AbortSignal) {
       let response: Response;

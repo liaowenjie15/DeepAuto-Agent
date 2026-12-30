@@ -98,6 +98,38 @@ export function readRequest(args, task) {
   return null;
 }
 
+// 空配置配合外部令牌时，CLI 1.0.98 无法自行解析“我”。只在一次性用户进程内填入网关核实的原始创建者。
+export function userReadArguments(args, openId) {
+  if (args[0] !== 'drive' || args[1] !== '+search') return args;
+  let self = -1;
+  let explicit = false;
+  // 只转换独立的选项。查询词、页游标也可能恰好是选项名，不能把身份写入这些值。
+  for (let i = 2; i < args.length; i++) {
+    const arg = args[i];
+    if (/^--created-by-me(?:=|$)/.test(arg)) {
+      if (self !== -1 || !/^--created-by-me(?:=(?:true|1|t))?$/i.test(arg))
+        return null;
+      self = i;
+      continue;
+    }
+    if (/^--original-creator-ids(?:=|$)/.test(arg)) explicit = true;
+    if (
+      arg.startsWith('--') &&
+      !arg.includes('=') &&
+      !/^--(?:only-comment|only-title|mine|dry-run|json)$/.test(arg)
+    )
+      i++;
+  }
+  if (self === -1) return args;
+  if (
+    explicit ||
+    typeof openId !== 'string' ||
+    !/^ou_[A-Za-z0-9_-]+$/.test(openId)
+  )
+    return null;
+  return args.with(self, `--original-creator-ids=${openId}`);
+}
+
 export async function invokeLark(executable, argv, identity, auth, stdin) {
   const dir = await mkdtemp(join(tmpdir(), 'lark-'));
   try {
@@ -208,14 +240,17 @@ if (
   try {
     if (process.argv[2] === '--isolated-read') {
       const { request, auth } = JSON.parse(await Bun.stdin.text());
+      const args =
+        request.identity === 'user'
+          ? userReadArguments(request.args, auth.openId)
+          : request.args;
       process.stdout.write(
         JSON.stringify(
-          await invokeLark(
-            '/opt/lark-cli',
-            request.args,
-            request.identity,
-            auth,
-          ),
+          args
+            ? await invokeLark('/opt/lark-cli', args, request.identity, auth)
+            : fail(
+                'The original creator filter could not be verified. Do not broaden the search.',
+              ),
         ),
       );
     } else await shell(process.argv.slice(2));

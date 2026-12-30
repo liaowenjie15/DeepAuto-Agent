@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   chmod,
@@ -88,7 +88,17 @@ async function install(state, env, deadline) {
 }
 
 // Docker 参数永远不含原问题、答案或身份。一次性 CLI 与无外网模型容器不共享进程、目录和环境。
-async function isolated(state, env, options, entry, body, timeout) {
+async function isolated(
+  state,
+  env,
+  options,
+  entry,
+  body,
+  timeout,
+  signal,
+  unconfirmed,
+) {
+  signal.throwIfAborted();
   if (timeout <= 0) throw new Error();
   const name = `deepauto-native-${randomUUID()}`;
   const child = spawn(
@@ -129,6 +139,7 @@ async function isolated(state, env, options, entry, body, timeout) {
     child.once('close', resolve);
   });
   const abort = () => child.kill('SIGKILL');
+  signal.addEventListener('abort', abort, { once: true });
   const timer = setTimeout(abort, timeout);
   child.stdin.on('error', abort);
   child.stdin.end(JSON.stringify(body));
@@ -143,12 +154,71 @@ async function isolated(state, env, options, entry, body, timeout) {
       }
       chunks.push(chunk);
     }
-    if ((await completion) !== 0 || bytes > 1024 * 1024) throw new Error();
+    if ((await completion) !== 0 || child.killed || bytes > 1024 * 1024)
+      throw new Error();
     return Buffer.concat(chunks).toString('utf8');
   } finally {
     clearTimeout(timer);
-    if (child.killed) runQuiet('docker', ['rm', '-f', name], state, env, 15000);
+    signal.removeEventListener('abort', abort);
+    const code = await completion;
+    if (child.killed || code !== 0) {
+      // 仅结束客户端不足以证明容器停止。异常中断必须取得本次容器的移除回执。
+      const docker = (args) =>
+        spawnSync('docker', args, {
+          env,
+          cwd: state,
+          timeout: 15000,
+          killSignal: 'SIGKILL',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          encoding: 'utf8',
+        });
+      const removed = docker(['rm', '-f', name]);
+      if (removed.status !== 0 || removed.stdout.trim() !== name) {
+        // 模型收到拒绝可能自行退出并被 --rm 清理。仅在收到容器退出码时按原名复核。
+        const exited = !child.killed && code !== null && code < 125;
+        const current =
+          exited && docker(['ps', '-aq', '--filter', `name=^/${name}$`]);
+        if (!current || current.status !== 0 || current.stdout.trim())
+          unconfirmed();
+      }
+    }
   }
+}
+
+// 关闭时先阻止新启动，再等待模型和所有独立读取都完成清理。未确认不能提交取消证明。
+export function nativeContainers(state, env) {
+  const controller = new AbortController();
+  const active = new Set();
+  let confirmed = true;
+  return {
+    signal: controller.signal,
+    abort: () => controller.abort(),
+    async run(options, entry, body, timeout) {
+      const work = isolated(
+        state,
+        env,
+        options,
+        entry,
+        body,
+        timeout,
+        controller.signal,
+        () => {
+          confirmed = false;
+        },
+      );
+      active.add(work);
+      try {
+        return await work;
+      } finally {
+        active.delete(work);
+      }
+    },
+    async close() {
+      controller.abort();
+      await Promise.allSettled([...active]);
+      return confirmed;
+    },
+  };
 }
 
 export async function serveNativeBridge(
@@ -191,7 +261,7 @@ export async function serveNativeBridge(
         if (command.identity === 'user' && !auth.authorized)
           return Response.json({
             ok: false,
-            text: 'Requester read authorization unavailable. Ask the requester to privately send 授权飞书. Do not retry as bot.',
+            text: 'Requester read access is unavailable for this task. Ask the requester to privately send 飞书授权状态 for guidance. Do not retry as bot.',
           });
         const started = performance.now();
         let outcome = 'UNKNOWN';
@@ -227,11 +297,63 @@ export async function serveNativeBridge(
   return bridge;
 }
 
-export async function runNativeTask(task, claim, generate, deliver) {
-  let claimed = false;
+async function checkControl(claim) {
   try {
-    const text = (await generate()).trim();
+    const { status } = await claim('control');
+    if (status === 'continue' || status === 'stop') return status;
+  } catch {
+    // 无法证明原运行仍有效时，停止新增操作，也不能确认取消。
+    return 'unknown';
+  }
+  return 'unknown';
+}
+
+export async function runNativeTask(
+  task,
+  claim,
+  generate,
+  deliver,
+  containers,
+) {
+  let claimed = false;
+  let stopped = false;
+  let control = 'continue';
+  const done = new AbortController();
+  // 控制请求只发给本次执行。即使 Shell 长时间没有输出也能独立停止，查询失败时禁止继续工作。
+  async function watch() {
+    while (!done.signal.aborted) {
+      try {
+        await delay(5000, undefined, { signal: done.signal });
+      } catch (error) {
+        if (done.signal.aborted) return;
+        throw error;
+      }
+      if (Date.now() >= task.deadline) return;
+      control = await checkControl(claim);
+      if (control !== 'continue') {
+        containers.abort();
+        return;
+      }
+    }
+  }
+  try {
+    control = await checkControl(claim);
+    if (control !== 'continue') {
+      stopped = await containers.close();
+      throw new Error();
+    }
+    let text;
+    const monitor = watch();
+    try {
+      text = (await generate()).trim();
+    } finally {
+      done.abort();
+      await monitor;
+      stopped = await containers.close();
+    }
     if (
+      control !== 'continue' ||
+      !stopped ||
       !text ||
       text.length > 3500 ||
       /-----BEGIN .*PRIVATE KEY|\bBearer\s+\S+|\b(?:sk-|ghp_|github_pat_)[\w-]{12,}/i.test(
@@ -239,16 +361,25 @@ export async function runNativeTask(task, claim, generate, deliver) {
       )
     )
       throw new Error();
-    // 等待本轮唯一的初始卡投递收尾，不创建第二张卡，也不重试交付领取。
-    while ((await claim('context')).cardPending) {
+    // 仅在卡片占用且服务端明确证明未取得交付权时等待。网络异常、普通冲突都不能重发。
+    while (Date.now() < task.deadline) {
+      if (!(await claim('context')).cardPending && Date.now() < task.deadline) {
+        const delivery = await claim('delivery');
+        if (delivery.status !== 'card_pending') {
+          claimed = true;
+          return await deliver(delivery, text);
+        }
+      }
       if (Date.now() + 1000 >= task.deadline) return { status: 'TIMED_OUT' };
       await delay(1000);
     }
-    if (Date.now() >= task.deadline) return { status: 'TIMED_OUT' };
-    const delivery = await claim('delivery');
-    claimed = true;
-    return await deliver(delivery, text);
+    return { status: 'TIMED_OUT' };
   } catch {
+    // 模型代理或发送领取可能比下一次控制查询更早看到取消。普通冲突本身不证明发生过取消。
+    if (!claimed && stopped) {
+      if (control === 'continue') control = await checkControl(claim);
+      if (control === 'stop') return { status: 'CANCELLED', stopped: true };
+    }
     return {
       status: claimed
         ? 'UNKNOWN'
@@ -272,14 +403,22 @@ async function main() {
     !/^[A-Za-z0-9_-]{1,128}$/.test(attemptId ?? '')
   )
     throw new Error();
-  const claim = (action, receipt) =>
-    post(gateway, executionId, 'native/claim', {
-      attemptId,
-      action,
-      ...receipt,
-    });
+  const claim = (action, receipt, signal) =>
+    post(
+      gateway,
+      executionId,
+      'native/claim',
+      {
+        attemptId,
+        action,
+        ...receipt,
+      },
+      false,
+      action === 'control' ? AbortSignal.timeout(10000) : signal,
+    );
   let state;
   let result;
+  let containers;
   try {
     const task = await claim('context');
     task.deadline = Math.min(task.deadline, started + 88 * 60_000);
@@ -290,10 +429,11 @@ async function main() {
     const { bin, skills } = await install(state, env, task.deadline);
     const dir = join(state, 'bridge');
     await mkdir(dir, { mode: 0o755 });
+    containers = nativeContainers(state, env);
     const bridge = await serveNativeBridge(
       join(dir, 'native.sock'),
       task,
-      claim,
+      (action, receipt) => claim(action, receipt, containers.signal),
       (request) =>
         post(
           gateway,
@@ -301,13 +441,12 @@ async function main() {
           'native/responses',
           { attemptId, request },
           true,
+          containers.signal,
         ),
       join(bin, 'lark-official'),
       async (request, auth) =>
         JSON.parse(
-          await isolated(
-            state,
-            env,
+          await containers.run(
             [
               ...mount(join(bin, 'lark-official'), '/opt/lark-cli'),
               ...mount(join(bin, 'feishu-native-cli.mjs'), '/opt/read.mjs'),
@@ -323,9 +462,7 @@ async function main() {
         task,
         claim,
         () =>
-          isolated(
-            state,
-            env,
+          containers.run(
             [
               '--network',
               'none',
@@ -341,12 +478,17 @@ async function main() {
           ),
         (delivery, text) =>
           sendNativeReply(join(state, 'lark-cli'), executionId, delivery, text),
+        containers,
       );
     } finally {
       bridge.stop(true);
     }
   } catch {
-    result ??= { status: 'FAILED' };
+    // 启动前也可能收到取消，此时还没有创建任何模型或读取容器。
+    result ??=
+      !containers && (await checkControl(claim)) === 'stop'
+        ? { status: 'CANCELLED', stopped: true }
+        : { status: 'FAILED' };
   } finally {
     if (state) await rm(state, { recursive: true, force: true });
   }
@@ -355,7 +497,10 @@ async function main() {
     attemptId,
     result,
   });
-  if (callback.status !== 'accepted' || result.status !== 'COMPLETED')
+  if (
+    callback.status !== 'accepted' ||
+    !['COMPLETED', 'CANCELLED'].includes(result.status)
+  )
     throw new Error();
 }
 

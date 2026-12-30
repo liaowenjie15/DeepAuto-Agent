@@ -100,6 +100,7 @@ enum LarkCodexCardStage {
   COMPLETED
   FAILED
   TIMED_OUT
+  CANCELLED
 }
 
 enum LarkToolOperationState {

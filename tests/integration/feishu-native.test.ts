@@ -2,15 +2,19 @@ import { afterAll, expect, test } from 'bun:test';
 import { createLarkIngress } from '../../apps/gateway/src/lark-ingress';
 import { processLarkResponder } from '../../apps/worker/src/lark-responder';
 import {
+  claimLarkCodexCard,
   claimNextLarkMessage,
   claimNextLarkTaskControl,
   consumeLarkOAuthState,
   createLarkOAuthState,
+  finishLarkCodexCard,
+  listPendingLarkCodexCards,
   markStaleLarkCodexCardsUnknown,
   markStaleLarkDeliveriesUnknown,
   markStaleLarkMessagesUnknown,
   officeManagement,
   processLarkTaskControl,
+  recordExternalExecutionTerminalStatus,
   requestJobCancellation,
   requeueFailedJob,
   saveLarkUserConnection,
@@ -88,10 +92,11 @@ async function running(f: ExecutionFixture, existing?: string) {
   if (!executionId || !attemptId) throw new Error('Missing native dispatch');
   const gateway = runnerGateway(f, executionId);
   expect((await gateway.bootstrap(agent)).status).toBe(404);
+  // 首卡在 Runner 领取前发出，便于单独竞争后续的进度更新权。
+  await f.poll();
   expect((await gateway.bootstrap()).status).toBe(200);
   expect((await gateway.bootstrap()).status).toBe(404);
   expect((await gateway.request('codex/session')).status).toBe(404);
-  await f.poll();
   const claim = (action: string) =>
     gateway.request('native/claim', { attemptId, action });
   const receipt = {
@@ -492,6 +497,7 @@ isolated('P3 仅本人只读连接可用，授权变化阻止后续读取与投�
   const { claim } = await running(f);
   expect(await (await claim('user')).json()).toMatchObject({
     authorized: true,
+    openId: f.senderOpenId,
   });
   await f.prisma.larkUserConnection.updateMany({
     where: { ...f.scope, actorId: f.actorId },
@@ -508,6 +514,47 @@ isolated('P3 包含额外写权限的连接禁止发放，缺权提示只交付�
     target: { userId: f.senderOpenId },
   });
 });
+isolated(
+  'P3 使用私人来源后本人或租户不符，停止当前读取、后续模型与交付',
+  async (f) => {
+    for (const field of ['openId', 'tenantKey'] as const) {
+      await enable(f);
+      const { claim, gateway, attemptId } = await running(f);
+      expect(await (await claim('user')).json()).toMatchObject({
+        authorized: true,
+      });
+      gateway.identity[field] = 'ou_other';
+      expect(await (await claim('user')).json()).toEqual({ authorized: false });
+      expect((await claim('delivery')).status).toBe(409);
+      expect(
+        (
+          await gateway.request('native/responses', {
+            attemptId,
+            request: {
+              model: 'synthetic-model',
+              stream: true,
+              input: [
+                {
+                  type: 'message',
+                  role: 'user',
+                  content: [{ type: 'input_text', text: '合成' }],
+                },
+              ],
+              tools: [
+                {
+                  type: 'function',
+                  name: 'exec_command',
+                  parameters: { type: 'object' },
+                },
+              ],
+            },
+          })
+        ).status,
+      ).toBe(409);
+      expect(gateway.calls.model).toBe(0);
+    }
+  },
+);
 isolated(
   'P3 本人只读授权可刷新，续期时实授范围扩大则停止当前任务',
   async (f) => {
@@ -721,6 +768,299 @@ isolated('P3 取消先于发送阻止所有后续动作', async (f) => {
   for (const action of ['context', 'bot', 'user', 'delivery'])
     expect((await claim(action)).status).toBe(409);
 });
+
+isolated(
+  'P3 停止信号无附加能力，须凭本轮未交付停止回执一次结算并释放',
+  async (f) => {
+    const { claim, jobId, state, gateway, attemptId, executionId, receipt } =
+      await running(f);
+    const stopped = {
+      ...receipt,
+      result: { status: 'CANCELLED', stopped: true },
+    };
+    const budget = () =>
+      f.prisma.larkNativeRun.findFirstOrThrow({
+        where: { message: { invocation: { job: { id: jobId } } } },
+        select: { stepsLeft: true, inputLeft: true, outputLeft: true },
+      });
+    const before = await budget();
+    expect(await (await claim('control')).json()).toEqual({
+      status: 'continue',
+    });
+    expect((await gateway.request('callback', stopped)).status).toBe(409);
+    expect(
+      (
+        await gateway.request('native/claim', {
+          action: 'control',
+          attemptId,
+          model: 'other',
+        })
+      ).status,
+    ).toBe(400);
+    expect(await control(f, (await state()).messageId)).toBe('requested');
+    expect(await (await claim('control')).json()).toEqual({ status: 'stop' });
+    expect(await budget()).toEqual(before);
+    expect(
+      (
+        await gateway.request('callback', {
+          ...receipt,
+          result: { status: 'CANCELLED' },
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await gateway.request('callback', {
+          ...stopped,
+          attemptId: 'another_attempt',
+        })
+      ).status,
+    ).toBe(409);
+    for (const status of ['FAILED', 'UNKNOWN', 'TIMED_OUT'])
+      expect(
+        (await gateway.request('callback', { ...receipt, result: { status } }))
+          .status,
+      ).toBe(409);
+    expect((await gateway.request('callback', receipt)).status).toBe(409);
+    for (const action of ['context', 'bot', 'user', 'delivery'])
+      expect((await claim(action)).status).toBe(409);
+    const replies = await Promise.all([
+      gateway.request('callback', stopped),
+      gateway.request('callback', stopped),
+    ]);
+    expect(replies.map((r) => r.status).sort()).toEqual([202, 409]);
+    expect((await claim('control')).status).toBe(409);
+    expect((await gateway.request('callback', stopped)).status).toBe(409);
+    const saved = await f.stored(jobId);
+    expect(saved.status).toBe('CANCELLED');
+    expect(saved.attempts).toHaveLength(1);
+    expect(saved.attempts[0]?.status).toBe('CANCELLED');
+    expect(saved.attempts[0]?.execution?.status).toBe('CANCELLED');
+    expect(saved.attempts[0]?.execution?.callbackClaim?.usedAt).toBeInstanceOf(
+      Date,
+    );
+    expect(
+      (
+        await f.prisma.executionCancellationRequest.findUniqueOrThrow({
+          where: { executionId },
+        })
+      ).status,
+    ).toBe('COMPLETED');
+    expect(
+      await f.prisma.outboxEvent.count({
+        where: { jobId, kind: 'EXECUTION_CONVERSATION_RELEASE' },
+      }),
+    ).toBe(1);
+    await f.poll();
+    await f.poll();
+    expect(await state()).toMatchObject({
+      finalReply: 'SKIPPED',
+      codexCardStage: 'CANCELLED',
+    });
+    expect(f.receipts.cards).toHaveLength(1);
+    expect(f.replies).toHaveLength(0);
+    expect(f.actions.adapter(native.id).calls.cancelRun).toBe(0);
+  },
+);
+
+isolated(
+  'P3 控制与取消回执复核工作流、原轮次、成员与回调有效期，普通失败按对账结算',
+  async (f) => {
+    const { claim, state, gateway, jobId, executionId, receipt } =
+      await running(f);
+    const stopped = {
+      ...receipt,
+      result: { status: 'CANCELLED', stopped: true },
+    };
+    expect(await control(f, (await state()).messageId)).toBe('requested');
+    async function denied() {
+      expect((await claim('control')).status).toBe(409);
+      expect((await gateway.request('callback', stopped)).status).toBe(409);
+      expect((await f.stored(jobId)).status).toBe('RUNNING');
+    }
+    const sha = gateway.commit.sha;
+    gateway.commit.workflow_sha = gateway.commit.sha = 'c'.repeat(40);
+    await denied();
+    gateway.commit.workflow_sha = gateway.commit.sha = sha;
+    const attempt = (number: number) =>
+      f.prisma.execution.update({
+        where: { id: executionId },
+        data: { externalRunAttempt: number },
+      });
+    await attempt(2);
+    await denied();
+    await attempt(1);
+    const active = (value: boolean) =>
+      f.prisma.workspaceMember.update({
+        where: { id: f.actorId },
+        data: { active: value },
+      });
+    await active(false);
+    await denied();
+    await active(true);
+    await f.prisma.executionCallbackClaim.update({
+      where: { executionId },
+      data: { expiresAt: new Date(Date.now() - 1) },
+    });
+    await denied();
+    expect(
+      await recordExternalExecutionTerminalStatus(f.prisma, {
+        executionId,
+        status: 'FAILED',
+        reason: 'Synthetic failure',
+      }),
+    ).toBe(true);
+    await f.poll();
+    expect(await state()).toMatchObject({
+      finalReply: 'SKIPPED',
+      codexCardStage: 'FAILED',
+    });
+    expect((await f.stored(jobId)).status).toBe('FAILED');
+  },
+);
+
+isolated(
+  'P3 领取先于首卡时直接显示运行中，过时的排队快照不能发卡',
+  async (f) => {
+    const jobId = await f.submit(native);
+    const { executionId } = await f.dispatch(jobId);
+    if (!executionId) throw new Error('缺少原执行');
+    const [queued] = await listPendingLarkCodexCards(f.prisma, f.scope);
+    if (!queued) throw new Error('缺少首卡');
+    expect((await runnerGateway(f, executionId).bootstrap()).status).toBe(200);
+    expect(await claimLarkCodexCard(f.prisma, f.scope, queued)).toBeNull();
+    await f.poll();
+    await f.poll();
+    expect(
+      await f.prisma.larkMessage.findUniqueOrThrow({
+        where: { id: queued.id },
+        select: { codexCardStage: true, codexCardDelivery: true },
+      }),
+    ).toEqual({ codexCardStage: 'RUNNING', codexCardDelivery: 'SENT' });
+    expect(f.receipts.cards).toHaveLength(1);
+    expect(f.receipts.updates).toHaveLength(0);
+  },
+);
+
+isolated(
+  'P3 原卡更新和正文领取竞争，只有明确未领取时等待，迟到进度不得覆盖完成',
+  async (f) => {
+    const { claim, gateway, receipt, state } = await running(f);
+    expect((await state()).codexCardStage).toBe('QUEUED');
+    const [candidate] = await listPendingLarkCodexCards(f.prisma, f.scope);
+    if (!candidate?.codexCardMessageId) throw new Error('缺少原卡');
+    const claimedAt = await claimLarkCodexCard(f.prisma, f.scope, candidate);
+    if (!claimedAt) throw new Error('未领取原卡');
+    expect(await (await claim('context')).json()).toMatchObject({
+      cardPending: true,
+    });
+    const busy = await claim('delivery');
+    expect(busy.status).toBe(409);
+    expect(await busy.json()).toEqual({ status: 'card_pending' });
+    expect((await state()).finalReply).toBe('PENDING');
+    const update = () =>
+      finishLarkCodexCard(f.prisma, f.scope, {
+        id: candidate.id,
+        claimedAt,
+        stage: 'RUNNING',
+        messageId: candidate.codexCardMessageId ?? undefined,
+      });
+    await update();
+    expect(await (await claim('delivery')).json()).toMatchObject({
+      cardId: candidate.codexCardMessageId,
+    });
+    expect(await claimLarkCodexCard(f.prisma, f.scope, candidate)).toBeNull();
+    expect((await gateway.request('callback', receipt)).status).toBe(202);
+    await update();
+    await f.poll();
+    expect(await state()).toMatchObject({
+      finalReply: 'SENT',
+      codexCardStage: 'COMPLETED',
+    });
+    expect(f.receipts.cards).toHaveLength(1);
+    expect(f.receipts.updates).toHaveLength(0);
+  },
+);
+
+isolated(
+  'P3 已领取的进度独占原卡，失败、超时和取消优先，发送方不占用进度回执',
+  async (f) => {
+    for (const status of ['FAILED', 'TIMED_OUT', 'CANCELLED'] as const) {
+      const { state, gateway, receipt } = await running(f);
+      const [candidate] = await listPendingLarkCodexCards(f.prisma, f.scope);
+      if (!candidate?.codexCardMessageId) throw new Error('缺少进度卡');
+      const claimedAt = await claimLarkCodexCard(f.prisma, f.scope, candidate);
+      if (!claimedAt) throw new Error('未领取进度');
+      if (status === 'CANCELLED')
+        expect(await control(f, (await state()).messageId)).toBe('requested');
+      const result =
+        status === 'CANCELLED' ? { status, stopped: true } : { status };
+      expect(
+        (await gateway.request('callback', { ...receipt, result })).status,
+      ).toBe(202);
+      await finishLarkCodexCard(f.prisma, f.scope, {
+        id: candidate.id,
+        claimedAt,
+        stage: 'RUNNING',
+        messageId: candidate.codexCardMessageId,
+      });
+      await f.poll();
+      expect(await state()).toMatchObject({
+        finalReply: 'SKIPPED',
+        codexCardStage: status,
+      });
+      expect(await claimLarkCodexCard(f.prisma, f.scope, candidate)).toBeNull();
+    }
+    expect(f.receipts.cards).toHaveLength(3);
+    expect(f.receipts.updates).toHaveLength(3);
+    expect(f.replies).toHaveLength(0);
+  },
+);
+
+isolated('P3 取消或交付先于进度领取时，Worker 不再更新原卡', async (f) => {
+  for (const cancel of [true, false]) {
+    const { state, claim } = await running(f);
+    const [candidate] = await listPendingLarkCodexCards(f.prisma, f.scope);
+    if (!candidate) throw new Error('缺少进度');
+    if (cancel)
+      expect(await control(f, (await state()).messageId)).toBe('requested');
+    else expect((await claim('delivery')).status).toBe(200);
+    expect(await claimLarkCodexCard(f.prisma, f.scope, candidate)).toBeNull();
+    expect(await listPendingLarkCodexCards(f.prisma, f.scope)).toHaveLength(0);
+  }
+});
+isolated('P3 原卡更新送达不明时不再补卡，正文仍只交付一次', async (f) => {
+  const { claim, state, gateway, receipt } = await running(f);
+  const [candidate] = await listPendingLarkCodexCards(f.prisma, f.scope);
+  if (!candidate?.codexCardMessageId) throw new Error('缺少原卡');
+  const claimedAt = await claimLarkCodexCard(f.prisma, f.scope, candidate);
+  if (!claimedAt) throw new Error('未取得进度更新权');
+  await finishLarkCodexCard(f.prisma, f.scope, {
+    id: candidate.id,
+    claimedAt,
+    stage: 'RUNNING',
+  });
+  await f.poll();
+  expect(await (await claim('delivery')).json()).toMatchObject({
+    cardId: null,
+  });
+  expect((await claim('delivery')).status).toBe(409);
+  expect((await gateway.request('callback', receipt)).status).toBe(409);
+  expect(
+    (
+      await gateway.request('callback', {
+        ...receipt,
+        result: { ...receipt.result, card: 'UNAVAILABLE' },
+      })
+    ).status,
+  ).toBe(202);
+  await f.poll();
+  expect((await state()).finalReply).toBe('SENT');
+  expect(f.receipts.cards).toHaveLength(1);
+  expect(f.receipts.updates).toHaveLength(0);
+  expect(f.replies).toHaveLength(0);
+});
+
 isolated('P3 已领取后回调丢失，过期只对账不重发', async (f) => {
   await enable(f);
   const { claim, state, executionId } = await running(f);
