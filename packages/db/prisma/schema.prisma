@@ -249,10 +249,25 @@ model LarkOfficePolicy {
   appId       String
   tenantKey   String
   enabled     Boolean @default(false)
+  nativeEnabled Boolean @default(false)
   budget      Json?
   workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 
   @@id([workspaceId, appId, tenantKey])
+}
+
+// 原生任务的准入、授权版本与单调收紧的交付范围。正文投递仍只使用原消息的 finalReply。
+model LarkNativeRun {
+  messageId    String @id
+  message      LarkMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  workflowSha  String?
+  grant        BigInt?
+  privateOnly  Boolean @default(false)
+  userRead     Boolean @default(false)
+  deadlineAt   DateTime
+  stepsLeft    Int
+  inputLeft    Int
+  outputLeft   Int
 }
 
 // 仅保存调度与额度事实。正文发送和业务终态仍由 LarkMessage 唯一决定。
@@ -462,6 +477,8 @@ model LarkUserConnection {
   refreshExpiresAt       DateTime
   refreshUncertainAt     DateTime?
   grantSequence          BigInt @default(0)
+  // 旧连接只记录了申请范围与实授范围的交集，不能据此证明没有额外写权限。
+  nativeReadVerified     Boolean @default(false)
   officeRead             Boolean @default(false)
   scopes                 String[]
   createdAt              DateTime        @default(now())
@@ -629,6 +646,7 @@ model LarkMessage {
   finalReplyAt       DateTime?
   finalReplyMessageId String?
   officeRun           LarkOfficeRun?
+  nativeRun           LarkNativeRun?
   officeReplyTo       String?
   officeQueuedAt      DateTime?
   officeGrant         BigInt?

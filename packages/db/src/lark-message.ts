@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
+  codexFeishuNativeCapabilityId,
+  codexFeishuNativeTextSchema,
   codexFeishuOfficeCapabilityId,
   codexFeishuPilotTextSchema,
   codexFeishuQuestionIds,
@@ -26,7 +28,11 @@ import { reserveLarkFeedback } from './lark-feedback';
 import { bindOfficeControl } from './lark-office-control';
 import { recordOfficeAdmissionStops } from './lark-office-notice';
 import { isSafeAnalysisQuestion } from './lark-repository-analysis';
-import { isLarkResponderText, larkResponderBinding } from './lark-responder';
+import {
+  isLarkResponderText,
+  larkResponderBinding,
+  recordNativeAdmission,
+} from './lark-responder';
 import { parseLarkTaskControlCommand } from './lark-task-control-command';
 import {
   admitLarkChatSupplement,
@@ -65,6 +71,7 @@ export function isLarkRepositoryAnalysisInstruction(
 
 const codexCapabilityIds = [
   ...codexFeishuQuestionIds,
+  codexFeishuNativeCapabilityId,
   codexFeishuOfficeCapabilityId,
 ];
 const codexJobWhere = { capabilityId: { in: codexCapabilityIds } };
@@ -100,6 +107,7 @@ export async function listPendingLarkCodexCards(
         { codexCardDelivery: 'PENDING' },
         {
           codexCardDelivery: 'SENT',
+          nativeRun: { is: null },
           codexCardStage: 'QUEUED',
           invocation: {
             ...where.invocation,
@@ -147,6 +155,7 @@ export async function listPendingLarkCodexCards(
       messageId: true,
       senderOpenId: true,
       codexCardStage: true,
+      finalReply: true,
       codexCardMessageId: true,
       codexCardDelivery: true,
       invocation: {
@@ -154,6 +163,7 @@ export async function listPendingLarkCodexCards(
           actorId: true,
           job: {
             select: {
+              capabilityId: true,
               status: true,
               attempts: {
                 orderBy: { number: 'desc' },
@@ -232,6 +242,8 @@ export async function markStaleLarkCodexCardsUnknown(
       ...larkCodexMessageWhere(scope),
       codexCardDelivery: 'CLAIMED',
       codexCardClaimedAt: { lt: before },
+      // Runner 已同时领取正文与更新权时，两者只能由同一份回执或原执行对账结算。
+      OR: [{ nativeRun: { is: null } }, { finalReply: { not: 'CLAIMED' } }],
     },
     data: { codexCardDelivery: 'UNKNOWN' },
   });
@@ -428,6 +440,7 @@ export async function createOrGetLarkMessage(
     githubAutomationGroup?: boolean;
     codexFeishu?: { idempotencyKey: string; officePolicyHash: string };
     responder?: {
+      native?: true;
       memberId: string;
       groupChatId: string;
       idempotencyKey: string;
@@ -484,7 +497,7 @@ export async function createOrGetLarkMessage(
       analysisCommand ||
       attachmentCommand ||
       attachmentReferences.length ||
-      input.mentions?.length ||
+      (!responder.native && input.mentions?.length) ||
       input.githubAutomation ||
       authorized.anchor !== 'message' ||
       authorized.actorId !== responder.memberId ||
@@ -493,7 +506,9 @@ export async function createOrGetLarkMessage(
       responder.idempotencyKey !== `feishu:message:${eventId}` ||
       authorized.conversationKey !==
         `feishu:${anchor.appId}:${anchor.tenantKey}:${anchor.chatId}:${thread}` ||
-      !isLarkResponderText(authorized.instruction)
+      !(responder.native
+        ? codexFeishuNativeTextSchema.safeParse(authorized.instruction).success
+        : isLarkResponderText(authorized.instruction))
     )
       throw new LarkMessageAdmissionRejected('INVALID_RESPONDER_ADMISSION');
     if (!responder.canAccept()) throw new Error('LARK_INGRESS_LEASE_LOST');
@@ -597,6 +612,7 @@ export async function createOrGetLarkMessage(
             ...(responder && {
               responderBinding: larkResponderBinding({
                 ...input.authorized,
+                responder: responder.native ? 'native' : true,
                 anchor: input.anchor,
                 senderOpenId: input.senderOpenId,
                 chatType: input.chatType,
@@ -736,6 +752,21 @@ export async function createOrGetLarkMessage(
         },
       );
     }
+    const bindNative = async (
+      tx: Prisma.TransactionClient,
+      messageId: string,
+    ) => {
+      if (!responder?.native) return;
+      await recordNativeAdmission(tx, {
+        workspaceId: input.authorized.workspaceId,
+        appId: input.anchor.appId,
+        tenantKey: input.anchor.tenantKey,
+        actorId: input.authorized.actorId,
+        senderOpenId: input.senderOpenId,
+        chatType: input.chatType,
+        messageId,
+      });
+    };
     const reply = input.chatReply;
     const pilot = reply?.codexPilot;
     const pilotScope =
@@ -855,6 +886,7 @@ export async function createOrGetLarkMessage(
                     : input.authorized.instruction,
               },
             });
+          if (!supplement) await bindNative(tx, ids.larkMessageId);
           if (!reply.canAccept()) throw new Error('LARK_INGRESS_LEASE_LOST');
           return {
             ...ids,
@@ -868,6 +900,9 @@ export async function createOrGetLarkMessage(
     const invocation = responder
       ? await prisma.$transaction(async (tx) => {
           const created = await tx.invocation.create(query);
+          if (!created.larkMessage)
+            throw new Error('Missing responder message');
+          await bindNative(tx, created.larkMessage.id);
           if (!responder.canAccept())
             throw new Error('LARK_INGRESS_LEASE_LOST');
           return created;
@@ -888,6 +923,7 @@ export async function createOrGetLarkMessage(
     const job = existing.invocation.job;
     if (
       (existing.kind === 'CODEX_FEISHU_QA' &&
+        job?.capabilityId !== codexFeishuNativeCapabilityId &&
         !isFeishuQuestionCapability(job?.capabilityId)) ||
       (existing.kind === 'CODEX_FEISHU_OFFICE' &&
         job?.capabilityId !== codexFeishuOfficeCapabilityId)
@@ -944,6 +980,7 @@ export async function claimLarkDelivery(
       invocation: { workspaceId: input.workspaceId },
       ...(input.kind === 'finalReply' && {
         contextSource: { not: officeReadSource },
+        nativeRun: { is: null },
       }),
       [input.kind]: 'PENDING',
     },
@@ -984,6 +1021,7 @@ export async function finishLarkDelivery(
       invocation: { workspaceId: input.workspaceId },
       ...(input.kind === 'finalReply' && {
         contextSource: { not: officeReadSource },
+        nativeRun: { is: null },
       }),
       [input.kind]: 'CLAIMED',
     },
@@ -1015,7 +1053,7 @@ export type ClaimedLarkMessage = {
   chatType: 'p2p' | 'group';
   anchor: LarkAnchor;
   officeRead?: boolean;
-  responder?: true;
+  responder?: true | 'native';
 } & (
   | { kind: 'FEEDBACK'; feedbackContentDigestEncrypted: string | null }
   | { kind: Exclude<LarkMessageKind, 'FEEDBACK'> }
@@ -1081,6 +1119,7 @@ export async function claimNextLarkMessage(
   const candidate = await prisma.larkMessage.findUnique({
     where: { id: candidateId },
     include: {
+      nativeRun: { select: { messageId: true } },
       invocation: {
         select: {
           workspaceId: true,
@@ -1168,7 +1207,9 @@ export async function claimNextLarkMessage(
       candidate.kind === 'CONVERSATION' &&
       candidate.contextSource !== githubAutomationGroupContext,
     legacyPullRequestAllowed: candidate.kind === 'CHAT',
-    ...(candidate.responderBinding !== null && { responder: true }),
+    ...(candidate.responderBinding !== null && {
+      responder: candidate.nativeRun ? 'native' : true,
+    }),
     ...(candidate.contextSource === officeReadSource && { officeRead: true }),
     conversationKey: candidate.invocation.conversationKey,
     chatType: candidate.chatType === 'P2P' ? 'p2p' : 'group',
@@ -1238,16 +1279,26 @@ export async function markStaleLarkMessagesUnknown(
         },
       });
       const responders = stale.filter((m) => m.responderBinding);
-      if (responders.length)
+      if (responders.length) {
+        const abandoned = {
+          id: { in: responders.map((m) => m.id) },
+          processingState: 'UNKNOWN' as const,
+          invocation: { workspaceId: input.workspaceId },
+        };
         await tx.larkMessage.updateMany({
-          where: {
-            id: { in: responders.map((m) => m.id) },
-            processingState: 'UNKNOWN',
-            acknowledgement: 'PENDING',
-            invocation: { workspaceId: input.workspaceId },
-          },
+          where: { ...abandoned, acknowledgement: 'PENDING' },
           data: { acknowledgement: 'SKIPPED' },
         });
+        // 未派发的原生请求没有 Runner 可交付。保持处理结果未知，但不能交回本机补发。
+        await tx.larkMessage.updateMany({
+          where: {
+            ...abandoned,
+            nativeRun: { isNot: null },
+            finalReply: 'PENDING',
+          },
+          data: { finalReply: 'SKIPPED' },
+        });
+      }
       const office = stale.filter((m) => m.contextSource === officeReadSource);
       if (office.length) {
         const stopped = await tx.larkMessage.updateManyAndReturn({
@@ -1366,6 +1417,7 @@ export async function markStaleLarkDeliveriesUnknown(
         ...scope,
         finalReply: 'CLAIMED',
         officeRun: { is: null },
+        nativeRun: { is: null },
         finalReplyAt: { lt: input.before },
       },
       select: { id: true, invocationId: true },

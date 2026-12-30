@@ -159,6 +159,10 @@ export function officeControl(text: string) {
   )
     return 'budget';
   switch (text.trim()) {
+    case '开启飞书云端执行':
+      return 'enable_native';
+    case '关闭飞书云端执行':
+      return 'disable_native';
     case '开启飞书办公检索':
       return 'enable';
     case '关闭飞书办公检索':

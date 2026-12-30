@@ -186,7 +186,7 @@ test('P2-D01/D02: production assembly binds each workflow and target with two di
       };
     },
   );
-  expect(counts.size).toBe(6);
+  expect(counts.size).toBe(7);
   for (const row of executionMatrix) {
     const snapshot = createAdmittedSnapshot(row.id, row.sources[0]);
     const plan = resolveQueuedExecution(

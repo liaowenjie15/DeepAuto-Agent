@@ -42,7 +42,8 @@ import {
 
 import { reactStep, withResponderModel } from './feishu-responder';
 
-export const [smoke, qa, office, analysis, code, agent] = executionMatrix;
+export const [smoke, qa, office, analysis, code, agent, native] =
+  executionMatrix;
 export const referenceQuestion =
   '项目接入飞书时，能结合 lark-doc 说明解释 docs +fetch 的参数吗？';
 export const question = '项目的异步队列为什么需要幂等键？';
@@ -163,7 +164,7 @@ function controllers(workspaceId: string) {
           !run ||
           run.row !== row ||
           input.repository !== repository ||
-          (row.callbackMinutes === 17 && input.runAttempt !== 1)
+          (row.id.startsWith('codex.') && input.runAttempt !== 1)
         ) {
           calls.valid = false;
           throw new Error('Unexpected lookup');
@@ -185,7 +186,7 @@ function controllers(workspaceId: string) {
           !run ||
           run.row !== row ||
           input.repository !== repository ||
-          row.callbackMinutes === 17
+          row.id.startsWith('codex.')
         )
           calls.valid = false;
       },
@@ -354,11 +355,13 @@ export async function executionFixture() {
     enabled = true,
     connection = prisma,
     rootId?: string,
+    nativeExecution = false,
   ) {
     const ingress = createLarkIngress(connection, {
       ...larkTrust,
       botOpenId,
       client,
+      nativeExecution,
       codexPilot: enabled
         ? { memberId: actorId, groupChatId: chatId }
         : undefined,
@@ -478,6 +481,19 @@ export async function executionFixture() {
   ) {
     if (row.id === smoke.id)
       return (await enqueueCodexSmoke(prisma, workspaceId, reference)).job.id;
+    if (row.id === native.id) {
+      await prisma.larkOfficePolicy.upsert({
+        where: { workspaceId_appId_tenantKey: scope },
+        create: { ...scope, nativeEnabled: true },
+        update: { nativeEnabled: true },
+      });
+      await receive('om_' + reference, question, true, prisma, undefined, true);
+      if ((await respond()) !== 'native')
+        throw new Error('Missing native dispatch');
+      const saved = await message('om_' + reference);
+      if (!saved.invocation.job) throw new Error('Missing native Job');
+      return saved.invocation.job.id;
+    }
     if (row.id === qa.id || row.id === office.id || row.id === agent.id) {
       await receive(
         reference,

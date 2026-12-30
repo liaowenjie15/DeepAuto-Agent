@@ -30,10 +30,12 @@ for (const row of executionMatrix) {
       ['id-token: write', 'id-token: read'],
       ['permissions: {}', 'permissions: {contents: write}'],
       [
-        row.minutes === 10
+        row.id.startsWith('codex.')
           ? "github.run_attempt == '1'"
           : 'vars.DEEPAUTO_GATEWAY_URL',
-        row.minutes === 10 ? "github.run_attempt == '2'" : 'vars.ANOTHER_URL',
+        row.id.startsWith('codex.')
+          ? "github.run_attempt == '2'"
+          : 'vars.ANOTHER_URL',
       ],
     ] as const) {
       const changed = original.replace(before, after);
@@ -65,18 +67,23 @@ for (const row of executionMatrix) {
     const agent = row.id === 'codex.feishu-agent.v1';
     const analysis = row.id === 'repository.analyze.v1';
     const workflow = `.github/workflows/${row.workflow}`;
-    const runner = office
-      ? '.github/scripts/lark-office-runner.mjs'
-      : agent
-        ? '.github/scripts/feishu-agent-runner.mjs'
-        : analysis
-          ? '.github/scripts/repository-analysis-runner.mjs'
-          : workflow;
-    const cli = analysis
-      ? '.github/scripts/repository-analysis-model.mjs'
-      : agent || office
-        ? '.github/scripts/feishu-codex-runtime.mjs'
-        : runner;
+    const native = row.id === 'codex.feishu-native.v1';
+    const runner = native
+      ? '.github/scripts/feishu-native-runner.mjs'
+      : office
+        ? '.github/scripts/lark-office-runner.mjs'
+        : agent
+          ? '.github/scripts/feishu-agent-runner.mjs'
+          : analysis
+            ? '.github/scripts/repository-analysis-runner.mjs'
+            : workflow;
+    const cli = native
+      ? '.github/scripts/feishu-native-model.mjs'
+      : analysis
+        ? '.github/scripts/repository-analysis-model.mjs'
+        : agent || office
+          ? '.github/scripts/feishu-codex-runtime.mjs'
+          : runner;
     const edits = [
       { file: cli, from: row.sandbox, to: 'different-sandbox' },
       { file: runner, from: row.audience, to: 'wrong-audience' },
@@ -90,7 +97,20 @@ for (const row of executionMatrix) {
         to: 'unbound',
       },
     ];
-    if (office || analysis || agent)
+    if (native)
+      edits.push(
+        {
+          file: runner,
+          from: "'none'",
+          to: "'host'",
+        },
+        { file: runner, from: row.callback, to: 'codex-feishu-result.v1' },
+        { file: runner, from: '--read-only', to: '--privileged' },
+        { file: runner, from: 'await isReadCommand', to: 'await allowAll' },
+        { file: runner, from: "'read_finished'", to: "'untracked'" },
+        { file: cli, from: '--ephemeral', to: '--keep-session' },
+      );
+    if (native || office || analysis || agent)
       edits.push({ file: workflow, from: runner, to: 'another.mjs' });
     if (agent)
       edits.push(

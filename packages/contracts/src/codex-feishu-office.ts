@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  codexFeishuNativeCapabilityId,
   codexFeishuPilotTextSchema,
   isFeishuQuestionCapability,
 } from './codex-feishu';
@@ -122,6 +123,7 @@ export const codexFeishuOfficeCallbackSchema = z.strictObject({
 
 export function isFeishuCodexCapability(capabilityId: string | null) {
   return (
+    capabilityId === codexFeishuNativeCapabilityId ||
     isFeishuQuestionCapability(capabilityId) ||
     capabilityId === codexFeishuOfficeCapabilityId
   );

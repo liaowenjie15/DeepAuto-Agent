@@ -12,7 +12,13 @@ export function gatewayOrigin() {
 }
 
 export function createGatewayPost(audience) {
-  return async function post(gateway, executionId, endpoint, payload) {
+  return async function post(
+    gateway,
+    executionId,
+    endpoint,
+    payload,
+    stream = false,
+  ) {
     const oidcUrl = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
     oidcUrl.searchParams.set('audience', audience);
     const oidc = await fetch(oidcUrl, {
@@ -31,7 +37,7 @@ export function createGatewayPost(audience) {
       {
         method: 'POST',
         redirect: 'error',
-        signal: AbortSignal.timeout(30_000),
+        signal: AbortSignal.timeout(stream ? 125_000 : 30_000),
         headers: {
           authorization: `Bearer ${value}`,
           'content-type': 'application/json',
@@ -40,7 +46,7 @@ export function createGatewayPost(audience) {
       },
     );
     if (!response.ok) throw new Error();
-    return response.json();
+    return stream ? response : response.json();
   };
 }
 
@@ -119,7 +125,7 @@ export async function serveOfficeMcp(tools, execute) {
   }
 }
 
-export function codexConfig(model, proxyUrl) {
+export function codexConfig(model, proxyUrl, native = false) {
   return [
     'model_provider = "deepauto"',
     `model = ${JSON.stringify(model)}`,
@@ -127,8 +133,15 @@ export function codexConfig(model, proxyUrl) {
     'web_search = "disabled"',
     'project_doc_max_bytes = 0',
     '[features]',
-    'shell_tool = false',
-    'unified_exec = false',
+    ...(native
+      ? [
+          'shell_tool = true',
+          'unified_exec = true',
+          'view_image = false',
+          'search_tool = false',
+          'goals = false',
+        ]
+      : ['shell_tool = false', 'unified_exec = false']),
     'apply_patch_freeform = false',
     'hooks = false',
     'codex_hooks = false',
@@ -149,11 +162,11 @@ export function codexConfig(model, proxyUrl) {
     '[shell_environment_policy]',
     'inherit = "none"',
     'exclude = ["DEEPAUTO_CODEX_PROXY_TOKEN"]',
-    '[mcp_servers.office]',
+    ...(native ? [] : ['[mcp_servers.office]']),
   ];
 }
 
-async function readCodexFinal(output) {
+export async function readCodexFinal(output) {
   const lines = createInterface({ input: output, crlfDelay: Infinity });
   let answerText;
   let completed = false;

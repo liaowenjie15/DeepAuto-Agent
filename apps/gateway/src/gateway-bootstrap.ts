@@ -29,6 +29,7 @@ import {
 } from '@deepauto/github';
 import {
   createFeishuClient,
+  createLarkDataClient,
   createLarkOAuthProvider,
   createLarkOfficeCli,
 } from '@deepauto/lark';
@@ -858,6 +859,10 @@ export function parseGatewayConfiguration(
         codexSmoke,
         codexFeishu: codexFeishu && {
           ...codexFeishu,
+          native: lark && {
+            allowedGroupChatIds,
+            botAccessToken: createLarkDataClient(lark).botAccessToken,
+          },
           supplementPilot: codexPilot && {
             memberId: codexPilot.memberId,
             groupChatId: codexPilot.groupChatId,
@@ -947,6 +952,9 @@ export async function startGatewayRuntime(
                 prisma,
                 {
                   ...larkConfiguration,
+                  nativeExecution: Boolean(
+                    configuration.appConfiguration.codexFeishu?.native,
+                  ),
                   repositoryAnalysisEnabled: analysis?.enabled,
                   codeRepository: code && {
                     repository: code.repository,

@@ -78,7 +78,7 @@
   "type": "text",
   "name": "联系电话",
   "style": { "type": "phone" },
-  "default_value": "+8613800000000"
+  "default_value": "+861XXXXXXXXXX"
 }
 ```
 

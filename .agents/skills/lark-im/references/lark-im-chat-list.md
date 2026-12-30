@@ -142,13 +142,13 @@ lark-cli im +chat-list --sort active_time --exclude-muted
 ### Scenario 3: Iterate all my chats programmatically
 
 ```bash
-TOKEN=""
+PAGE_TOKEN=""
 while :; do
-  RESP=$(lark-cli im +chat-list --page-size 100 --page-token "$TOKEN" --format json)
+  RESP=$(lark-cli im +chat-list --page-size 100 --page-token "$PAGE_TOKEN" --format json)
   echo "$RESP" | jq -r '.data.chats[].chat_id'
   HAS_MORE=$(echo "$RESP" | jq -r '.data.has_more')
   [ "$HAS_MORE" = "true" ] || break
-  TOKEN=$(echo "$RESP" | jq -r '.data.page_token')
+  PAGE_TOKEN=$(echo "$RESP" | jq -r '.data.page_token')
 done
 ```
 

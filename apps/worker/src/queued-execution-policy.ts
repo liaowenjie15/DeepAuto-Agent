@@ -1,5 +1,6 @@
 import {
   allowsExecutionCapabilitySource,
+  codexFeishuNativeCapabilityId,
   codexSmokeReferenceFromSourceEvent,
   codexSmokeRepositoryId,
   type ExecutionProfile,
@@ -259,9 +260,14 @@ export function matchesQueuedIdentity(
     case 'code':
       return matchesCodeJob(job, scope);
     case 'CODEX_FEISHU_QA':
+      // 三个问答版本共用消息类型。只有未绑定且仍有效的本次原生准入能派发原生作业。
       return (
         message?.kind === profile.identity &&
-        message.contextSource === 'UNCLASSIFIED'
+        message.contextSource === 'UNCLASSIFIED' &&
+        (profile.id === codexFeishuNativeCapabilityId
+          ? message.nativeRun?.workflowSha === null &&
+            message.nativeRun.deadlineAt.getTime() > Date.now()
+          : message.nativeRun === null)
       );
     case 'CODEX_FEISHU_OFFICE':
       return (

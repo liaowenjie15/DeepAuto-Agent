@@ -1,5 +1,8 @@
 import { YAML } from 'bun';
-import { codexFeishuAgentCapabilityId } from '../packages/contracts/src/codex-feishu';
+import {
+  codexFeishuAgentCapabilityId,
+  codexFeishuNativeCapabilityId,
+} from '../packages/contracts/src/codex-feishu';
 import {
   larkOfficeCliVersion,
   larkOfficeSkillCount,
@@ -9,7 +12,12 @@ import {
   type ExecutionProfile,
   expectedRunTitle,
 } from '../packages/contracts/src/execution-profile';
-import { agentRunner, feishuRuntime } from './workflow-boundary';
+import {
+  agentRunner,
+  feishuRuntime,
+  inspectNativeWorkflow,
+  nativeRunner,
+} from './workflow-boundary';
 
 type FileReader = (relativePath: string) => string;
 type Fields = Record<string, unknown>;
@@ -48,6 +56,7 @@ const jobForCallback = {
   'codex-smoke-result.v1': 'smoke',
   'codex-feishu-result.v1': 'feishu-qa',
   'codex-feishu-agent-result.v1': 'feishu-agent',
+  'codex-feishu-native-result.v1': 'feishu-native',
   'codex-feishu-office-result.v1': 'office',
   'repository-analysis-result.v1': 'analyze',
   'execution-result.v1': 'execute',
@@ -73,10 +82,11 @@ function checksForAdapter(
   let cli = runs.join('\n');
   const office = identity === 'CODEX_FEISHU_OFFICE';
   const agent = profile.id === codexFeishuAgentCapabilityId;
+  const native = profile.id === codexFeishuNativeCapabilityId;
   const analysis = identity === 'REPOSITORY_ANALYSIS';
   if (profile.repositorySource === 'fixed-codex') {
     const officeGuard =
-      office || agent ? ' && github.sha == github.workflow_sha' : '';
+      office || agent || native ? ' && github.sha == github.workflow_sha' : '';
     const guard = `github.repository == '${codexSmokeRepository}' && github.ref == 'refs/heads/${policy.workflowRef}' && github.run_attempt == '1'${officeGuard}`;
     if (job.if !== `\${{ ${guard} }}`) errors.push('fixed workflow guard');
     const step = steps.at(-1);
@@ -91,6 +101,35 @@ function checksForAdapter(
     )
       errors.push('fixed execution inputs');
     cli = runs.at(-1) ?? '';
+    if (native) {
+      const runner = executable(read(nativeRunner));
+      const setup = steps[1];
+      if (
+        steps.length !== 3 ||
+        job['runs-on'] !== 'ubuntu-24.04' ||
+        !keys(env, ['EXECUTION_ID', variable]) ||
+        setup?.uses !==
+          'oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6' ||
+        fields(setup.with)['bun-version'] !== '1.4.2' ||
+        cli.trim() !== 'bun --no-env-file ' + nativeRunner ||
+        !runner.includes("const audience = '" + audience + "';") ||
+        !runner.includes("version: '" + policy.callbackSchema + "'") ||
+        !runner.includes(
+          "const larkVersion = '" + larkOfficeCliVersion + "';",
+        ) ||
+        !runner.includes('const skillCount = ' + larkOfficeSkillCount + ';') ||
+        !runner.includes('createGatewayPost(audience)') ||
+        !runner.includes('await readDispatch()') ||
+        !runner.includes("'native/claim'") ||
+        !runner.includes("'native/responses'") ||
+        !runner.includes("'bootstrap'") ||
+        (runner.match(/post\(gateway, executionId, 'callback'/g) ?? [])
+          .length !== 1 ||
+        !runner.includes('task.deadline - Date.now()')
+      )
+        errors.push('native installation, execution identity or callback');
+      return [...errors, ...inspectNativeWorkflow(read)];
+    }
     if (office || agent) {
       const adapter = agent ? agentRunner : officeRunner;
       const runtime = executable(read(feishuRuntime));

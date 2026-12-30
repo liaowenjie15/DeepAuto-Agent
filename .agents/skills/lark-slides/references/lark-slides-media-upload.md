@@ -56,14 +56,14 @@ lark-cli slides +media-upload --file ./pic.png --presentation $PRES_ID --dry-run
 
 ```bash
 # 1) 上传图片
-TOKEN=$(lark-cli slides +media-upload --as user \
+MEDIA_TOKEN=$(lark-cli slides +media-upload --as user \
   --file ./pic.png \
   --presentation $PRES_ID | jq -r .data.file_token)
 
 # 2) 用 file_token 创建带图新页
 lark-cli slides xml_presentation.slide create --as user \
   --params "{\"xml_presentation_id\":\"$PRES_ID\"}" \
-  --data "{\"slide\":{\"content\":\"<slide xmlns=\\\"http://www.larkoffice.com/sml/2.0\\\"><data><img src=\\\"$TOKEN\\\" topLeftX=\\\"100\\\" topLeftY=\\\"100\\\" width=\\\"320\\\" height=\\\"180\\\"/></data></slide>\"}}"
+  --data "{\"slide\":{\"content\":\"<slide xmlns=\\\"http://www.larkoffice.com/sml/2.0\\\"><data><img src=\\\"$MEDIA_TOKEN\\\" topLeftX=\\\"100\\\" topLeftY=\\\"100\\\" width=\\\"320\\\" height=\\\"180\\\"/></data></slide>\"}}"
 ```
 
 ### 新建带图 PPT（推荐用 `+create --slides` 的 `@` 占位符，一步到位）
@@ -86,13 +86,13 @@ PRES_ID=xxx
 SID=yyy       # 要加图的那一页
 
 # 1) 上传图片拿 file_token
-TOKEN=$(lark-cli slides +media-upload --as user \
+MEDIA_TOKEN=$(lark-cli slides +media-upload --as user \
   --file ./pic.png --presentation $PRES_ID | jq -r '.data.file_token')
 
 # 2) block_insert 到页末（或用 insert_before_block_id 指定插入位置）
 lark-cli slides +replace-slide --as user \
   --presentation "$PRES_ID" --slide-id "$SID" \
-  --parts "$(jq -n --arg token "$TOKEN" \
+  --parts "$(jq -n --arg token "$MEDIA_TOKEN" \
     '[{action:"block_insert",insertion:("<img src=\""+$token+"\" topLeftX=\"500\" topLeftY=\"100\" width=\"200\" height=\"150\"/>")}]')"
 ```
 

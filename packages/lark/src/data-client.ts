@@ -279,6 +279,8 @@ export function createLarkDataClient(configuration: {
   }
 
   return {
+    // 仅由受信 Runner 的身份签发与独立回执路径使用，不注册到模型工具。
+    botAccessToken,
     // 反馈调查只向 Worker 提供单条定位和关联线索，不进入普通聊天的通用数据工具。
     feedbackBase: {
       async resolveShare(

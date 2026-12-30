@@ -19,6 +19,7 @@ import {
   code,
   type ExecutionFixture,
   field,
+  native,
   office,
   qa,
   question,
@@ -84,9 +85,7 @@ function policy(row: ExpectedExecution) {
   };
 }
 
-// All six policies are enabled together. Only cryptographic verification and
-// provider calls are replaced. The real Gateway still validates every claim,
-// application scope, persistent binding, claim expiry and result contract.
+// 同时启用所有执行策略。只模拟签名验证和外部服务，准入、绑定、时限与回调仍由真实网关核验。
 export function runnerGateway(
   f: ExecutionFixture,
   executionId: string,
@@ -108,6 +107,7 @@ export function runnerGateway(
     safe: true,
   };
   const sessionTokenSecret = randomBytes(32).toString('base64url');
+  const commit = { sha: 'a'.repeat(40), workflow_sha: 'a'.repeat(40) };
   const verifyOidcToken: GitHubActionsOidcTokenVerifier = async (
     token,
     expected,
@@ -118,6 +118,7 @@ export function runnerGateway(
       throw new Error('Audience denied');
     return {
       repository: actual.repository,
+      ...commit,
       repository_id: actual.repositoryId,
       workflow_ref: actual.workflowRef,
       ref: actual.ref,
@@ -204,6 +205,10 @@ export function runnerGateway(
         typeof body.input === 'string' && body.input.includes('17 + 25');
     if (row === office)
       calls.safe &&= body.instructions?.includes('base +field-create') === true;
+    if (row === native)
+      return new Response('data: [DONE]\n\n', {
+        headers: { 'content-type': 'text/event-stream' },
+      });
     const text = row === smoke ? `42 | ${body.input.split('"')[1]}` : answer;
     return Response.json({
       output_text: text,
@@ -218,11 +223,10 @@ export function runnerGateway(
     sessionTokenSecret,
     fetch: modelResponse,
   };
+  const identity = { openId: f.senderOpenId, tenantKey: f.scope.tenantKey };
+  const refreshScopes: string[] = [];
   const oauth = {
-    getIdentity: async () => ({
-      openId: f.senderOpenId,
-      tenantKey: f.scope.tenantKey,
-    }),
+    getIdentity: async () => identity,
     authorizationUrl() {
       throw new Error('Unexpected authorization');
     },
@@ -230,7 +234,14 @@ export function runnerGateway(
       throw new Error('Unexpected exchange');
     },
     async refresh() {
-      throw new Error('Unexpected refresh');
+      if (!refreshScopes.length) throw new Error('Unexpected refresh');
+      return {
+        accessToken: crypto.randomUUID(),
+        refreshToken: crypto.randomUUID(),
+        accessExpiresAt: new Date(Date.now() + 600_000),
+        refreshExpiresAt: new Date(Date.now() + 3600_000),
+        scopes: [...refreshScopes],
+      };
     },
   };
   const app = createGatewayApp({
@@ -251,6 +262,12 @@ export function runnerGateway(
     codexFeishu: {
       ...workflow(qa),
       scope: f.scope,
+      native: {
+        allowedGroupChatIds: [f.chatId],
+        async botAccessToken() {
+          return crypto.randomUUID();
+        },
+      },
       proxy,
       supplementPilot: { memberId: f.actorId, groupChatId: f.chatId },
     },
@@ -379,5 +396,14 @@ export function runnerGateway(
         ),
     };
   }
-  return { request, bootstrap, session, runId, calls };
+  return {
+    request,
+    bootstrap,
+    session,
+    runId,
+    calls,
+    commit,
+    identity,
+    refreshScopes,
+  };
 }

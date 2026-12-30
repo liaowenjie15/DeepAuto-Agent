@@ -4,12 +4,15 @@ import {
   codexFeishuAgentCapabilityId,
   codexFeishuCapabilityId,
   codexFeishuEffortSchema,
+  codexFeishuNativeCapabilityId,
+  codexFeishuNativeTextSchema,
   codexFeishuSupplementTextSchema,
   codexSmokeRepositoryId,
   createAdmittedSnapshot,
+  officeBudget,
   officeSafeText,
 } from '@deepauto/contracts';
-import type { PrismaClient } from './generated/prisma/client';
+import type { Prisma, PrismaClient } from './generated/prisma/client';
 import { enqueueInvocationJob, invocationJobData } from './invocation-service';
 import type { ClaimedLarkMessage } from './lark-message';
 import { isSafeAnalysisQuestion } from './lark-repository-analysis';
@@ -46,7 +49,9 @@ type Origin = Pick<
 >;
 
 // 试点准入由 Gateway 决定。将其绑定到这一次已规范化的消息，不能挪给别的会话或替换正文。
-export function larkResponderBinding(message: Origin) {
+export function larkResponderBinding(
+  message: Origin & { responder?: true | 'native' },
+) {
   const {
     workspaceId,
     actorId,
@@ -59,6 +64,9 @@ export function larkResponderBinding(message: Origin) {
   return createHash('sha256')
     .update(
       JSON.stringify([
+        ...(message.responder === 'native'
+          ? [codexFeishuNativeCapabilityId]
+          : []),
         workspaceId,
         actorId,
         senderOpenId,
@@ -80,9 +88,56 @@ type Scope = {
   tenantKey: string;
   allowedGroupChatIds?: readonly string[];
 };
+// 以入站事务为授权和预算快照边界。分诊排队期间新开的权限不授予旧消息，关闭后仅阻止新准入。
+export async function recordNativeAdmission(
+  tx: Prisma.TransactionClient,
+  scope: Scope & {
+    messageId: string;
+    actorId: string;
+    senderOpenId: string;
+    chatType: 'p2p' | 'group';
+  },
+) {
+  const [policy] = await tx.$queryRaw<{ enabled: boolean; budget: unknown }[]>`
+    SELECT enabled, budget FROM "LarkOfficePolicy" WHERE "workspaceId"=${scope.workspaceId}
+      AND "appId"=${scope.appId} AND "tenantKey"=${scope.tenantKey}
+      AND "nativeEnabled" FOR SHARE`;
+  if (!policy) throw new Error('LARK_NATIVE_DISABLED');
+  const budget = officeBudget(policy.budget);
+  const connection =
+    policy.enabled &&
+    (await tx.larkUserConnection.findFirst({
+      where: {
+        workspaceId: scope.workspaceId,
+        actorId: scope.actorId,
+        appId: scope.appId,
+        tenantKey: scope.tenantKey,
+        openId: scope.senderOpenId,
+        officeRead: true,
+        nativeReadVerified: true,
+      },
+      select: { grantSequence: true },
+    }));
+  await tx.larkNativeRun.create({
+    data: {
+      messageId: scope.messageId,
+      grant: connection ? connection.grantSequence : null,
+      privateOnly: scope.chatType === 'p2p',
+      deadlineAt: new Date(Date.now() + budget.minutes * 60_000),
+      stepsLeft: budget.steps,
+      inputLeft: budget.inputTokens,
+      outputLeft: budget.outputTokens,
+    },
+  });
+}
+
 type Step =
   | { action: 'begin' | 'react' | 'local' }
-  | { action: 'codex' | 'codex_agent'; effort: CodexFeishuEffort };
+  | {
+      action: 'codex' | 'codex_agent' | 'native';
+      effort: CodexFeishuEffort;
+      defaulted?: boolean;
+    };
 
 // 锁只覆盖本地授权和状态转移。模型、表情以及远端运行都不得占用事务。
 export async function advanceLarkResponder(
@@ -102,6 +157,7 @@ export async function advanceLarkResponder(
     id,
     instruction,
   } = message;
+  const native = message.responder === 'native';
   if (
     !message.responder ||
     workspaceId !== scope.workspaceId ||
@@ -109,7 +165,9 @@ export async function advanceLarkResponder(
     anchor.tenantKey !== scope.tenantKey ||
     (chatType === 'group' &&
       !scope.allowedGroupChatIds?.includes(anchor.chatId)) ||
-    !isLarkAgentText(instruction)
+    !(native
+      ? codexFeishuNativeTextSchema.safeParse(instruction).success
+      : isLarkAgentText(instruction))
   )
     throw new Error('LARK_RESPONDER_SCOPE_DENIED');
   const sourceEventId = `${anchor.appId}:${anchor.tenantKey}:${anchor.messageId}`;
@@ -131,6 +189,7 @@ export async function advanceLarkResponder(
         AND m."processingState"='CLAIMED' AND m."processingFinishedAt" IS NULL
         AND m."processingStartedAt" >= ${new Date(Date.now() - 10 * 60_000)}
         AND m."cancelledAt" IS NULL AND m."finalReply"='PENDING'
+        AND EXISTS (SELECT 1 FROM "LarkNativeRun" n WHERE n."messageId"=m.id) = ${native}
         AND NOT EXISTS (SELECT 1 FROM "Job" j WHERE j."invocationId"=i.id)
         AND NOT EXISTS (SELECT 1 FROM "LarkToolOperation" o WHERE o."invocationId"=i.id)
       FOR UPDATE OF m,i FOR SHARE OF a`;
@@ -147,6 +206,8 @@ export async function advanceLarkResponder(
     }
     if (!['SENT', 'UNKNOWN'].includes(owned.acknowledgement))
       throw new Error('LARK_RESPONDER_REACTION_REQUIRED');
+    if (native !== (step.action === 'native'))
+      throw new Error('LARK_RESPONDER_INVALID_TARGET');
     if (step.action === 'local') {
       await tx.larkMessage.update({
         where: { id },
@@ -162,10 +223,15 @@ export async function advanceLarkResponder(
       });
       return;
     }
-    if (step.action !== 'codex' && step.action !== 'codex_agent')
+    if (
+      step.action !== 'codex' &&
+      step.action !== 'codex_agent' &&
+      step.action !== 'native'
+    )
       throw new Error('LARK_RESPONDER_INVALID_TARGET');
-    const capabilityId =
-      step.action === 'codex_agent'
+    const capabilityId = native
+      ? codexFeishuNativeCapabilityId
+      : step.action === 'codex_agent'
         ? codexFeishuAgentCapabilityId
         : codexFeishuCapabilityId;
     const effort = codexFeishuEffortSchema.parse(step.effort);
@@ -211,6 +277,7 @@ export async function advanceLarkResponder(
           invocationId,
           capabilityId,
           effort,
+          ...(native && { defaulted: step.defaulted === true }),
         },
       },
     });
@@ -238,7 +305,11 @@ export async function failLarkResponder(
         cancelledAt: null,
         invocation: { workspaceId, actorId, job: { is: null } },
       },
-      data: { processingState: 'FAILED', processingFinishedAt: new Date() },
+      data: {
+        processingState: 'FAILED',
+        processingFinishedAt: new Date(),
+        ...(message.responder === 'native' && { finalReply: 'SKIPPED' }),
+      },
     });
     if (!failed.count) return;
     await tx.larkMessage.updateMany({

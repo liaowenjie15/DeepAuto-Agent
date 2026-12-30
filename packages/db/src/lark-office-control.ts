@@ -1,11 +1,18 @@
-import { officeReadSource, officeStageText } from '@deepauto/contracts';
+import {
+  codexFeishuNativeCapabilityId,
+  codexSmokeRepositoryId,
+  officeReadSource,
+  officeStageText,
+} from '@deepauto/contracts';
 import type { Prisma } from './generated/prisma/client';
+import { requestJobCancellationInTransaction } from './job-lifecycle';
 import { queueOfficeTerminal } from './lark-office-notice';
 import { closeOfficeRuns, officeNow } from './lark-office-run';
 import type { LarkTaskControlCommand } from './lark-task-control-command';
 
 type Tx = Prisma.TransactionClient;
 const source = 'OFFICE_CONTROL';
+const nativeSource = 'NATIVE_CONTROL';
 const controlSelect = {
   id: true,
   appId: true,
@@ -28,7 +35,7 @@ const controlSelect = {
 } satisfies Prisma.LarkMessageSelect;
 type Control = Prisma.LarkMessageGetPayload<{ select: typeof controlSelect }>;
 
-function officeTargets(m: Control) {
+function ownerScope(m: Control) {
   const { workspaceId, actorId, conversationKey } = m.invocation;
   return {
     appId: m.appId,
@@ -36,8 +43,6 @@ function officeTargets(m: Control) {
     chatId: m.chatId,
     chatType: m.chatType,
     senderOpenId: m.senderOpenId,
-    kind: { in: ['CHAT', 'CONVERSATION'] },
-    contextSource: officeReadSource,
     ingressSequence: { lt: m.ingressSequence },
     invocation: {
       workspaceId,
@@ -45,9 +50,34 @@ function officeTargets(m: Control) {
       conversationKey,
       source: 'FEISHU',
       anchor: 'MESSAGE',
-      repositoryId: null,
-      job: null,
       larkToolOperations: { none: {} },
+    },
+  } satisfies Prisma.LarkMessageWhereInput;
+}
+
+function officeTargets(m: Control) {
+  const scope = ownerScope(m);
+  return {
+    ...scope,
+    kind: { in: ['CHAT', 'CONVERSATION'] },
+    contextSource: officeReadSource,
+    invocation: { ...scope.invocation, repositoryId: null, job: null },
+  } satisfies Prisma.LarkMessageWhereInput;
+}
+
+function nativeTargets(m: Control) {
+  const scope = ownerScope(m);
+  return {
+    ...scope,
+    kind: 'CODEX_FEISHU_QA',
+    nativeRun: { isNot: null },
+    invocation: {
+      ...scope.invocation,
+      repositoryId: codexSmokeRepositoryId,
+      job: {
+        capabilityId: codexFeishuNativeCapabilityId,
+        conversationKey: m.invocation.conversationKey,
+      },
     },
   } satisfies Prisma.LarkMessageWhereInput;
 }
@@ -66,7 +96,36 @@ export async function bindOfficeControl(
   });
   const { workspaceId, actorId, conversationKey } = m.invocation;
   const scope = officeTargets(m);
+  const native = nativeTargets(m);
   const explicit = !!parent || !!command.publicTaskId;
+  // 本人当前会话的命令在入站时确定目标，不能因为排队或切换开关改投给下一条任务。
+  const remote = await tx.larkMessage.findMany({
+    where: {
+      ...native,
+      publicTaskId: command.publicTaskId,
+      ...(parent
+        ? { OR: [{ messageId: parent }, { codexCardMessageId: parent }] }
+        : !explicit
+          ? {
+              invocation: {
+                ...native.invocation,
+                job: {
+                  ...native.invocation.job,
+                  status: { in: ['QUEUED', 'RUNNING'] },
+                },
+              },
+            }
+          : {}),
+    },
+    orderBy: { ingressSequence: 'desc' },
+    take: 2,
+    select: {
+      id: true,
+      invocation: {
+        select: { job: { select: { currentAttemptNumber: true } } },
+      },
+    },
+  });
   const candidates = await tx.larkMessage.findMany({
     where: {
       ...scope,
@@ -98,18 +157,30 @@ export async function bindOfficeControl(
     take: 2,
     select: { id: true, officeRun: { select: { generation: true } } },
   });
-  if (!candidates.length && !explicit && command.action === 'status') {
+  if (
+    !candidates.length &&
+    !remote.length &&
+    !explicit &&
+    command.action === 'status'
+  ) {
     const latest = await tx.larkMessage.findFirst({
       where: {
-        ...scope,
+        OR: [scope, native],
         processingState: { in: ['COMPLETED', 'FAILED', 'UNKNOWN'] },
       },
       orderBy: { ingressSequence: 'desc' },
-      select: { id: true, officeRun: { select: { generation: true } } },
+      select: {
+        id: true,
+        officeRun: { select: { generation: true } },
+        invocation: {
+          select: { job: { select: { currentAttemptNumber: true } } },
+        },
+      },
     });
-    if (latest) candidates.push(latest);
+    if (latest?.invocation.job) remote.push(latest);
+    else if (latest) candidates.push(latest);
   }
-  if (!candidates.length) return false;
+  if (!candidates.length && !remote.length) return false;
   if (!restricted && !explicit) {
     const other = await tx.larkMessage.findFirst({
       where: {
@@ -140,6 +211,24 @@ export async function bindOfficeControl(
       if (command.action === 'status') return false;
       return markControl(tx, id, null);
     }
+  }
+  if (remote.length) {
+    const target = remote[0];
+    if (candidates.length || remote.length !== 1 || !target?.invocation.job)
+      return markControl(tx, id, null);
+    await tx.larkMessage.update({
+      where: { id, kind: 'TASK_CONTROL' },
+      data: {
+        contextSource: nativeSource,
+        taskControl: {
+          update: {
+            targetTaskId: target.id,
+            targetAttemptNumber: target.invocation.job.currentAttemptNumber,
+          },
+        },
+      },
+    });
+    return true;
   }
   return markControl(
     tx,
@@ -181,7 +270,10 @@ export async function applyOfficeControl(
     outcome: 'not_cancellable',
     text: '任务阶段已变化，请引用原问题或状态卡重新查询。',
   };
-  if (message.contextSource !== source)
+  if (
+    message.contextSource !== source &&
+    message.contextSource !== nativeSource
+  )
     return command.officeOnly ? missing : null;
   if (
     !record ||
@@ -196,6 +288,63 @@ export async function applyOfficeControl(
       outcome: 'ambiguous',
       text: '当前有多个候选任务，请回复要操作的原问题或状态卡。',
     };
+  if (message.contextSource === nativeSource) {
+    const target = await tx.larkMessage.findFirst({
+      where: {
+        ...nativeTargets(message),
+        id: record.targetTaskId,
+        publicTaskId: command.publicTaskId,
+      },
+      select: {
+        messageId: true,
+        finalReply: true,
+        invocation: {
+          select: {
+            sourceEventId: true,
+            job: {
+              select: { id: true, currentAttemptNumber: true, status: true },
+            },
+          },
+        },
+      },
+    });
+    const job = target?.invocation.job;
+    if (
+      !target ||
+      !job ||
+      target.invocation.sourceEventId !==
+        [message.appId, message.tenantKey, target.messageId].join(':')
+    )
+      return missing;
+    if (command.action === 'status') {
+      const stage =
+        target.finalReply === 'UNKNOWN'
+          ? '送达状态未确认，不会自动重发。'
+          : target.finalReply === 'CLAIMED'
+            ? '正在交付回复。'
+            : {
+                QUEUED: '正在排队。',
+                RUNNING: '云端执行中。',
+                FAILED: '本次未能完成。',
+                CANCELLED: '已取消。',
+                COMPLETED: '已完成。',
+              }[job.status];
+      return { outcome: 'status', text: stage };
+    }
+    const result = await requestJobCancellationInTransaction(tx, {
+      jobId: job.id,
+      requestedByActorId: message.invocation.actorId,
+      expectedAttemptNumber: record.targetAttemptNumber,
+      expectedStatus: job.status,
+    });
+    const replies = {
+      cancelled: '已取消。',
+      requested: '已请求取消，尚未确认云端停止。',
+      already_requested: '已请求取消，正在等待云端确认。',
+      not_cancellable: '任务已进入交付或阶段已变化，无法取消。',
+    };
+    return { outcome: result.state, text: replies[result.state] };
+  }
   // 与接收补充、领取发送权、重派共用原消息锁。活动成员已由任务命令事务锁定。
   await tx.$queryRaw`SELECT id FROM "LarkMessage" WHERE id=${record.targetTaskId} FOR UPDATE`;
   const target = await tx.larkMessage.findFirst({

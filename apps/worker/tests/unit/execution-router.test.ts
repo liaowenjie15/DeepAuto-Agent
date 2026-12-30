@@ -137,7 +137,7 @@ test('P2-A04: incomplete, duplicate, extra and mismatched adapters fail before w
   ).toBe(true);
 });
 
-test('P2-A02/F01: each lifecycle path selects exactly one of six distinct adapters', async () => {
+test('P2-A02/F01: each lifecycle path selects exactly one of seven distinct adapters', async () => {
   for (const row of executionMatrix) {
     const probes = executionMatrix.map(executionProbe);
     const router = createExecutionRouter(probes);
@@ -161,7 +161,7 @@ test('P2-A02/F01: each lifecycle path selects exactly one of six distinct adapte
         start: count,
         getStatus: count,
         cancel: count,
-        cancelRun: row.minutes === 10 ? 0 : count,
+        cancelRun: row.id.startsWith('codex.') ? 0 : count,
       });
     }
   }
@@ -209,7 +209,9 @@ test('P2-D02/F06: only a running, bound historical code Job can use null capabil
           },
         },
       },
-      ...(row.minutes === 10 ? [{ ...original, externalRunAttempt: 2 }] : []),
+      ...(row.id.startsWith('codex.')
+        ? [{ ...original, externalRunAttempt: 2 }]
+        : []),
     ]) {
       expect(router.forControl(invalid)).toBeNull();
       expect(router.forBoundExecution(invalid)).toBeNull();

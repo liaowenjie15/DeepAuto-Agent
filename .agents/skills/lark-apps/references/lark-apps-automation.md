@@ -34,7 +34,7 @@
 | 命令 | 用途 | Risk |
 |---|---|---|
 | `+automation-list` | 列出应用所有触发器（可按类型过滤、`--all` 聚合翻页） | read |
-| `+automation-get` | 查看单个触发器完整配置（Webhook Bearer Token 恒脱敏） | read |
+| `+automation-get` | 查看单个触发器完整配置（Webhook Bearer 令牌 恒脱敏） | read |
 | `+automation-create` | 创建触发器，四类共用一条命令，按 `--trigger-type` 分派 | write |
 | `+automation-update` | 改条件/描述，或经专用 flag 管理 Webhook URL·Token | high-risk-write |
 | `+automation-enable` | 启用触发器（`status→enabled`，开始自动触发） | write |
@@ -77,7 +77,7 @@
 
 - 创建时可选 `--white-ip-list`（JSON 字符串数组）限制回调来源 IP。
 - 回调 URL 分 **preview / runtime 两套**，创建时不回显；用 `+automation-get` 查当前配置，用 `+automation-update --reset-url --app-env <preview|runtime>` 轮换。
-- Bearer Token 是回调鉴权凭证，见下方「凭证脱敏与一次性回显」。
+- Bearer 令牌 是回调鉴权凭证，见下方「凭证脱敏与一次性回显」。
 
 ### feishu-approval（飞书审批）
 
@@ -97,10 +97,10 @@
 
 ## 凭证脱敏与一次性回显（安全关键）
 
-- `+automation-get` / `+automation-list`：**恒不返回明文 Bearer Token**——`trigger_condition.token_value` 被抹为 `null`。用户想知道「token 是什么」时，list/get 都查不到明文。
-- `+automation-update --enable-token` / `--reset-token`：明文 Bearer Token **仅当次 stdout 回显一次**，同时 stderr 打印一次性告警：
+- `+automation-get` / `+automation-list`：**恒不返回明文 Bearer 令牌**——`trigger_condition.token_value` 被抹为 `null`。用户想知道「token 是什么」时，list/get 都查不到明文。
+- `+automation-update --enable-token` / `--reset-token`：明文 Bearer 令牌 **仅当次 stdout 回显一次**，同时 stderr 打印一次性告警，其含义如下。
   ```text
-  warning: this bearer token is shown only once and is NOT stored by lark-cli — copy it now and store it in your own secret manager.
+  该令牌仅显示一次，lark-cli 不会保存它。请立即将其复制到自己的密钥管理器中。
   ```
 - Webhook URL 同理：`--reset-url` 后新 URL 仅当次回显一次，旧 URL 立即失效。
 - CLI 不落盘任何明文 token/URL（不写 cache / config / recent / debug log / 错误信息）。
@@ -128,7 +128,7 @@
 
 ## ⚠️ 安全告警：无鉴权公网回调组合态
 
-`--disable-token`（关闭 Bearer Token 校验，不可逆）**叠加** `--white-ip-list '[]'`（清空 IP 白名单）会让 Webhook 触发器进入「**无鉴权公网回调**」组合态——**任何来源都能触发该 Webhook**，没有任何一道防线拦截。
+`--disable-token`（关闭 Bearer 令牌 校验，不可逆）**叠加** `--white-ip-list '[]'`（清空 IP 白名单）会让 Webhook 触发器进入「**无鉴权公网回调**」组合态——**任何来源都能触发该 Webhook**，没有任何一道防线拦截。
 
 - 两道防线：Token 校验（谁能调）+ IP 白名单（从哪能调）。**不要同时关闭这两道防线。**
 - 若确需关闭 Token（例如对端无法带 Bearer 头），务必**保留 IP 白名单**收敛来源；反之若要放开 IP，务必**保留 Token 校验**。

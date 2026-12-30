@@ -1084,11 +1084,18 @@ test('办公领取竞争、超十分钟普通回收、续期、失联换代与�
   expect(await liveOfficeLeases(db, config, [current])).toContain(
     current.leaseOwner,
   );
+  // 回收扫描使用数据库时钟。显式构造已到期租约，避免宿主机与数据库的毫秒偏差。
   await db.larkOfficeRun.update({
     where: { messageId: message.id },
-    data: { leaseUntil: new Date(Date.now() - 1) },
+    data: { leaseUntil: new Date(0) },
   });
   await Promise.all([sweepOfficeRuns(db, config), sweepOfficeRuns(db, config)]);
+  expect(
+    await db.larkOfficeRun.findUniqueOrThrow({
+      where: { messageId: message.id },
+      select: { generation: true, leaseOwner: true, leaseUntil: true },
+    }),
+  ).toEqual({ generation: 2, leaseOwner: null, leaseUntil: null });
   expect(await heartbeatOfficeRun(db, first.request)).toBe(false);
   expect((await liveOfficeLeases(db, config, [current])).size).toBe(0);
   expect(

@@ -6,6 +6,9 @@ import {
   codexFeishuAgentTools,
   codexFeishuAgentWorkflow,
   codexFeishuCapabilityId,
+  codexFeishuNativeCapabilityId,
+  codexFeishuNativeDurationMinutes,
+  codexFeishuNativeWorkflow,
   codexFeishuWorkflow,
 } from './codex-feishu';
 import {
@@ -121,6 +124,19 @@ const codexFeishuAgentExecutionCapabilitySchema =
     callbackSchema: z.literal('codex-feishu-agent-result.v1'),
   });
 
+const codexFeishuNativeExecutionCapabilitySchema =
+  codexFeishuExecutionCapabilitySchema.extend({
+    id: z.literal(codexFeishuNativeCapabilityId),
+    workflow: z.literal(codexFeishuNativeWorkflow),
+    workflowPath: z.literal(`.github/workflows/${codexFeishuNativeWorkflow}`),
+    promptAdapter: z.literal('gateway-feishu-native-v1'),
+    toolProfile: z.literal('codex-feishu-native-shell'),
+    sandbox: z.literal('workspace-write'),
+    maximumDurationMinutes: z.literal(codexFeishuNativeDurationMinutes),
+    writePolicy: z.literal('runner-feishu-receipt'),
+    callbackSchema: z.literal('codex-feishu-native-result.v1'),
+  });
+
 const codexFeishuOfficeExecutionCapabilitySchema =
   codexFeishuExecutionCapabilitySchema.extend({
     id: z.literal(codexFeishuOfficeCapabilityId),
@@ -138,6 +154,7 @@ export const executionCapabilitySchema = z.discriminatedUnion('id', [
   codexSmokeExecutionCapabilitySchema,
   codexFeishuExecutionCapabilitySchema,
   codexFeishuAgentExecutionCapabilitySchema,
+  codexFeishuNativeExecutionCapabilitySchema,
   codexFeishuOfficeExecutionCapabilitySchema,
 ]);
 
@@ -277,6 +294,28 @@ export const registeredExecutionCapabilities: readonly ExecutionCapability[] = [
     writePolicy: 'none',
     validationTargets: ['verify:capabilities'],
     callbackSchema: 'codex-feishu-agent-result.v1',
+    owner: 'platform-security',
+    risk: 'high',
+    securityReview: 'required',
+  },
+  {
+    id: codexFeishuNativeCapabilityId,
+    allowedSources: ['feishu'],
+    repositoryAllowlist: 'workspace-enabled',
+    executor: 'github-actions-codex',
+    workflow: codexFeishuNativeWorkflow,
+    workflowPath: `.github/workflows/${codexFeishuNativeWorkflow}`,
+    workflowRef: 'main',
+    promptAdapter: 'gateway-feishu-native-v1',
+    toolProfile: 'codex-feishu-native-shell',
+    sandbox: 'workspace-write',
+    allowsAdditionalWritableDirectories: false,
+    usesUserConfig: false,
+    persistsSession: false,
+    maximumDurationMinutes: codexFeishuNativeDurationMinutes,
+    writePolicy: 'runner-feishu-receipt',
+    validationTargets: ['verify:capabilities'],
+    callbackSchema: 'codex-feishu-native-result.v1',
     owner: 'platform-security',
     risk: 'high',
     securityReview: 'required',

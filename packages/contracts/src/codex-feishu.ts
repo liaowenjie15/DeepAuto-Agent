@@ -10,6 +10,10 @@ export const codexFeishuAudience = 'deepauto-codex-feishu-v1';
 export const codexFeishuAgentCapabilityId = 'codex.feishu-agent.v1';
 export const codexFeishuAgentWorkflow = 'deepauto-feishu-agent.yml';
 export const codexFeishuAgentAudience = 'deepauto-codex-feishu-agent-v1';
+export const codexFeishuNativeCapabilityId = 'codex.feishu-native.v1';
+export const codexFeishuNativeWorkflow = 'deepauto-feishu-native.yml';
+export const codexFeishuNativeAudience = 'deepauto-codex-feishu-native-v1';
+export const codexFeishuNativeDurationMinutes = 90;
 export const codexFeishuAgentTools = ['read_skill', 'cli_help'] as const;
 export const codexFeishuAgentToolLimit = 8;
 export const codexFeishuQuestionIds = [
@@ -50,6 +54,57 @@ export const codexFeishuSupplementTextSchema =
   codexFeishuPilotTextSchema.refine(
     (text) => classifyConversationSource(text) !== 'RESOURCE_BOUND',
   );
+
+// 原生任务只校验数据边界，资源链接、业务用语和查询方式都不参与分诊。
+export const codexFeishuNativeTextSchema = z
+  .string()
+  .min(1)
+  .max(16_000)
+  .refine((value) => value.trim().length > 0 && officeSafeText(value));
+
+const attempt = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+export const nativeReceiptId = z.string().regex(/^om_[A-Za-z0-9_-]{1,128}$/);
+export const codexFeishuNativeClaimSchema = z.strictObject({
+  attemptId: attempt,
+  action: z.enum(['context', 'bot', 'user', 'delivery']),
+});
+export type NativeClaim = z.infer<typeof codexFeishuNativeClaimSchema>;
+// 只接受由本机官方帮助确认的命令名称。不能携带参数、资源标识或命令输出。
+export const codexFeishuNativeReadSchema = z.strictObject({
+  attemptId: attempt,
+  action: z.literal('read_finished'),
+  readId: attempt,
+  command: z
+    .string()
+    .max(96)
+    .regex(
+      /^[a-z][a-z0-9_.-]* (?:\+[a-z][a-z0-9_.-]*|[a-z][a-z0-9_.-]* [a-z][a-z0-9_.-]*)$/,
+    ),
+  elapsedMs: z
+    .number()
+    .int()
+    .nonnegative()
+    .max(codexFeishuNativeDurationMinutes * 60_000),
+  outcome: z.enum(['RETURNED', 'ERROR', 'UNKNOWN']),
+});
+export type NativeReadReceipt = z.infer<typeof codexFeishuNativeReadSchema>;
+export const codexFeishuNativeCallbackSchema = z.strictObject({
+  version: z.literal('codex-feishu-native-result.v1'),
+  attemptId: attempt,
+  result: z.discriminatedUnion('status', [
+    z.strictObject({
+      status: z.literal('COMPLETED'),
+      messageId: nativeReceiptId,
+      card: z.enum(['UPDATED', 'UNKNOWN', 'UNAVAILABLE']),
+    }),
+    z.strictObject({ status: z.literal('UNKNOWN') }),
+    z.strictObject({ status: z.literal('FAILED') }),
+    z.strictObject({ status: z.literal('TIMED_OUT') }),
+  ]),
+});
+export type CodexFeishuNativeCallback = z.infer<
+  typeof codexFeishuNativeCallbackSchema
+>;
 
 export const codexFeishuCallbackSchema = z.strictObject({
   attemptId: z.string().trim().min(1),

@@ -13,7 +13,7 @@
 | L2 · G04 | L1 通过，获准重启专用服务和再次派发 | 相同固定域名跨重启仍可用 |
 | L3 · H01–H03 | L1 通过，另有飞书授权，明确应用、成员、会话、文本、发送次数及回执范围 | H01 验证授权群 @ 原消息，H02 私聊和 H03 同线程连续提问分开记录 |
 
-问答分诊只对指定试点成员开放，不扩大办公和代码任务权限。不能把一条成功问答外推到其他成员、群或消息。运行中补充与独立问题按[问答准入与分诊](23-unified-agent-execution.md#飞书项目问答的准入与分诊)区分。补充沿用原执行，不恢复原生 CLI 会话。
+旧版问答分诊只对指定试点成员开放，不扩大办公和代码任务权限。不能把一条成功问答外推到其他成员、群或消息。运行中补充与独立问题按[问答准入与分诊](23-unified-agent-execution.md#飞书项目问答的准入与分诊)区分。补充沿用原执行，不恢复原生 CLI 会话。[内部飞书原生执行](23-unified-agent-execution.md#内部飞书原生执行)复用受限监听，独立授权、核对和结算。
 
 ## 一、首次准备
 
@@ -39,6 +39,7 @@
 | `codex.smoke.v1` | `codex.yml` | `deepauto-codex-smoke-v1` | `DeepAuto Codex smoke <execution-id>` |
 | `codex.feishu-qa.v1` | `deepauto-feishu-codex.yml` | `deepauto-codex-feishu-v1` | `DeepAuto Feishu Codex <execution-id>` |
 | `codex.feishu-agent.v1` | `deepauto-feishu-agent.yml` | `deepauto-codex-feishu-agent-v1` | `DeepAuto Feishu Agent <execution-id>` |
+| `codex.feishu-native.v1` | `deepauto-feishu-native.yml` | `deepauto-codex-feishu-native-v1` | `DeepAuto Feishu Native <execution-id>` |
 
 以上能力均使用 GitHub 已验证的 issuer、精确工作流引用、`refs/heads/main`、`workflow_dispatch` 和首次 `run_attempt=1`。工作流输入只包含 `execution_id` 和一次性 `bootstrap_capability`。禁止把长期凭据、模型正文、用户令牌或数据库地址放入输入、日志、环境输出、摘要和产物。原有办公工作流与飞书问答共用域名配置，各自保持独立授权。
 
@@ -126,6 +127,8 @@ bun --env-file=.env.smoke.local run --cwd packages/db migrate:deploy
 | POST | `/github/actions/executions/:executionId/codex/session` | 活跃执行和已绑定 Run 才可取得短期会话 |
 | POST | `/codex/proxy/v1/responses` | 保留 120 秒空闲超时、上游状态、媒体类型、流和取消。Gateway 指定模型和可信指令，关闭存储。烟测与普通问答禁用工具 |
 | POST | `/codex/proxy/v1/feishu-agent/tool` | 飞书问答代理已配置时转交。仅限当前 Agent 执行及轮次查阅内置 Skill 或命令说明 |
+| POST | `/github/actions/executions/:executionId/native/claim` | 按本次原生运行的 OIDC 与受信提交核验上下文、读取身份、命令回执或一次性交付 |
+| POST | `/github/actions/executions/:executionId/native/responses` | 仅限同一原生执行在预算内进行模型续轮。每次独立验证 OIDC，不复用旧问答会话 |
 | POST | `/github/actions/executions/:executionId/callback` | 同一 Attempt 的一次性结果。接受 202，合法格式的重复或失效回调 409 |
 | POST | `/codex/proxy/v1/lark-office/tool` | 仅办公配置完整时转交原鉴权，230 秒空闲超时 |
 

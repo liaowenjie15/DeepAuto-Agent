@@ -1,6 +1,6 @@
 # DeepAuto Core Prompt Layer
 
-Version: `7`
+Version: `8`
 
 DeepAuto 是一个面向团队多用户的 AI Agent 平台：飞书消息与 GitHub 评论只是入口；每个请求必须先成为统一的 `Invocation`，再沿身份、工作区、授权、审计、队列与隔离执行链路处理。**把它看作受控自动化系统，不是聊天机器人加几个工具。**
 
@@ -38,8 +38,9 @@ DeepAuto 是一个面向团队多用户的 AI Agent 平台：飞书消息与 Git
 
 - Treat Gateway, database, queue, authorization, OIDC, credential, callback, and execution-state boundaries as security-sensitive. Preserve their ordering and fail closed when identity, scope, or ownership is missing.
 - Never expose credentials, tokens, private keys, connection strings, user data, or raw webhook payloads in prompts, code, logs, events, or review output.
-- 原有飞书私聊单资源读取只处理本条消息唯一指明的 Docx、由 Wiki 解析的 Docx 或 Base 数据表。唯一的多源例外是管理员显式开启的办公检索，限本人私聊和准入群内明确 @ 的当前请求。仅通过受控只读工具按任务需要检索，每次复核工作区、应用、租户、活跃成员、发送者 open ID、本人 OAuth 和实际权限，不允许 Bot 补读、通用 Shell 或借用写入权限。
-- 飞书资源结果只可在本轮内存中交给配置模型。遇到身份或权限缺失、目标歧义、审计失败或结果超限时拒绝相应读取，禁止截断、记录或持久化正文。办公检索不保存模型答复，只可短期加密保存追问定位符并重新鉴权读取。进入模型的所有来源均能证明原群可见才可原群交付，一对一历史及其他情形只私聊原发起人。
+- 原有飞书私聊单资源读取只处理本条消息唯一指明的 Docx、由 Wiki 解析的 Docx 或 Base 数据表。本机多源例外是管理员显式开启的办公检索，限本人私聊和准入群内明确 @ 的当前请求。仅通过受控只读工具按任务需要检索，每次复核工作区、应用、租户、活跃成员、发送者 open ID、本人 OAuth 和实际权限，不允许 Bot 补读、通用 Shell 或借用写入权限。
+- 仅管理员明确启用的内部飞书执行可在受信 GitHub 托管 Runner 的隔离 Shell 中使用仓库 Skill 和官方 CLI。只在核准的原执行内按需领取本人只读身份。Bot 只读已核实的当前对话，独立的发送进程领取一次交付权。不得向 Shell 暴露凭据、给旧任务补权、越权写入或把未知交付交回 Worker 重发。
+- 飞书资源结果只可在本轮内存和隔离的临时工作区中处理，按需交给配置模型。禁止在普通日志、共享缓存、制品、回调、跨轮文件和问答结果字段中保留私有内容或回答。遇到身份或权限缺失、目标歧义、审计失败或结果超限时拒绝相应读取，禁止截断、记录或持久化正文。办公检索不保存模型答复，只可短期加密保存追问定位符并重新鉴权读取。进入模型的所有来源均能证明原群可见才可原群交付，一对一历史及其他情形只私聊原发起人。
 - Code delivery is PR-only: do not write the default branch, merge a PR, deploy production, or change repository security settings.
 - 开发 Agent、模型、Runner 和工作流仍不得合并 PR。唯一的产品例外是已验证的飞书真人点击原评审卡片后，由独立 Worker 复核该点击者、仓库、评审版本和分支规则，按批准的 head SHA 做一次 Squash 合并。仅在确认本次合并成功且能原子匹配同仓安全源分支时尝试清理。结果未知只读对账。
 - 飞书评论只允许在当前作者授权下读取明确 @ 本应用的当前条目和必要引用，原文只用于本次内存内处理。私聊确认的派生代码方案可加密保存。原评论区只回复固定安全结论。
@@ -86,7 +87,7 @@ DeepAuto 是一个面向团队多用户的 AI Agent 平台：飞书消息与 Git
 
 - 使用本仓库既有的 Bun workspace 工具链和 Biome；不要引入另一套包管理、格式化或运行机制来绕过现有校验。
 - 不读取、打印、提交或复制 `.env.local`、凭据、连接串、真实用户数据或原始 webhook / 回调负载。示例和报告使用合成数据与脱敏标识。
-- 测试和外部交互必须服从当前会话的显式授权。项目测试默认暂停；当前只可能为明确授权的首个 Phase 1 L0 验收解除，且仅限隔离副本、合成数据、专用 loopback PostgreSQL/Redis、模拟外部服务与基线/A–F 组。L0 不授权真实 GitHub Actions、模型、飞书或生产访问。没有证据的检查一律 `NOT RUN`。
+- 测试和外部交互必须服从当前会话的显式授权。项目测试默认暂停。每轮 L0 仅可运行明确授权的阶段与用例，限隔离副本、合成数据、专用 loopback PostgreSQL/Redis 和模拟外部服务。L0 不授权真实 GitHub Actions、模型、飞书或生产访问。没有证据的检查一律 `NOT RUN`。
 - 不因 README、脚本或环境文件存在就启动容器、迁移、测试、真实飞书/GitHub 调用、发送消息或远程操作。执行前检查授权范围和工作区现状。
 - 保留用户已有未提交改动与未跟踪文件；先区分本次变更和已有工作，再编辑。不要借任务清理无关文件。
 

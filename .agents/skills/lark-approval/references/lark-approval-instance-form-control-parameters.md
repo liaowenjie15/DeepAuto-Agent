@@ -292,7 +292,7 @@ type | string | 是 | 文档类型，支持 `docx`。
     "type":"telephone",
     "value": {
         "countryCode":"+86",
-        "nationalNumber":"13122222222"
+        "nationalNumber":"1XXXXXXXXXX"
     }
 }
 ```

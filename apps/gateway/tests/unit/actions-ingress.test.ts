@@ -198,6 +198,22 @@ test('B02–B04 forward the same Request and Response exactly once only on allow
   expect((await agent(officeRequest, server)).status).toBe(404);
   expect(await agent(agentRequest, server)).toBe(result);
   expect(received).toBe(agentRequest);
+  const native = createActionsIngress(runtime, false, false, true);
+  for (const route of ['claim', 'responses']) {
+    const path = `${prefix}${executionId}/native/${route}`;
+    const post = new Request(localUrl(1, path), { method: 'POST' });
+    expect((await agent(post, server)).status).toBe(404);
+    expect(await native(post, server)).toBe(result);
+    expect(received).toBe(post);
+    for (const request of [
+      new Request(localUrl(1, path)),
+      new Request(localUrl(1, `${path}?extra=1`), { method: 'POST' }),
+      new Request(localUrl(1, `${path}/sub`), { method: 'POST' }),
+    ])
+      expect((await native(request, server)).status).toBe(404);
+  }
+  expect(timeouts).toEqual([120, 230, 120, 120]);
+  expect(calls).toBe(8);
 });
 
 test('B04 and F06 only configured office routes reach original authorization', async () => {

@@ -95,6 +95,10 @@ async function manage(
   switch (result.kind) {
     case 'denied':
       return '仅工作区管理员可以管理办公检索。';
+    case 'native':
+      return result.enabled
+        ? '已允许本工作区的飞书请求在 GitHub 托管的临时环境中执行。个人读取仍需本人只读授权。'
+        : '已停止新的云端执行，已受理的任务按原版本收尾。';
     case 'invalid_budget':
       return '请按「设置飞书办公检索预算 90分钟 300步 输入1000000 输出50000」填写。不能超过示例中的上限，需保留汇总预算。';
     case 'budget': {

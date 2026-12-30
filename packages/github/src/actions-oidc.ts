@@ -22,6 +22,8 @@ const claimsSchema = z.object({
     z.number().int().positive(),
   ]),
   workflow_ref: z.string().trim().min(1),
+  sha: z.string().optional(),
+  workflow_sha: z.string().optional(),
   ref: z.string().trim().min(1),
   event_name: z.string().trim().min(1),
   run_id: z.union([z.string().trim().min(1), z.number().int().positive()]),

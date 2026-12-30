@@ -251,7 +251,7 @@ for (const { row, source, unknownWrite } of cases) {
           attemptId: attempt.id,
           supplementVersion: 1,
         });
-      if (row.callbackMinutes === 17)
+      if (row.id.startsWith('codex.'))
         expect((await gateway.bootstrap()).status).toBe(404);
       if (row === analysis) {
         expect(payload).toMatchObject({ request: { commit: fixedCommit } });
@@ -1947,12 +1947,12 @@ for (const row of executionMatrix) {
         where: { executionId: active.executionId },
       });
       expect(request.status).toBe(
-        row.callbackMinutes === 17 ? 'REQUESTED' : 'DISPATCHED',
+        row.id.startsWith('codex.') ? 'REQUESTED' : 'DISPATCHED',
       );
       expect((await processExecutionControl(control, f.deps)).status).toBe(
         'retry',
       );
-      expect(trace.cancelRun).toBe(row.callbackMinutes === 17 ? 0 : 1);
+      expect(trace.cancelRun).toBe(row.id.startsWith('codex.') ? 0 : 1);
       active.run.cancelled = true;
       expect((await processExecutionControl(control, f.deps)).status).toBe(
         'completed',
@@ -1962,7 +1962,7 @@ for (const row of executionMatrix) {
       );
       expect((await f.stored(active.jobId)).status).toBe('CANCELLED');
       expect((await f.stored(active.jobId)).attempts).toHaveLength(1);
-      expect(trace.cancelRun).toBe(row.callbackMinutes === 17 ? 0 : 1);
+      expect(trace.cancelRun).toBe(row.id.startsWith('codex.') ? 0 : 1);
       expect(trace.start).toBe(3);
       for (const entry of f.actions.traces) {
         expect(entry.calls.valid).toBe(true);
@@ -2050,7 +2050,10 @@ for (const row of executionMatrix) {
       const { controller } = f.actions.adapter(row.id);
       let starts = 0;
       const codes =
-        row === qa || row === agent || row === office
+        row === qa ||
+        row === agent ||
+        row === office ||
+        row.id === 'codex.feishu-native.v1'
           ? [400, 401, 403, 404, 422, 503, 0]
           : [403, 0];
       for (const status of codes) {
@@ -2067,7 +2070,10 @@ for (const row of executionMatrix) {
         const attempt = await f.dispatch(jobId);
         const failed =
           row === code ||
-          ((row === qa || row === agent || row === office) &&
+          ((row === qa ||
+            row === agent ||
+            row === office ||
+            row.id === 'codex.feishu-native.v1') &&
             [400, 401, 403, 404, 422].includes(status));
         expect(attempt.status).toBe(failed ? 'failed' : 'dispatched');
         const job = await f.stored(jobId);

@@ -281,7 +281,7 @@ bun run codex:smoke status <execution-id>
 
 ## 13. 任务二 · 飞书 Codex 问答试点
 
-原生部署沿用[本机回连手册](22-local-actions-gateway.md)的受限监听。先完成合成验收，再按单独授权核对 H01。试点关闭时可检查通信配置，但不能据此判断新消息已准入。
+本节适用于旧版项目问答试点。管理员开启[内部飞书原生执行](23-unified-agent-execution.md#内部飞书原生执行)后，新普通消息按新策略处理，不受这里的试点问句限制。原生部署沿用[本机回连手册](22-local-actions-gateway.md)的受限监听。先完成合成验收，再按单独授权核对 H01。试点关闭时可检查通信配置，但不能据此判断新消息已准入。
 
 本阶段只把与当前软件项目有关的纯文字技术问题交给 GitHub Actions。队列幂等原理等问题沿用无工具问答。项目接入飞书时如何使用 `docs +fetch` 一类问题可由[执行 Agent 查阅内置说明](23-unified-agent-execution.md#项目问答的执行-agentskill-与-mcp)。通用聊天、办公和代码开发保留各自的执行与授权范围。项目问答无法查看仓库内容、查询成员、读取飞书或执行写入。不得将 GitHub 托管 Runner 用于与仓库项目无关的通用办公任务。
 
@@ -308,6 +308,7 @@ SELECT m."kind", j."capabilityId", m."acknowledgement", m."codexCardStage",
        a."status" AS "attemptStatus", e."status" AS "executionStatus",
        e."id" AS "executionId", e."externalRunId", e."externalRunAttempt",
        refs.lookups, refs.continuations,
+       refs.native_reads, refs.native_returns, refs.native_model_requests,
        e."answerText" IS NOT NULL AS "hasAnswer"
 FROM "LarkMessage" m
 JOIN "Invocation" i ON i."id" = m."invocationId"
@@ -316,10 +317,15 @@ LEFT JOIN "JobAttempt" a ON a."jobId" = j."id" AND a."number" = j."currentAttemp
 LEFT JOIN "Execution" e ON e."attemptId" = a."id"
 LEFT JOIN LATERAL (
   SELECT count(*) FILTER (WHERE audit.action = 'lark.codex_agent_tool') AS lookups,
-         count(*) FILTER (WHERE audit.action = 'lark.codex_agent_continued') AS continuations
+         count(*) FILTER (WHERE audit.action = 'lark.codex_agent_continued') AS continuations,
+         count(*) FILTER (WHERE audit.action = 'lark.native.read_finished') AS native_reads,
+         count(*) FILTER (WHERE audit.action = 'lark.native.read_finished'
+                          AND audit.metadata->>'outcome' = 'RETURNED') AS native_returns,
+         count(*) FILTER (WHERE audit.action = 'lark.native.model') AS native_model_requests
   FROM "AuditEvent" audit
   WHERE audit."workspaceId" = i."workspaceId" AND audit."jobId" = j.id
-    AND audit."attemptId" = a.id AND audit.metadata->>'executionId' = e.id
+    AND audit."attemptId" = a.id
+    AND (audit.metadata->>'executionId' = e.id OR j."capabilityId" = 'codex.feishu-native.v1')
 ) refs ON true
 WHERE i."workspaceId" = :'workspace_id'
   AND m."appId" = :'app_id'
@@ -328,9 +334,11 @@ WHERE i."workspaceId" = :'workspace_id'
   AND m."kind" = 'CODEX_FEISHU_QA';
 ```
 
-在本机 `psql` 会话用 `\set` 为这四个变量赋值。成功时检查 Job、Attempt 和 Execution 为 `COMPLETED`，`externalRunAttempt` 为 `1`，`hasAnswer` 为真，以及 `finalReply` 为 `SENT`。在同一线程内先后独立提问，核对不同执行 ID 和串行领取。已开放补充窗口时，明确回复的补充按原任务核对。验证开关关闭时，可对同一消息 ID 做重投，原任务和原会话回执应保持唯一。
+在本机 `psql` 会话用 `\set` 为这四个变量赋值。成功时检查 Job、Attempt 和 Execution 为 `COMPLETED`，`externalRunAttempt` 为 `1`，以及 `finalReply` 为 `SENT`。在同一线程内先后独立提问，核对不同执行 ID 和串行领取。已开放补充窗口时，明确回复的补充按原任务核对。验证开关关闭时，可对同一消息 ID 做重投，原任务和原会话回执应保持唯一。
 
-按 `capabilityId` 区分两种问答。Agent 的 `lookups` 是已登记的工具结果数，包含资料不可用的结果。`continuations` 是对应结果通过核对、获准发送给模型的次数。只有两者相同且大于零，才有完整工具往返的代理侧记录。是否答对还要核对最终交付。上面的查询只覆盖已创建 Job 的项目问答，查无记录时先从准入、分诊及运行中补充排查。
+按 `capabilityId` 区分执行路径。旧版两种问答成功后 `hasAnswer` 为真。旧 Agent 的 `lookups` 是已登记的工具结果数，包含资料不可用的结果。`continuations` 是对应结果通过核对、获准发送给模型的次数。
+
+原生飞书执行的 `hasAnswer` 必须为假。核对 `native_reads` 和 `native_returns` 区分已结算的 CLI 读取和正常返回数。只读 Skill、只查帮助或直接回答时，这两项都能为零。`native_model_requests` 仅表示获准请求的次数，不能单独证明上游已收到工具结果或答案正确。查询只覆盖已创建 Job 的问答，查无记录时先从准入、分诊及运行中补充排查。
 
 ## 14. 任务三 · 飞书办公试点
 

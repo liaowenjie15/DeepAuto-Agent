@@ -1,3 +1,4 @@
+import { codexFeishuNativeCapabilityId } from '@deepauto/contracts';
 import {
   AttemptStatus,
   ExecutionStatus,
@@ -7,6 +8,7 @@ import {
   type Prisma,
   type PrismaClient,
 } from './generated/prisma/client';
+import { settleNativeDelivery } from './lark-native';
 
 export type TerminalAttemptStatus =
   | typeof AttemptStatus.COMPLETED
@@ -116,6 +118,7 @@ export async function rejectQueuedJobForPolicy(
       },
       select: {
         id: true,
+        capabilityId: true,
         invocation: { select: { workspaceId: true, actorId: true } },
       },
     });
@@ -131,6 +134,11 @@ export async function rejectQueuedJobForPolicy(
       data: { status: JobStatus.FAILED, updatedAt: now },
     });
     if (rejected.count !== 1) return false;
+    if (
+      job.capabilityId === codexFeishuNativeCapabilityId &&
+      !(await settleNativeDelivery(transaction, job.id, now))
+    )
+      throw new Error('NATIVE_REJECTION_LOST');
 
     await transaction.auditEvent.create({
       data: {
@@ -195,6 +203,11 @@ export async function requeueFailedJob(
       id: jobId,
       status: JobStatus.FAILED,
       cancelledAt: null,
+      OR: [
+        { capabilityId: null },
+        { capabilityId: { not: codexFeishuNativeCapabilityId } },
+      ],
+      invocation: { larkMessage: { isNot: { nativeRun: { isNot: null } } } },
       attempts: { none: { execution: { codeSupplementPhase: { not: null } } } },
     },
     data: { status: JobStatus.QUEUED },
@@ -220,7 +233,7 @@ export async function requestJobCancellationInTransaction(
   const now = input.now ?? new Date();
   const job = await transaction.job.findUnique({
     where: { id: input.jobId },
-    select: { currentAttemptNumber: true, status: true },
+    select: { currentAttemptNumber: true, status: true, capabilityId: true },
   });
 
   if (
@@ -231,6 +244,7 @@ export async function requestJobCancellationInTransaction(
   )
     return { accepted: false, state: 'not_cancellable' };
 
+  const native = job.capabilityId === codexFeishuNativeCapabilityId;
   if (job.status === JobStatus.QUEUED) {
     const cancelled = await transaction.job.updateMany({
       where: {
@@ -240,6 +254,12 @@ export async function requestJobCancellationInTransaction(
       },
       data: { status: JobStatus.CANCELLED, cancelledAt: now },
     });
+    if (
+      native &&
+      cancelled.count === 1 &&
+      !(await settleNativeDelivery(transaction, input.jobId, now))
+    )
+      throw new Error('NATIVE_CANCELLATION_LOST');
     return cancelled.count === 1
       ? { accepted: true, state: 'cancelled' }
       : { accepted: false, state: 'not_cancellable' };
@@ -260,6 +280,23 @@ export async function requestJobCancellationInTransaction(
   if (claimedRunningJob.count !== 1) {
     return { accepted: false, state: 'not_cancellable' };
   }
+
+  // 和原生交付共用 Job 行锁。只能在发送权发出之前接受取消，不能中断交付后的回执。
+  if (
+    native &&
+    !(await transaction.larkMessage.findFirst({
+      where: {
+        invocation: {
+          job: { id: input.jobId, capabilityId: codexFeishuNativeCapabilityId },
+        },
+        nativeRun: { isNot: null },
+        kind: 'CODEX_FEISHU_QA',
+        finalReply: 'PENDING',
+      },
+      select: { id: true },
+    }))
+  )
+    return { accepted: false, state: 'not_cancellable' };
 
   const execution = await transaction.execution.findFirst({
     where: {
