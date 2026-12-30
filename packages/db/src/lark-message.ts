@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
 import {
-  codexFeishuCapabilityId,
   codexFeishuOfficeCapabilityId,
   codexFeishuPilotTextSchema,
+  codexFeishuQuestionIds,
   codexFeishuSupplementTextSchema,
   codexSmokeRepositoryId,
   createAdmittedSnapshot,
   type InboundAttachmentReference,
   inboundAttachmentReferenceSchema,
+  isFeishuQuestionCapability,
   officeControl,
   officeReadSource,
 } from '@deepauto/contracts';
@@ -25,6 +26,7 @@ import { reserveLarkFeedback } from './lark-feedback';
 import { bindOfficeControl } from './lark-office-control';
 import { recordOfficeAdmissionStops } from './lark-office-notice';
 import { isSafeAnalysisQuestion } from './lark-repository-analysis';
+import { isLarkResponderText, larkResponderBinding } from './lark-responder';
 import { parseLarkTaskControlCommand } from './lark-task-control-command';
 import {
   admitLarkChatSupplement,
@@ -62,7 +64,7 @@ export function isLarkRepositoryAnalysisInstruction(
 }
 
 const codexCapabilityIds = [
-  codexFeishuCapabilityId,
+  ...codexFeishuQuestionIds,
   codexFeishuOfficeCapabilityId,
 ];
 const codexJobWhere = { capabilityId: { in: codexCapabilityIds } };
@@ -424,7 +426,13 @@ export async function createOrGetLarkMessage(
     repositoryAnalysisEnabled?: boolean;
     githubAutomation?: 'reserve' | 'authorized';
     githubAutomationGroup?: boolean;
-    codexFeishu?: { idempotencyKey: string; officePolicyHash?: string };
+    codexFeishu?: { idempotencyKey: string; officePolicyHash: string };
+    responder?: {
+      memberId: string;
+      groupChatId: string;
+      idempotencyKey: string;
+      canAccept(): boolean;
+    };
     chatReply?: {
       rootMessageId?: string;
       parentMessageId?: string;
@@ -461,14 +469,39 @@ export async function createOrGetLarkMessage(
   const management = officeControl(input.authorized.instruction);
   const codex = input.codexFeishu;
   const officePolicyHash = codex?.officePolicyHash;
-  const codexCapabilityId = officePolicyHash
-    ? codexFeishuOfficeCapabilityId
-    : codexFeishuCapabilityId;
+  const responder = input.responder;
+  if (responder) {
+    const { authorized, anchor, chatType } = input;
+    const eventId = `${anchor.appId}:${anchor.tenantKey}:${anchor.messageId}`;
+    const thread =
+      chatType === 'p2p'
+        ? 'direct'
+        : (input.chatReply?.rootMessageId ?? anchor.messageId);
+    if (
+      codex ||
+      control ||
+      management ||
+      analysisCommand ||
+      attachmentCommand ||
+      attachmentReferences.length ||
+      input.mentions?.length ||
+      input.githubAutomation ||
+      authorized.anchor !== 'message' ||
+      authorized.actorId !== responder.memberId ||
+      (chatType === 'group' && responder.groupChatId !== anchor.chatId) ||
+      authorized.sourceEventId !== eventId ||
+      responder.idempotencyKey !== `feishu:message:${eventId}` ||
+      authorized.conversationKey !==
+        `feishu:${anchor.appId}:${anchor.tenantKey}:${anchor.chatId}:${thread}` ||
+      !isLarkResponderText(authorized.instruction)
+    )
+      throw new LarkMessageAdmissionRejected('INVALID_RESPONDER_ADMISSION');
+    if (!responder.canAccept()) throw new Error('LARK_INGRESS_LEASE_LOST');
+  }
   if (
     codex &&
-    ((officePolicyHash !== undefined &&
-      (typeof officePolicyHash !== 'string' ||
-        !/^[a-f0-9]{64}$/.test(officePolicyHash))) ||
+    (typeof officePolicyHash !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(officePolicyHash) ||
       attachmentReferences.length ||
       attachmentCommand ||
       analysisCommand ||
@@ -508,9 +541,7 @@ export async function createOrGetLarkMessage(
       createHash('sha256').update(input.authorized.instruction).digest('hex')
     : undefined;
   const kind: LarkMessageKind = codex
-    ? officePolicyHash
-      ? 'CODEX_FEISHU_OFFICE'
-      : 'CODEX_FEISHU_QA'
+    ? 'CODEX_FEISHU_OFFICE'
     : attachmentReferences.length ||
         /^\/attachment(?:\s|$)/i.test(input.authorized.instruction.trim())
       ? 'ATTACHMENT'
@@ -550,7 +581,10 @@ export async function createOrGetLarkMessage(
                 create: invocationJobData(
                   input.authorized.conversationKey,
                   codex.idempotencyKey,
-                  createAdmittedSnapshot(codexCapabilityId, 'feishu'),
+                  createAdmittedSnapshot(
+                    codexFeishuOfficeCapabilityId,
+                    'feishu',
+                  ),
                 ),
               },
             }
@@ -560,6 +594,14 @@ export async function createOrGetLarkMessage(
             ...input.anchor,
             senderOpenId: input.senderOpenId,
             chatType: input.chatType === 'p2p' ? 'P2P' : 'GROUP',
+            ...(responder && {
+              responderBinding: larkResponderBinding({
+                ...input.authorized,
+                anchor: input.anchor,
+                senderOpenId: input.senderOpenId,
+                chatType: input.chatType,
+              }),
+            }),
             ...(input.mentions?.length &&
               (kind === 'CHAT' || kind === 'CONVERSATION') && {
                 mentions: larkMentions.parse(input.mentions),
@@ -823,7 +865,14 @@ export async function createOrGetLarkMessage(
         { isolationLevel: 'ReadCommitted' },
       );
     }
-    const invocation = await prisma.invocation.create(query);
+    const invocation = responder
+      ? await prisma.$transaction(async (tx) => {
+          const created = await tx.invocation.create(query);
+          if (!responder.canAccept())
+            throw new Error('LARK_INGRESS_LEASE_LOST');
+          return created;
+        })
+      : await prisma.invocation.create(query);
     if (!invocation.larkMessage)
       throw new Error('Lark message creation was not returned');
     return {
@@ -839,7 +888,7 @@ export async function createOrGetLarkMessage(
     const job = existing.invocation.job;
     if (
       (existing.kind === 'CODEX_FEISHU_QA' &&
-        job?.capabilityId !== codexFeishuCapabilityId) ||
+        !isFeishuQuestionCapability(job?.capabilityId)) ||
       (existing.kind === 'CODEX_FEISHU_OFFICE' &&
         job?.capabilityId !== codexFeishuOfficeCapabilityId)
     )
@@ -966,6 +1015,7 @@ export type ClaimedLarkMessage = {
   chatType: 'p2p' | 'group';
   anchor: LarkAnchor;
   officeRead?: boolean;
+  responder?: true;
 } & (
   | { kind: 'FEEDBACK'; feedbackContentDigestEncrypted: string | null }
   | { kind: Exclude<LarkMessageKind, 'FEEDBACK'> }
@@ -1065,6 +1115,7 @@ export async function claimNextLarkMessage(
       processingState: 'QUEUED',
       kind: candidate.kind,
       contextSource: candidate.contextSource,
+      responderBinding: candidate.responderBinding,
       invocation: { workspaceId: input.workspaceId },
     },
     data: { processingState: 'CLAIMED', processingStartedAt: new Date() },
@@ -1083,7 +1134,14 @@ export async function claimNextLarkMessage(
   if (!member) {
     await prisma.larkMessage.updateMany({
       where: { id: candidate.id, processingState: 'CLAIMED' },
-      data: { processingState: 'FAILED', processingFinishedAt: new Date() },
+      data: {
+        processingState: 'FAILED',
+        processingFinishedAt: new Date(),
+        ...(candidate.responderBinding && {
+          acknowledgement: 'SKIPPED',
+          finalReply: 'SKIPPED',
+        }),
+      },
     });
     return null;
   }
@@ -1110,6 +1168,7 @@ export async function claimNextLarkMessage(
       candidate.kind === 'CONVERSATION' &&
       candidate.contextSource !== githubAutomationGroupContext,
     legacyPullRequestAllowed: candidate.kind === 'CHAT',
+    ...(candidate.responderBinding !== null && { responder: true }),
     ...(candidate.contextSource === officeReadSource && { officeRead: true }),
     conversationKey: candidate.invocation.conversationKey,
     chatType: candidate.chatType === 'P2P' ? 'p2p' : 'group',
@@ -1171,8 +1230,24 @@ export async function markStaleLarkMessagesUnknown(
           processingFinishedAt: new Date(),
           acceptingSupplements: null,
         },
-        select: { id: true, kind: true, contextSource: true },
+        select: {
+          id: true,
+          kind: true,
+          contextSource: true,
+          responderBinding: true,
+        },
       });
+      const responders = stale.filter((m) => m.responderBinding);
+      if (responders.length)
+        await tx.larkMessage.updateMany({
+          where: {
+            id: { in: responders.map((m) => m.id) },
+            processingState: 'UNKNOWN',
+            acknowledgement: 'PENDING',
+            invocation: { workspaceId: input.workspaceId },
+          },
+          data: { acknowledgement: 'SKIPPED' },
+        });
       const office = stale.filter((m) => m.contextSource === officeReadSource);
       if (office.length) {
         const stopped = await tx.larkMessage.updateManyAndReturn({

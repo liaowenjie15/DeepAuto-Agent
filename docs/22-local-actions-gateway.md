@@ -13,7 +13,7 @@
 | L2 · G04 | L1 通过，获准重启专用服务和再次派发 | 相同固定域名跨重启仍可用 |
 | L3 · H01–H03 | L1 通过，另有飞书授权，明确应用、成员、会话、文本、发送次数及回执范围 | H01 验证授权群 @ 原消息，H02 私聊和 H03 同线程连续提问分开记录 |
 
-这里不开放普通消息全量派发，不改 Worker 直答、首次路由、办公和代码任务权限。不能把一条成功问答外推到其他成员、群或消息。当前不支持对运行中任务追加问题或恢复原生 CLI 会话。
+问答分诊只对指定试点成员开放，不扩大办公和代码任务权限。不能把一条成功问答外推到其他成员、群或消息。运行中补充与独立问题按[问答准入与分诊](23-unified-agent-execution.md#飞书项目问答的准入与分诊)区分。补充沿用原执行，不恢复原生 CLI 会话。
 
 ## 一、首次准备
 
@@ -38,8 +38,9 @@
 | --- | --- | --- | --- |
 | `codex.smoke.v1` | `codex.yml` | `deepauto-codex-smoke-v1` | `DeepAuto Codex smoke <execution-id>` |
 | `codex.feishu-qa.v1` | `deepauto-feishu-codex.yml` | `deepauto-codex-feishu-v1` | `DeepAuto Feishu Codex <execution-id>` |
+| `codex.feishu-agent.v1` | `deepauto-feishu-agent.yml` | `deepauto-codex-feishu-agent-v1` | `DeepAuto Feishu Agent <execution-id>` |
 
-两者均使用 GitHub 已验证的 issuer、精确工作流引用、`refs/heads/main`、`workflow_dispatch` 和首次 `run_attempt=1`。工作流输入只包含 `execution_id` 和一次性 `bootstrap_capability`。禁止把长期凭据、模型正文、用户令牌或数据库地址放入输入、日志、环境输出、摘要和产物。原有办公工作流与飞书问答共用域名配置，各自保持独立授权。
+以上能力均使用 GitHub 已验证的 issuer、精确工作流引用、`refs/heads/main`、`workflow_dispatch` 和首次 `run_attempt=1`。工作流输入只包含 `execution_id` 和一次性 `bootstrap_capability`。禁止把长期凭据、模型正文、用户令牌或数据库地址放入输入、日志、环境输出、摘要和产物。原有办公工作流与飞书问答共用域名配置，各自保持独立授权。
 
 ### 按角色配置
 
@@ -58,11 +59,11 @@
 | `DEEPAUTO_CODEX_SMOKE_WORKSPACE_ID` | Gateway、Worker、烟测 CLI | 三端同一授权测试工作区，不能按首条记录推断 |
 | `DEEPAUTO_CODEX_SMOKE_GATEWAY_URL` | Gateway 和同名 Actions 仓库 Variable | 合成回连的受控 HTTPS origin。Worker 不需要此变量 |
 | `DEEPAUTO_CODEX_FEISHU_GATEWAY_URL` | Gateway、Worker 和同名 Actions 仓库 Variable | 三方一致。Worker 用它启用回执处理。问答与办公共用，需一起排空和切换 |
-| `DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL`、`DEEPAUTO_CODEX_UPSTREAM_API_KEY`、`DEEPAUTO_CODEX_MODEL`、`DEEPAUTO_CODEX_SESSION_TOKEN_SECRET` | Gateway | 完整 HTTPS Responses SSE 配置和至少 32 字符的签名材料。纯烟测无需复制给 Worker。保留已有 Worker 直答的上游配置和重定向设置 |
+| `DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL`、`DEEPAUTO_CODEX_UPSTREAM_API_KEY`、`DEEPAUTO_CODEX_MODEL`、`DEEPAUTO_CODEX_SESSION_TOKEN_SECRET` | Gateway | 完整 HTTPS Responses SSE 配置和至少 32 字符的签名材料。纯烟测无需复制给 Worker。启用问答分诊时 Worker 需独立配置已授权的 Responses 地址、凭据和模型，沿用聊天所需 OAuth 重定向地址，不需要会话签名材料 |
 | `LARK_APP_ID`、`LARK_APP_SECRET`、`LARK_TENANT_KEY`、`LARK_WORKSPACE_ID`、`LARK_TOKEN_ENCRYPTION_KEY`、`LARK_ALLOWED_GROUP_CHAT_IDS` | 飞书 Gateway 和 Worker | 同一应用、租户、工作区、密钥和授权群集合。成员已激活并绑定本人飞书身份 |
 | `LARK_BOT_OPEN_ID`、`LARK_OAUTH_REDIRECT_URI` | 飞书 Gateway | 保留原 `/callback` 与主端口校验。已有直答配置继续在 Worker 保留其所需 OAuth 设置 |
-| `LARK_CODEX_PILOT_ENABLED`、`LARK_CODEX_PILOT_MEMBER_ID`、`LARK_CODEX_PILOT_CHAT_ID`、`LARK_CODEX_PILOT_TEXTS` | 飞书 Gateway | 默认关闭。授权开启时使用精确成员、授权群和含 1–10 条纯文本的 JSON 数组，每条最多 1000 字符。无数组时兼容 `LARK_CODEX_PILOT_TEXT` |
-| `LARK_REACTION_DEEPSEEK_API_KEY` | 飞书 Worker，可选 | 延用原有表情策略与本地回退。另行评估真实模型调用授权 |
+| `LARK_CODEX_PILOT_ENABLED`、`LARK_CODEX_PILOT_MEMBER_ID`、`LARK_CODEX_PILOT_CHAT_ID`、`LARK_CODEX_PILOT_TEXTS` | 飞书 Gateway | 默认关闭。启用时必须指定活跃成员和已准入的群。未配置问句时按自然语言分诊，每条最多 1000 字符。配置 1–10 条纯文本 JSON 数组或原单条 `LARK_CODEX_PILOT_TEXT` 时仅逐字匹配才可分诊，数组优先 |
+| `LARK_REACTION_DEEPSEEK_API_KEY` | 飞书 Worker，可选 | 仅供升级前未处理的问答表情沿用原策略。新分诊消息的表情由第一步选择 |
 | `LARK_CODEX_OFFICE_ENABLED` 及原有办公配置组 | 已有办公 Gateway | 保留[办公试点配置](05-cli-runtime-github-actions-harness-architecture.md#14-任务三--飞书办公试点)，不为通信测试新增办公权限 |
 
 两个专用地址可共用一个固定域名，例如占位 origin `https://gateway.example.test`。只接受 HTTPS 根地址，可省略末尾斜杠，无用户信息、子路径、查询和片段。按 `URL.origin` 比较。Gateway 自行生成 `/codex/proxy/v1`。保留 `DEEPAUTO_GATEWAY_URL`、`DEEPAUTO_CODEX_PROXY_PUBLIC_BASE_URL`、OAuth 与其他 Webhook 原值。
@@ -123,7 +124,8 @@ bun --env-file=.env.smoke.local run --cwd packages/db migrate:deploy
 | GET | `/healthz` | 静态 `{"status":"ok"}`，响应头 `X-DeepAuto-Ingress: actions-v1` 和 `Cache-Control: no-store`。原主监听无专用标记 |
 | POST | `/github/actions/executions/:executionId/bootstrap` | OIDC 和一次性领取，绑定原 Run 第一次尝试 |
 | POST | `/github/actions/executions/:executionId/codex/session` | 活跃执行和已绑定 Run 才可取得短期会话 |
-| POST | `/codex/proxy/v1/responses` | 保留 120 秒空闲超时、上游状态、媒体类型、流和取消。两种问答均使用 Gateway 指定模型及可信指令，禁用存储和工具 |
+| POST | `/codex/proxy/v1/responses` | 保留 120 秒空闲超时、上游状态、媒体类型、流和取消。Gateway 指定模型和可信指令，关闭存储。烟测与普通问答禁用工具 |
+| POST | `/codex/proxy/v1/feishu-agent/tool` | 飞书问答代理已配置时转交。仅限当前 Agent 执行及轮次查阅内置 Skill 或命令说明 |
 | POST | `/github/actions/executions/:executionId/callback` | 同一 Attempt 的一次性结果。接受 202，合法格式的重复或失效回调 409 |
 | POST | `/codex/proxy/v1/lark-office/tool` | 仅办公配置完整时转交原鉴权，230 秒空闲超时 |
 
@@ -187,9 +189,9 @@ L2 获准后按第四节排空并停止应用与隧道，保留原卷、固定�
 
 ### H01–H03 飞书单独记录
 
-H01 需要明确飞书测试授权。由指定活跃成员在授权群内 @ 机器人一次，去掉前导 @ 及分隔空白后的文本与现有白名单逐字一致。核对首次路由、唯一 Job 和 Run、原消息的表情、单卡更新、一次最终回复。快速完成可由已排队直接到终态。数据库须有三层完成、已消费 claim、非空答案和 `finalReply=SENT` 及回复 ID。还需获准观察原群原会话确实收到一次正确回复。
+H01 需要明确飞书测试授权。由指定活跃成员在授权群内 @ 机器人一次，提出仅凭本条文字即可回答的项目技术问题。若已配置问句清单，去掉前导 @ 及分隔空白后的文本须与清单逐字匹配。核对首次分诊、唯一 Job 和 Run、原消息的表情、单卡更新、一次最终回复。快速完成可由已排队直接到终态。数据库须有三层完成、已消费 claim、非空答案和 `finalReply=SENT` 及回复 ID。还需获准观察原群原会话确实收到一次正确回复。
 
-私聊 H02 和同线程两条不同问题 H03 分别获得授权后再执行。后者核对两个执行独立，第二条在第一条释放后再开始。若未实际观察到排队，明确记录。测试只保存案例代号、计数和布尔值。未获授权不发消息，H01 单列 BLOCKED。
+私聊 H02 和同线程两条独立问题 H03 分别获得授权后再执行。后者核对两个执行独立，第二条在第一条释放后再开始。若第二条已作为运行中补充纳入原任务，不能据此判定独立问题串行通过。若未实际观察到排队，明确记录。测试只保存案例代号、计数和布尔值。未获授权不发消息，H01 单列 BLOCKED。
 
 ## 四、正常停机、切换域名与回滚
 
@@ -234,7 +236,7 @@ H01 需要明确飞书测试授权。由指定活跃成员在授权群内 @ 机�
 
 ### 待执行清单
 
-以下检查当前均为 **NOT RUN**。在无真实环境文件和业务继承变量的授权隔离副本执行。不得在日常工作区或真实合成实例套用测试命令。先确认测试端口空闲、项目名独占、数据库为空白、`NODE_ENV=test`，并由既有集成脚本检查目标。若保护逻辑拒绝，停止该项，不绕过。
+每次复验从 **NOT RUN** 开始，结果写入本次独立记录。在无真实环境文件和业务继承变量的授权隔离副本执行。不得在日常工作区或真实合成实例套用测试命令。先确认测试端口空闲、项目名独占、数据库为空白、`NODE_ENV=test`，并由既有集成脚本检查目标。若保护逻辑拒绝，停止该项，不绕过。
 
 ```sh
 bun install --frozen-lockfile

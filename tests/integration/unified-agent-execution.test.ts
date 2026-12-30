@@ -47,17 +47,22 @@ import {
   GitHubRequestError,
 } from '../../packages/github/dist/index.js';
 import {
-  executionMatrix,
   type ExpectedExecution,
+  executionMatrix,
   syntheticRepository,
 } from '../fixtures/execution-matrix';
 import {
+  verifyAgentSupplement,
+  verifyReferenceSteps,
+} from '../fixtures/feishu-agent';
+import {
+  agent,
   analysis,
   answer,
   code,
   db,
-  eventually,
   type ExecutionFixture,
+  eventually,
   executionFixture,
   fixedCommit,
   office,
@@ -173,11 +178,12 @@ function reportResult() {
 
 const cases: {
   row: ExpectedExecution;
-  source: string;
+  source: 'INTERNAL' | 'FEISHU' | 'GITHUB';
   unknownWrite?: boolean;
 }[] = [
   { row: smoke, source: 'INTERNAL' },
   { row: qa, source: 'FEISHU' },
+  { row: agent, source: 'FEISHU' },
   { row: office, source: 'FEISHU' },
   { row: office, source: 'FEISHU', unknownWrite: true },
   { row: analysis, source: 'FEISHU' },
@@ -234,19 +240,21 @@ for (const { row, source, unknownWrite } of cases) {
       ).toBeNull();
       const bootstrap = await gateway.bootstrap();
       expect(bootstrap.status).toBe(200);
-      const payload = (await bootstrap.json()) as {
-        attemptId: string;
-        smokeReference?: string;
-        instruction?: string;
-        request?: { commit: string };
-      };
-      expect(payload.attemptId).toBe(attempt.id);
-      if (row === smoke) expect(payload.smokeReference).toBe(reference);
-      if (row === qa) expect(payload.instruction === question).toBe(true);
+      const payload: unknown = await bootstrap.json();
+      expect(payload).toMatchObject({ attemptId: attempt.id });
+      if (row === smoke)
+        expect(payload).toMatchObject({ smokeReference: reference });
+      if (row === qa) expect(payload).toMatchObject({ instruction: question });
+      if (row === agent)
+        expect(payload).toEqual({
+          executionId: execution.id,
+          attemptId: attempt.id,
+          supplementVersion: 1,
+        });
       if (row.callbackMinutes === 17)
         expect((await gateway.bootstrap()).status).toBe(404);
       if (row === analysis) {
-        expect(payload.request?.commit).toBe(fixedCommit);
+        expect(payload).toMatchObject({ request: { commit: fixedCommit } });
         expect((await gateway.request('start')).status).toBe(200);
         const view = analysisView();
         expect((await gateway.request('view', view)).status).toBe(202);
@@ -257,6 +265,15 @@ for (const { row, source, unknownWrite } of cases) {
       expect(bound?.externalRunAttempt).toBe(1);
       const session = await gateway.session();
       expect((await session.crossProxy()).status).toBe(401);
+      if (row !== agent)
+        expect(
+          (
+            await session.reference({
+              name: 'cli_help',
+              arguments: { command: 'docs' },
+            })
+          ).status,
+        ).toBe(403);
       const model = await session.model();
       expect(model.status).toBe(200);
       const output = (await model.json()) as { output_text: string };
@@ -333,6 +350,10 @@ for (const { row, source, unknownWrite } of cases) {
           attemptId,
           result: { status: 'COMPLETED', answerText: output.output_text },
         };
+        if (row === agent) {
+          expect((await gateway.request('callback', result)).status).toBe(400);
+          result = await verifyReferenceSteps(f, gateway, session, attemptId);
+        }
       }
       for (const wrong of executionMatrix) {
         if (wrong === row) continue;
@@ -385,7 +406,7 @@ for (const { row, source, unknownWrite } of cases) {
         });
         expect(report.fixedCommit).toBe(fixedCommit);
       }
-      if (row === qa || row === office) {
+      if (row === qa || row === agent || row === office) {
         expect(f.replies).toHaveLength(0);
         await f.poll();
         await f.poll();
@@ -396,7 +417,11 @@ for (const { row, source, unknownWrite } of cases) {
         );
         expect(f.receipts.scoped).toBe(true);
         expect(f.replies).toEqual([
-          { messageId: reference, scoped: true, exactAnswer: row === qa },
+          {
+            messageId: reference,
+            scoped: true,
+            exactAnswer: row === qa || row === agent,
+          },
         ]);
         expect((await f.message(reference)).finalReply).toBe('SENT');
       } else if (row === smoke) {
@@ -443,7 +468,17 @@ isolated(
     expect(admissions.filter((item) => item.created)).toHaveLength(1);
     const id = crypto.randomUUID();
     await Promise.all([f.receive(id), f.receive(id)]);
+    const queued = await f.message(id);
+    expect(queued.kind).toBe('CHAT');
+    expect(queued.invocation.job).toBeNull();
+    expect(f.receipts.reactions).toHaveLength(0);
+    const results = await Promise.all([f.respond(), f.respond()]);
+    expect(results.filter((result) => result === 'codex')).toHaveLength(1);
+    expect(results.filter((result) => result === null)).toHaveLength(1);
+    expect(f.receipts.reactions).toEqual([id]);
     const first = await f.message(id);
+    expect(first.invocationId).toBe(queued.invocationId);
+    expect(first.id).toBe(queued.id);
     expect(first.kind).toBe('CODEX_FEISHU_QA');
     expect(Boolean(first.invocation.job)).toBe(true);
     const { appId, tenantKey } = f.scope;
@@ -500,7 +535,7 @@ isolated(
 );
 
 isolated(
-  'P2-B07 failed initial outbox rolls back message and Job, no legacy route or generic admission',
+  'P2-B07 failed responder outbox keeps the original message and rolls back the entire dispatch',
   async (f) => {
     const { workspaceId } = f.scope;
     let interrupted = 0;
@@ -515,19 +550,26 @@ isolated(
       },
     }) as unknown as PrismaClient;
     const id = crypto.randomUUID();
-    await expect(f.receive(id, question, true, failing)).rejects.toThrow(
-      'FEISHU_CODEX_ADMISSION_FAILED',
-    );
+    await f.receive(id);
+    const original = await f.message(id);
+    expect(await f.respond(failing)).toBe('stopped');
     expect(interrupted).toBe(1);
-    expect(await db.invocation.count({ where: { workspaceId } })).toBe(0);
+    expect(await db.invocation.count({ where: { workspaceId } })).toBe(1);
     expect(
-      await db.larkMessage.count({ where: { appId: f.scope.appId } }),
-    ).toBe(0);
+      await db.larkMessage.count({
+        where: {
+          appId: f.scope.appId,
+          processingState: 'FAILED',
+          codexEffort: null,
+          codexCardDelivery: 'SKIPPED',
+        },
+      }),
+    ).toBe(1);
     expect(await db.job.count({ where: { invocation: { workspaceId } } })).toBe(
       0,
     );
     expect(f.replies).toHaveLength(0);
-    for (const row of [qa, office]) {
+    for (const row of [qa, agent, office]) {
       await expect(
         createOrGetInvocationJob(f.prisma, {
           workspaceId,
@@ -545,10 +587,17 @@ isolated(
       ).rejects.toThrow('Feishu Codex requires an admitted Lark message');
     }
     await f.receive(id);
-    expect((await f.message(id)).kind).toBe('CODEX_FEISHU_QA');
+    expect(await f.respond()).toBeNull();
+    expect(await f.message(id)).toEqual(original);
+    expect(f.receipts.reactions).toEqual([id]);
     expect(
       await db.outboxEvent.count({
         where: { job: { invocation: { workspaceId } } },
+      }),
+    ).toBe(0);
+    expect(
+      await db.auditEvent.count({
+        where: { workspaceId, action: 'lark.responder_failed' },
       }),
     ).toBe(1);
   },
@@ -1117,12 +1166,71 @@ isolated(
 );
 
 isolated(
+  '工具往返不提前消费新补充，跨轮凭据、历史和未交还结果的回调均拒绝',
+  verifyAgentSupplement,
+);
+
+isolated('F03 已开窗的同线程补充到达原问答，不能再次分诊入队', async (f) => {
+  const root = crypto.randomUUID();
+  const job = await f.submit(qa, root);
+  const active = await f.dispatch(job);
+  if (!active.executionId || !active.attemptId)
+    throw new Error('Missing execution');
+  const followup = '请同时解释任务重放的影响。';
+  const gateway = runnerGateway(f, active.executionId, false, followup);
+  expect((await gateway.bootstrap()).status).toBe(200);
+  const next = crypto.randomUUID();
+  await f.receive(next, followup, true, f.prisma, root);
+  const child = await f.message(next);
+  expect(child.kind).toBe('SUPPLEMENT');
+  expect(child.invocation.job).toBeNull();
+  expect(await f.respond()).toBeNull();
+  const session = await gateway.session();
+  expect((await session.model()).status).toBe(200);
+  expect(gateway.calls.safe).toBe(true);
+  expect(
+    await (
+      await gateway.request('codex/session', {
+        attemptId: active.attemptId,
+        completedGeneration: 1,
+      })
+    ).json(),
+  ).toEqual({ final: true });
+  expect(
+    (
+      await gateway.request('callback', {
+        attemptId: active.attemptId,
+        generation: 1,
+        result: { status: 'COMPLETED', answerText: answer },
+      })
+    ).status,
+  ).toBe(202);
+  expect(
+    await f.prisma.larkMessage.count({
+      where: {
+        id: child.id,
+        supplementState: 'CONSUMED',
+        responderBinding: null,
+        supplementExecutionId: active.executionId,
+      },
+    }),
+  ).toBe(1);
+  expect(
+    await f.prisma.job.count({
+      where: { invocation: { workspaceId: f.scope.workspaceId } },
+    }),
+  ).toBe(1);
+  expect(f.actions.runs.size).toBe(1);
+});
+
+isolated(
   'P2-C04 same-thread FIFO and independent thread progress',
   async (f) => {
     const root = crypto.randomUUID();
     const first = await f.submit(qa, root);
     const next = crypto.randomUUID();
     await f.receive(next, question, true, f.prisma, root);
+    expect(await f.respond()).toBe('codex');
     const second = (await f.message(next)).invocation.job?.id;
     if (!second) throw new Error('Missing same-thread Job');
     const independent = await f.submit(qa);
@@ -1640,6 +1748,8 @@ for (const row of [code, analysis]) {
           expect(calls.cancelRun).toBe(0);
           const successor = await f.dispatch(next);
           expect(successor.status).toBe('dispatched');
+          if (!successor.executionId)
+            throw new Error('Missing successor execution');
           resume();
           expect(await pending).toBe(0);
           expect(await reconciler.reconcileOnce()).toBe(0);
@@ -1711,6 +1821,8 @@ isolated(
       await processExecutionControl(release, f.deps);
       const successor = await f.dispatch(next);
       expect(successor.status).toBe('dispatched');
+      if (!successor.executionId)
+        throw new Error('Missing successor execution');
       expect((await f.stored(next)).conversationKey).toBe(job.conversationKey);
       const before = await f.stored(job.id);
       await Promise.all([
@@ -1809,10 +1921,23 @@ for (const row of executionMatrix) {
         reconciler.stop();
       }
       const active = await running(f, row);
+      const agentSession =
+        row === agent ? await active.gateway.session() : undefined;
+      if (agentSession) expect((await agentSession.model()).status).toBe(200);
       f.deps.feishuCodexEnabled = false;
       f.deps.analysisEnabled = false;
       f.deps.smokeWorkspaceId = '';
       const control = await cancel(f, active.jobId);
+      if (agentSession) {
+        expect(
+          (
+            await agentSession.reference({
+              name: 'cli_help',
+              arguments: { command: 'docs' },
+            })
+          ).status,
+        ).toBe(403);
+      }
       const repeat = await cancel(f, active.jobId);
       expect(repeat).toEqual(control);
       expect((await processExecutionControl(control, f.deps)).status).toBe(
@@ -1925,7 +2050,7 @@ for (const row of executionMatrix) {
       const { controller } = f.actions.adapter(row.id);
       let starts = 0;
       const codes =
-        row === qa || row === office
+        row === qa || row === agent || row === office
           ? [400, 401, 403, 404, 422, 503, 0]
           : [403, 0];
       for (const status of codes) {
@@ -1942,7 +2067,7 @@ for (const row of executionMatrix) {
         const attempt = await f.dispatch(jobId);
         const failed =
           row === code ||
-          ((row === qa || row === office) &&
+          ((row === qa || row === agent || row === office) &&
             [400, 401, 403, 404, 422].includes(status));
         expect(attempt.status).toBe(failed ? 'failed' : 'dispatched');
         const job = await f.stored(jobId);
@@ -1990,7 +2115,7 @@ isolated(
       'retry_scheduled',
       'failed',
       'skipped',
-    ]) {
+    ] as const) {
       expect((await f.dispatch(jobId)).status).toBe(status);
     }
     expect(starts).toBe(3);
@@ -2048,7 +2173,7 @@ async function completeOriginalCodeRun(f: ExecutionFixture, jobId: string) {
   ).toBe(1);
 }
 
-for (const source of ['GITHUB', 'FEISHU']) {
+for (const source of ['GITHUB', 'FEISHU'] as const) {
   isolated(
     `P2-PR-05 Z03 the ${source} queue preserves a Run bound before dispatch returns 503`,
     async (f) => {
@@ -2169,7 +2294,7 @@ for (const cancelled of [false, true]) {
   );
 }
 
-for (const row of [smoke, qa, office]) {
+for (const row of [smoke, qa, agent, office]) {
   isolated(
     `P2-F03 bootstrap deadline B is independent of the callback window: ${row.id}`,
     async (f) => {
@@ -2187,10 +2312,12 @@ for (const row of [smoke, qa, office]) {
               feishu:
                 row === qa
                   ? f.scope
-                  : {
-                      ...f.scope,
-                      office: { memberId: f.actorId, groupChatId: f.chatId },
-                    },
+                  : row === agent
+                    ? { ...f.scope, agent: true as const }
+                    : {
+                        ...f.scope,
+                        office: { memberId: f.actorId, groupChatId: f.chatId },
+                      },
             };
       expect(
         await consumeExecutionBootstrapCapability(
@@ -2248,9 +2375,16 @@ isolated(
     };
     for (const row of executionMatrix) {
       const current = await running(f, row);
+      const where = { id: current.executionId };
+      // 新 Agent 领取时已开启补充轮次。只清空能力会留下不合法的绑定，数据库必须拒绝。
+      if (row === agent)
+        await expect(
+          Promise.resolve(db.execution.update({ where, data: empty })),
+        ).rejects.toThrow('Execution_codex_supplement_phase_check');
+      // 历史空快照早于补充协议，构造样本时也要移除该协议的运行状态。
       await db.execution.update({
-        where: { id: current.executionId },
-        data: empty,
+        where,
+        data: { ...empty, codexSupplementPhase: null },
       });
       const before = f.actions.adapter(row.id).calls.lookup;
       const control = await cancel(f, current.jobId);
@@ -2546,7 +2680,7 @@ for (const window of ['write-authorization', 'final-read'] as const) {
           const nextJob = await f.stored(next);
           expect(nextJob.conversationKey).toBe(job.conversationKey);
           expect(nextJob.status).toBe('RUNNING');
-          expect(nextOwner).toBeTruthy();
+          if (!nextOwner) throw new Error('Missing successor execution');
           expect(await f.owner(job.conversationKey)).toBe(nextOwner);
         }
       },
@@ -2976,6 +3110,8 @@ for (const row of [code, analysis]) {
         expect(await f.owner(job.conversationKey)).toBeNull();
         const successor = await f.dispatch(next);
         expect(successor.status).toBe('dispatched');
+        if (!successor.executionId)
+          throw new Error('Missing successor execution');
         expect((await processExecutionControl(control, resumed)).status).toBe(
           'skipped',
         );

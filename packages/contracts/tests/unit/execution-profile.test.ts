@@ -102,8 +102,8 @@ test('P2-A03/A04: full directory and explicit ID are mandatory', () => {
   }
 });
 
-test('P2-A05/A06: six allowed source pairs and exact workflow identities', () => {
-  expect(executionProfiles).toHaveLength(5);
+test('P2-A05/A06: seven allowed source pairs and exact workflow identities', () => {
+  expect(executionProfiles).toHaveLength(6);
   let admitted = 0;
   for (const row of executionMatrix) {
     const snapshot = createAdmittedSnapshot(row.id, row.sources[0]);
@@ -134,7 +134,7 @@ test('P2-A05/A06: six allowed source pairs and exact workflow identities', () =>
       }
     }
   }
-  expect(admitted).toBe(6);
+  expect(admitted).toBe(7);
 });
 
 test('P2-B10: only compatible v1 metadata may drift and no snapshot is upgraded', () => {

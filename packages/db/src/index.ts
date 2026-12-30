@@ -48,6 +48,11 @@ export * from './lark-office-execution';
 export * from './lark-office-notice';
 export * from './lark-office-run';
 export * from './lark-pull-request';
+export {
+  advanceLarkResponder,
+  failLarkResponder,
+  isLarkResponderText,
+} from './lark-responder';
 export * from './lark-task-control';
 export * from './lark-task-control-command';
 export {

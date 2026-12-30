@@ -16,7 +16,10 @@ function isOfficeNamespace(
   return namespace === officeNamespace || namespace === officeNamespacePrefix;
 }
 
-function officeToolName(name: string | undefined, namespace?: string | null) {
+export function officeToolName(
+  name: string | undefined,
+  namespace?: string | null,
+) {
   if (!name) return undefined;
   const shortName = isOfficeNamespace(namespace)
     ? name
@@ -59,27 +62,38 @@ const toolParameters = {
   }
 >;
 
-function officeTool(name: OfficeToolName, wireName: string = name) {
-  const tool = toolParameters[name];
+type ToolDefinition = {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+};
+
+function officeTool(tool: ToolDefinition, wireName = tool.name) {
   return {
     type: 'function',
     name: wireName,
     description: tool.description,
     strict: false,
-    parameters: {
-      type: 'object',
-      properties: tool.properties,
-      required: tool.required,
-      additionalProperties: false,
-    },
+    parameters: tool.inputSchema,
   };
 }
+
+const officeDefinitions = names.options.map((name) => ({
+  name,
+  description: toolParameters[name].description,
+  inputSchema: {
+    type: 'object',
+    properties: toolParameters[name].properties,
+    required: toolParameters[name].required,
+    additionalProperties: false,
+  },
+}));
 
 const offeredTool = z.object({
   type: z.string(),
   name: z.string().optional(),
 });
-const offeredTools = z
+export const offeredTools = z
   .array(offeredTool.extend({ tools: z.array(offeredTool).max(30).optional() }))
   .max(30);
 
@@ -93,15 +107,20 @@ type OfficeToolDeclaration =
       tools: OfficeFunction[];
     };
 
-function officeTools(declarations: z.infer<typeof offeredTools>) {
+// CLI 只提供传输层命名形式。描述、参数与权限均由当前工作流的服务端登记表决定。
+export function officeTools(
+  declarations: z.infer<typeof offeredTools>,
+  definitions: readonly ToolDefinition[] = officeDefinitions,
+) {
   const seen = new Set<OfficeToolName>();
   const result: OfficeToolDeclaration[] = [];
   for (const declaration of declarations) {
     if (declaration.type === 'function') {
       const name = officeToolName(declaration.name);
-      if (!name || seen.has(name)) continue;
+      const definition = definitions.find((item) => item.name === name);
+      if (!name || !definition || seen.has(name)) continue;
       seen.add(name);
-      result.push(officeTool(name, declaration.name));
+      result.push(officeTool(definition, declaration.name));
     } else if (
       declaration.type === 'namespace' &&
       isOfficeNamespace(declaration.name)
@@ -110,9 +129,10 @@ function officeTools(declarations: z.infer<typeof offeredTools>) {
       for (const member of declaration.tools ?? []) {
         if (member.type !== 'function') continue;
         const name = officeToolName(member.name, declaration.name);
-        if (!name || seen.has(name)) continue;
+        const definition = definitions.find((item) => item.name === name);
+        if (!name || !definition || seen.has(name)) continue;
         seen.add(name);
-        tools.push(officeTool(name));
+        tools.push(officeTool(definition));
       }
       if (tools.length)
         result.push({
@@ -140,7 +160,7 @@ const textContent = z
       ? imageFree.refusal !== undefined
       : imageFree.text !== undefined,
   );
-const conversation = z
+export const officeConversation = z
   .array(
     z.union([
       z.object({
@@ -183,7 +203,7 @@ const conversation = z
   )
   .max(120);
 
-function sharedDocumentOutput(output: string | z.infer<typeof textContent>[]) {
+export function mcpTextOutput(output: string | z.infer<typeof textContent>[]) {
   if (typeof output === 'string') return output;
   const [first, second] = output;
   if (output.length === 1 && first?.type === 'input_text') return first.text;
@@ -227,7 +247,7 @@ export function officeModelRequest(
 ) {
   if (body.previous_response_id != null || body.conversation != null)
     return null;
-  const transcript = conversation.safeParse(body.input);
+  const transcript = officeConversation.safeParse(body.input);
   const offered = offeredTools.safeParse(body.tools ?? []);
   if (!transcript.success || !offered.success) return null;
   const tools = officeTools(offered.data);
@@ -293,7 +313,7 @@ export function officeModelRequest(
       returned.add(item.call_id);
       let document: string | undefined;
       if (calls.get(item.call_id) && sharedDocumentHash) {
-        document = sharedDocumentOutput(item.output);
+        document = mcpTextOutput(item.output);
         if (
           document === undefined ||
           createHash('sha256').update(document).digest('hex') !==

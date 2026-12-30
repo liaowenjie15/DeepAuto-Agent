@@ -282,6 +282,20 @@ export function inspectConfiguration(
     const authorized = groups(worker.LARK_ALLOWED_GROUP_CHAT_IDS);
     const pilotEnabled = gateway.LARK_CODEX_PILOT_ENABLED === 'true';
     check(
+      'worker.responder',
+      pilotEnabled
+        ? Boolean(
+            consumer?.LARK_OAUTH_REDIRECT_URI &&
+              consumer.DEEPAUTO_CODEX_MODEL &&
+              consumer.DEEPAUTO_CODEX_UPSTREAM_API_KEY &&
+              /\/responses\/?$/.test(
+                consumer.DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL ?? '',
+              ),
+          )
+        : undefined,
+      'INVALID_CONFIGURATION',
+    );
+    check(
       'feishu.identity',
       [
         'LARK_APP_ID',

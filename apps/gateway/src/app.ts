@@ -1,14 +1,13 @@
 import {
   type CodexFeishuGeneration,
+  codexFeishuAgentCallbackSchema,
   codexFeishuCallbackSchema,
   codexFeishuCapabilityId,
   codexFeishuOfficeCallbackSchema,
   codexFeishuOfficeCapabilityId,
-  codexFeishuRunAttempt,
   codexFeishuSupplementVersion,
   codexSmokeCallbackSchema,
   codexSmokeCapabilityId,
-  codexSmokeRunAttempt,
   defaultExecutionCapabilityId,
   executionEventSchema,
   executionProgressRequestSchema,
@@ -38,7 +37,6 @@ import {
 } from '@deepauto/db';
 import {
   deepAutoReceiptMarker,
-  type GitHubActionsOidcClaims,
   type GitHubActionsOidcTokenVerifier,
   type GitHubActionsOidcTrustPolicy,
   type GitHubIssueCommentPublisher,
@@ -56,7 +54,6 @@ import {
   normalizeGitHubIssueComment,
   normalizeGitHubPullRequestReviewComment,
   verifyExecutionProxyToken,
-  verifyGitHubActionsOidcToken,
   verifyGitHubWebhookSignature,
   verifyPrReviewProxyToken,
 } from '@deepauto/github';
@@ -88,7 +85,13 @@ import {
   hasGitHubExecutionControlPrefix,
   parseGitHubExecutionControlCommand,
 } from './execution-control-command';
-import { matchesWorkflowTrustPolicy } from './execution-identity';
+import {
+  bearerToken,
+  createWorkflowVerifier,
+  matchesWorkflowTrustPolicy,
+  verifyActionsRequest,
+} from './execution-identity';
+import { agentToolDeclarations, handleAgentTool } from './feishu-agent';
 import { admitGitHubAutomationComment } from './github-automation-ingress';
 import {
   type LarkOAuthConfiguration,
@@ -231,33 +234,10 @@ export type GatewayConfiguration = {
   larkOAuth?: LarkOAuthConfiguration;
 };
 
-function bearerToken(value: string | undefined): string | null {
-  const match = /^Bearer\s+(.+)$/i.exec(value ?? '');
-  return match?.[1]?.trim() || null;
-}
-
 function isPrReviewCommand(instruction: string): boolean {
   return /^(?:review(?:\s+(?:pr|pull request))?|审查(?:\s*PR)?)$/i.test(
     instruction.trim(),
   );
-}
-
-async function verifyActionsRequest(
-  authorization: string | undefined,
-  configuration: GitHubActionsGatewayConfiguration,
-): Promise<GitHubActionsOidcClaims | null> {
-  const token = bearerToken(authorization);
-  if (!token) return null;
-
-  try {
-    return await verifyGitHubActionsOidcToken(
-      token,
-      configuration.oidcTrustPolicy,
-      configuration.verifyOidcToken,
-    );
-  } catch {
-    return null;
-  }
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
@@ -336,6 +316,8 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       ![workspaceId, appId, tenantKey].every(
         (value) => typeof value === 'string' && value.trim(),
       ) ||
+      feishu.scope.office ||
+      feishu.scope.agent ||
       !matchesWorkflowTrustPolicy(codexFeishuCapabilityId, policy) ||
       configuration.githubActions?.oidcTrustPolicy.workflowRef ===
         policy.workflowRef
@@ -390,55 +372,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
     );
   }
 
-  async function workflowRun(
-    authorization: string | undefined,
-  ): Promise<ExecutionRunIdentity | null> {
-    const codeClaims =
-      configuration.githubActions &&
-      (await verifyActionsRequest(authorization, configuration.githubActions));
-    const smokeClaims =
-      !codeClaims &&
-      smoke &&
-      (await verifyActionsRequest(authorization, smoke));
-    const feishuClaims =
-      !codeClaims &&
-      !smokeClaims &&
-      feishu &&
-      (await verifyActionsRequest(authorization, feishu));
-    const officeClaims =
-      !codeClaims &&
-      !smokeClaims &&
-      !feishuClaims &&
-      office &&
-      (await verifyActionsRequest(authorization, office));
-    const claims = codeClaims || smokeClaims || feishuClaims || officeClaims;
-    if (
-      !claims ||
-      !/^[1-9]\d*$/.test(String(claims.run_id)) ||
-      !Number.isSafeInteger(Number(claims.run_id)) ||
-      (smokeClaims && claims.run_attempt !== codexSmokeRunAttempt) ||
-      ((feishuClaims || officeClaims) &&
-        claims.run_attempt !== codexFeishuRunAttempt)
-    )
-      return null;
-
-    return {
-      externalRunId: BigInt(claims.run_id),
-      externalRunAttempt: claims.run_attempt,
-      ...(codeClaims
-        ? {
-            codeRepositoryId: String(codeClaims.repository_id),
-            codeRepository: codeClaims.repository,
-          }
-        : {}),
-      smokeWorkspaceId: smokeClaims ? smoke?.workspaceId : undefined,
-      ...(officeClaims
-        ? { feishu: office?.scope }
-        : feishuClaims
-          ? { feishu: feishu?.scope }
-          : {}),
-    };
-  }
+  const workflowRun = createWorkflowVerifier(configuration);
 
   mountCodeTaskRoutes(app, configuration, workflowRun, readBoundedJson);
   if (configuration.attachments)
@@ -801,7 +735,11 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         (!run.codeRepositoryId || !body.data.baseSha)
       )
         return context.json({ error: 'invalid bootstrap payload' }, 400);
-      if (body.data.supplementVersion && (!run.feishu || run.feishu.office))
+      if (
+        (body.data.supplementVersion && (!run.feishu || run.feishu.office)) ||
+        (run.feishu?.agent &&
+          body.data.supplementVersion !== codexFeishuSupplementVersion)
+      )
         return context.json({ error: 'invalid bootstrap payload' }, 400);
       const supplementPilot =
         body.data.supplementVersion && feishu?.supplementPilot;
@@ -850,13 +788,19 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       )
         return context.json({ error: 'execution is unavailable' }, 404);
 
-      const payload = run.feishu?.office
-        ? await officeService?.bootstrap(
-            bootstrap.executionId,
-            bootstrap.attemptId,
-            run,
-          )
-        : bootstrap;
+      const payload = run.feishu?.agent
+        ? {
+            executionId: bootstrap.executionId,
+            attemptId: bootstrap.attemptId,
+            supplementVersion: codexFeishuSupplementVersion,
+          }
+        : run.feishu?.office
+          ? await officeService?.bootstrap(
+              bootstrap.executionId,
+              bootstrap.attemptId,
+              run,
+            )
+          : bootstrap;
       if (!payload)
         return context.json({ error: 'execution is unavailable' }, 404);
       context.header('Cache-Control', 'no-store');
@@ -923,6 +867,8 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
           body: await readBoundedJson(context.req.raw, 1024, {}),
         });
         if (session instanceof Response) return session;
+        if (run.feishu.agent && !session)
+          return context.json({ error: 'execution is unavailable' }, 409);
         generation = session;
       }
 
@@ -946,7 +892,12 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         feishuRun:
           run.feishu && !run.feishu.office
             ? generation
-              ? { ...boundRun, attemptId: bootstrap.attemptId, generation }
+              ? {
+                  ...boundRun,
+                  attemptId: bootstrap.attemptId,
+                  generation,
+                  ...(run.feishu.agent && { agent: true }),
+                }
               : boundRun
             : undefined,
         officeRun: run.feishu?.office
@@ -958,6 +909,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         baseUrl: proxy.publicBaseUrl,
         ...(run.smokeWorkspaceId || run.feishu ? { model: proxy.model } : {}),
         ...(generation && { generation }),
+        ...(run.feishu?.agent && { tools: agentToolDeclarations }),
         accessToken,
         expiresAt: expiresAt.toISOString(),
       });
@@ -1124,6 +1076,19 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       );
     },
   );
+
+  app.post('/codex/proxy/v1/feishu-agent/tool', async (context) => {
+    if (!feishu || !feishuProxy) return context.notFound();
+    const token = bearerToken(context.req.header('authorization'));
+    if (!token) return context.json({ error: 'invalid proxy token' }, 401);
+    return handleAgentTool({
+      configuration,
+      service: executionService,
+      token,
+      proxy: feishuProxy,
+      readBody: () => readBoundedJson(context.req.raw, 2048),
+    });
+  });
 
   app.post('/codex/proxy/v1/lark-office/tool', async (context) => {
     if (!officeService || !officeProxy) return context.notFound();
@@ -1369,7 +1334,10 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         }
       }
       if (run.feishu) {
-        const body = codexFeishuCallbackSchema.safeParse(
+        const schema = run.feishu.agent
+          ? codexFeishuAgentCallbackSchema
+          : codexFeishuCallbackSchema;
+        const body = schema.safeParse(
           await readBoundedJson(context.req.raw, 32 * 1024),
         );
         if (!body.success)

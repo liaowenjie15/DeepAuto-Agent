@@ -17,6 +17,7 @@ import {
 const host = '127.0.0.1';
 const proxyPath = '/codex/proxy/v1/responses';
 const officePath = '/codex/proxy/v1/lark-office/tool';
+const agentPath = '/codex/proxy/v1/feishu-agent/tool';
 const prefix = '/github/actions/executions/';
 const executionId = 'synthetic_1-A';
 const base = {
@@ -172,6 +173,7 @@ test('B02–B04 forward the same Request and Response exactly once only on allow
     ['GET', '/debug'],
     ['GET', '/'],
     ['POST', officePath],
+    ['POST', agentPath],
   ] as const) {
     const response = await handle(
       new Request(localUrl(1, path), { method }),
@@ -188,6 +190,14 @@ test('B02–B04 forward the same Request and Response exactly once only on allow
   expect(received === officeRequest).toBe(true);
   expect(timeouts).toEqual([120, 230]);
   expect(calls).toBe(5);
+  const agentRequest = new Request(localUrl(1, agentPath), { method: 'POST' });
+  expect(
+    (await createActionsIngress(runtime, true)(agentRequest, server)).status,
+  ).toBe(404);
+  const agent = createActionsIngress(runtime, false, true);
+  expect((await agent(officeRequest, server)).status).toBe(404);
+  expect(await agent(agentRequest, server)).toBe(result);
+  expect(received).toBe(agentRequest);
 });
 
 test('B04 and F06 only configured office routes reach original authorization', async () => {

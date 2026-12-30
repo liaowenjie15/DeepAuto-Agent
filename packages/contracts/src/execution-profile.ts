@@ -10,6 +10,8 @@ import {
   validateExecutionCapabilityRegistry,
 } from './capability-registry';
 import {
+  codexFeishuAgentAudience,
+  codexFeishuAgentCapabilityId,
   codexFeishuAudience,
   codexFeishuCapabilityId,
   codexFeishuRunAttempt,
@@ -25,7 +27,7 @@ import {
   codexSmokeRunAttempt,
 } from './codex-smoke';
 
-// All five profiles share this finite grace period after their own callback TTL.
+// 每种能力按自己的回调期限到期，之后共享有限的对账宽限期。
 export const executionReconciliationGraceMilliseconds =
   codexSmokeReconciliationGraceMilliseconds;
 
@@ -84,6 +86,15 @@ const bindings = {
     dispatchFailure: 'feishu-rejection',
     queuedPolicy: 'current',
   },
+  [codexFeishuAgentCapabilityId]: {
+    ...codex,
+    identity: 'CODEX_FEISHU_QA',
+    audience: codexFeishuAgentAudience,
+    runTitlePrefix: 'DeepAuto Feishu Agent',
+    runAttempt: codexFeishuRunAttempt,
+    dispatchFailure: 'feishu-rejection',
+    queuedPolicy: 'current',
+  },
   [codexFeishuOfficeCapabilityId]: {
     ...codex,
     identity: 'CODEX_FEISHU_OFFICE',
@@ -131,6 +142,8 @@ export function createExecutionProfiles(
       registry.map((policy) => {
         Object.freeze(policy.allowedSources);
         Object.freeze(policy.validationTargets);
+        if (policy.id === codexFeishuAgentCapabilityId)
+          Object.freeze(policy.tools);
         return Object.freeze({
           id: policy.id,
           policy: Object.freeze(policy),

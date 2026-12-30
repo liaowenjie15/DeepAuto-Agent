@@ -1,7 +1,7 @@
 import {
-  codexFeishuCapabilityId,
   codexFeishuOfficeCapabilityId,
   codexFeishuPilotTextSchema,
+  isFeishuQuestionCapability,
   officeReadSource,
 } from '@deepauto/contracts';
 import {
@@ -53,6 +53,7 @@ import { codeTaskFailure } from './lark-feedback-run';
 import { deliverOfficeNotices } from './lark-office-notice';
 import { processOfficeMessage } from './lark-office-runtime';
 import { selectCodexFeishuReaction, selectLarkReaction } from './lark-reaction';
+import { processLarkResponder } from './lark-responder';
 
 export { deliverNextFeedbackNotice } from './lark-delivery';
 export type LarkChatRuntime = { close(): Promise<void> };
@@ -201,6 +202,7 @@ export function startLarkChatRuntime(
       },
       select: {
         senderOpenId: true,
+        responderBinding: true,
         kind: true,
         chatType: true,
         chatId: true,
@@ -218,7 +220,7 @@ export function startLarkChatRuntime(
       select: { id: true },
     });
     if (
-      message.kind === 'SUPPLEMENT' &&
+      (message.kind === 'SUPPLEMENT' || message.responderBinding) &&
       (!member ||
         (message.chatType === 'GROUP' &&
           !configuration.allowedGroupChatIds?.includes(message.chatId)))
@@ -229,7 +231,7 @@ export function startLarkChatRuntime(
           appId: configuration.appId,
           tenantKey: configuration.tenantKey,
           invocation: { workspaceId },
-          kind: 'SUPPLEMENT',
+          kind: message.kind,
           [receipt]: 'PENDING',
         },
         data: { [receipt]: 'SKIPPED' },
@@ -409,6 +411,7 @@ export function startLarkChatRuntime(
         appId: configuration.appId,
         tenantKey: configuration.tenantKey,
         acknowledgement: 'PENDING',
+        responderBinding: null,
         contextSource: { not: 'FEEDBACK' },
         kind: {
           in: [
@@ -633,7 +636,7 @@ export function startLarkChatRuntime(
         }
         const text =
           execution?.status === 'COMPLETED' &&
-          execution.capabilityId === codexFeishuCapabilityId
+          isFeishuQuestionCapability(execution.capabilityId)
             ? execution.answerText
             : execution?.status === 'TIMED_OUT'
               ? '本次 Codex 问答超时。'
@@ -816,7 +819,7 @@ export function startLarkChatRuntime(
   }
 
   async function processQueued(officeManagement?: boolean): Promise<void> {
-    // The persisted ACK/final delivery pump also runs without a model provider.
+    // 只负责回执的 Worker 不能抢占需要模型分诊的任务。
     if (!('responsesUrl' in configuration)) return;
     const message = await dependencies.claimNextLarkMessage(prisma, {
       ...configuration,
@@ -824,6 +827,16 @@ export function startLarkChatRuntime(
       officeManagement,
     });
     if (!message) return;
+    if (message.responder) {
+      const outcome = await processLarkResponder(
+        prisma,
+        configuration,
+        codexReceipts ? configuration : undefined,
+        client,
+        message,
+      );
+      if (outcome !== 'local') return;
+    }
     if (message.kind === 'FEEDBACK') {
       if (!feedback) throw new Error('Feedback runtime unavailable');
       await processFeedback(message, feedback);

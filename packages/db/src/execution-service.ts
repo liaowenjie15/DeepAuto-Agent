@@ -2,9 +2,10 @@ import {
   type CodexFeishuCallback,
   type CodexFeishuGeneration,
   type CodexSmokeCallback,
+  codexFeishuAgentCallbackSchema,
   codexFeishuCallbackSchema,
-  codexFeishuCapabilityId,
   codexFeishuOfficeCapabilityId,
+  codexFeishuQuestionIds,
   codexFeishuRunAttempt,
   codexSmokeCallbackSchema,
   codexSmokeCapabilityId,
@@ -18,6 +19,7 @@ import {
   executionReconciliationGraceMilliseconds,
   executionResultSchema,
   isFeishuCodexCapability,
+  isFeishuQuestionCapability,
 } from '@deepauto/contracts';
 import {
   type ExecutionBinding,
@@ -597,15 +599,23 @@ export async function acceptCodexSmokeCallback(
 
 export async function acceptCodexFeishuCallback(
   prisma: PrismaClient,
-  input: CodexFeishuCallback & { executionId: string; now?: Date },
+  input: CodexFeishuCallback & {
+    executionId: string;
+    now?: Date;
+    version?: string;
+  },
   run: ExecutionRunIdentity & { feishu: FeishuExecutionScope },
 ): Promise<ExecutionCallbackResult> {
   if (run.feishu.office || run.externalRunAttempt !== codexFeishuRunAttempt)
     return { accepted: false };
-  const callback = codexFeishuCallbackSchema.parse({
+  const schema = run.feishu.agent
+    ? codexFeishuAgentCallbackSchema
+    : codexFeishuCallbackSchema;
+  const callback = schema.parse({
     attemptId: input.attemptId,
     result: input.result,
     generation: input.generation,
+    ...(input.version !== undefined && { version: input.version }),
   });
   return acceptCodexQuestionCallback(
     prisma,
@@ -894,7 +904,7 @@ async function acceptExecutionCallbackWithOptions(
         execution.capabilityId === 'repository.change-pr.v1') &&
       attempt.number <= maximumAutomaticRetries;
     let cancellationRequested = false;
-    const codexQuestion = execution.capabilityId === codexFeishuCapabilityId;
+    const codexQuestion = isFeishuQuestionCapability(execution.capabilityId);
     if (
       options.rejectCancellation ||
       mayRetry ||
@@ -1266,7 +1276,7 @@ const questionScope: Prisma.ExecutionWhereInput = {
   capabilityId: {
     in: [
       codexSmokeCapabilityId,
-      codexFeishuCapabilityId,
+      ...codexFeishuQuestionIds,
       codexFeishuOfficeCapabilityId,
     ],
   },

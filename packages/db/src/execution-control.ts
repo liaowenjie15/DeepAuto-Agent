@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { codexFeishuCapabilityId } from '@deepauto/contracts';
+import { isFeishuQuestionCapability } from '@deepauto/contracts';
 import {
   type ExecutionBinding,
   executionBindingSelect,
@@ -559,7 +559,7 @@ export async function recordExternalExecutionTerminalStatus(
 
     if (execution.codeBindingId)
       await settleCodeTask(transaction, execution.id);
-    if (execution.capabilityId === codexFeishuCapabilityId)
+    if (isFeishuQuestionCapability(execution.capabilityId))
       await settleLarkCodexSupplements(transaction, execution.id, 'reconciled');
 
     const updatedAttempt = await transaction.jobAttempt.updateMany({

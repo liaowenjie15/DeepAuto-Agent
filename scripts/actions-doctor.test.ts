@@ -385,6 +385,15 @@ test('C06 Feishu compares both identities, Redis DB and admission independently 
   });
   f.deps.database = async (input) =>
     input.memberId === 'member' ? 'OK' : 'MEMBER_UNAVAILABLE';
+  const withoutResponder = await runActionsDoctor(args, f.deps);
+  expect(withoutResponder.exitCode).toBe(1);
+  Object.assign(f.worker, {
+    LARK_OAUTH_REDIRECT_URI: f.gateway.LARK_OAUTH_REDIRECT_URI,
+    DEEPAUTO_CODEX_MODEL: 'synthetic-responder',
+    DEEPAUTO_CODEX_UPSTREAM_RESPONSES_URL:
+      'https://model.example.test/responses',
+    DEEPAUTO_CODEX_UPSTREAM_API_KEY: sentinel,
+  });
   const enabled = await runActionsDoctor(args, f.deps);
   expect(enabled.exitCode).toBe(0);
   expect(enabled.report.pilotAdmission).toBe('enabled');

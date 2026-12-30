@@ -1,6 +1,10 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+// CI 在安装依赖之前执行本检查。涉及注册表的结构化核对在 verify:capabilities 中完成。
+export const agentRunner = '.github/scripts/feishu-agent-runner.mjs';
+export const feishuRuntime = '.github/scripts/feishu-codex-runtime.mjs';
+
 const EXECUTION_WORKFLOW_PATH = '.github/workflows/deepauto-execute.yml';
 const CODE_TASK_SUPPLEMENT_PATH = '.github/scripts/code-task-supplement.mjs';
 const CODEX_SMOKE_WORKFLOW_PATH = '.github/workflows/codex.yml';
@@ -291,12 +295,48 @@ export function inspectWorkflowBoundary(root: string): string[] {
     }
   }
 
+  const runtimePath = join(root, feishuRuntime);
+  const runtime = existsSync(runtimePath)
+    ? readFileSync(runtimePath, 'utf8')
+    : '';
+  const agentPath = '.github/workflows/deepauto-feishu-agent.yml';
+  if (existsSync(join(root, agentPath))) {
+    const read = (path: string) => readFileSync(join(root, path), 'utf8');
+    const workflow = read(agentPath);
+    const runner = existsSync(join(root, agentRunner)) ? read(agentRunner) : '';
+    const source = [workflow, runner, runtime].join('\n');
+    if (
+      !hasRequiredExecutionInput(workflow) ||
+      !/^permissions: \{\}$/m.test(workflow) ||
+      !workflow.includes('id-token: write') ||
+      /^\s*(?!id-token:)[a-z-]+:\s*(?:read|write)\s*$/m.test(workflow) ||
+      !workflow.includes('github.sha == github.workflow_sha') ||
+      !workflow.includes("github.ref == 'refs/heads/main'") ||
+      !workflow.includes("github.run_attempt == '1'") ||
+      !workflow.includes(`run: bun --no-env-file ${agentRunner}`) ||
+      !runner.includes('deepauto-codex-feishu-agent-v1') ||
+      !runner.includes('enabled_tools = ["read_skill", "cli_help"]') ||
+      !runner.includes('/codex/proxy/v1/feishu-agent/tool') ||
+      !/'exec',\s*'--ephemeral',\s*'--sandbox',\s*'read-only'/.test(runtime) ||
+      /lark_cli|lark_batch|lark-office\/tool|\.\.\.process\.env/.test(source)
+    )
+      errors.push(`${agentPath}: expected an isolated reference-only Agent`);
+    if (
+      /upload-artifact|GITHUB_STEP_SUMMARY|--add-dir|--dangerously-bypass-|LARKSUITE_CLI_USER_ACCESS_TOKEN|\$\{\{\s*inputs\.bootstrap_capability\s*}}/.test(
+        source,
+      )
+    )
+      errors.push(`${agentPath}: unexpected credential or publication path`);
+    for (const { message, pattern } of FORBIDDEN_PATTERNS) {
+      if (pattern.test(source)) errors.push(`${agentPath}: ${message}`);
+    }
+  }
   const officePath = join(root, CODEX_OFFICE_WORKFLOW_PATH);
   if (existsSync(officePath)) {
     const office = readFileSync(officePath, 'utf8');
     const runnerPath = join(root, CODEX_OFFICE_RUNNER_PATH);
     const runner = existsSync(runnerPath)
-      ? readFileSync(runnerPath, 'utf8')
+      ? `${readFileSync(runnerPath, 'utf8')}\n${runtime}`
       : '';
     const trigger = /^on:\s*\n([\s\S]*?)(?=^\S)/m.exec(office)?.[1] ?? '';
     const events = [...trigger.matchAll(/^ {2}(\w+):/gm)].map(

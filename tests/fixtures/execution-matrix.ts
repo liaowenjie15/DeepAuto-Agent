@@ -1,4 +1,4 @@
-// Independent v1 expectations from the five workflows and the Phase 1 policies.
+// 各工作流独立的版本预期，增加能力时不得改写既有策略摘要。
 // No imports from the registry, the resolver or the worker under test.
 export const executionMatrix = [
   {
@@ -75,6 +75,21 @@ export const executionMatrix = [
     write: 'pull-request-only',
     policyHash:
       '6ef2b96ff701a3aeaaf49b20bc9b21bcd60f90e2a1b6e4ad5f81653c3d64c332',
+  },
+  {
+    id: 'codex.feishu-agent.v1',
+    sources: ['feishu'],
+    kind: 'CODEX_FEISHU_QA',
+    workflow: 'deepauto-feishu-agent.yml',
+    title: 'DeepAuto Feishu Agent',
+    audience: 'deepauto-codex-feishu-agent-v1',
+    minutes: 10,
+    callbackMinutes: 17,
+    callback: 'codex-feishu-agent-result.v1',
+    sandbox: 'read-only',
+    write: 'none',
+    policyHash:
+      '5180d3c6e97c9483cb96a6a49df3a25cf11995d163ab3613c8c3f34ca57ee115',
   },
 ] as const;
 

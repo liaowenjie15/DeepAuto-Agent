@@ -15,6 +15,8 @@ import type {
   GatewayConfiguration,
   GatewayExecutionService,
 } from './app';
+import { agentScope } from './execution-identity';
+import { agentModelContext } from './feishu-agent';
 
 export const maximumCodexRequestBytes = 1024 * 1024;
 
@@ -52,7 +54,8 @@ export async function prepareQuestionSession({
       pilot: configuration.codexFeishu?.supplementPilot,
       action: afterFirst ? 'after-first' : 'session',
     });
-    if (decision?.kind === 'legacy' && !afterFirst) return undefined;
+    if (decision?.kind === 'legacy' && !afterFirst && !run.feishu?.agent)
+      return undefined;
     if (
       decision?.kind === 'session' &&
       decision.generation === (afterFirst ? 2 : 1)
@@ -121,11 +124,18 @@ export async function proxyCodexQuestion({
   const executionId = claims.execution_id;
   const bound = claims.feishu_run ?? claims.smoke_run;
   if (!bound || (claims.feishu_run ? !feishu : !smoke)) return unavailable();
+  const scoped =
+    claims.feishu_run && 'generation' in claims.feishu_run
+      ? claims.feishu_run
+      : undefined;
   const run: ExecutionRunIdentity = {
     externalRunId: BigInt(bound.runId),
     externalRunAttempt: bound.runAttempt,
     ...(claims.feishu_run
-      ? { feishu: feishu?.scope }
+      ? {
+          feishu:
+            scoped?.agent && feishu ? agentScope(feishu.scope) : feishu?.scope,
+        }
       : { smokeWorkspaceId: smoke?.workspaceId }),
   };
   const clock = () => configuration.now?.() ?? new Date();
@@ -137,10 +147,6 @@ export async function proxyCodexQuestion({
       undefined,
       run,
     );
-  const scoped =
-    claims.feishu_run && 'generation' in claims.feishu_run
-      ? claims.feishu_run
-      : undefined;
   const generation = scoped?.generation;
   let attemptId = scoped?.attemptId;
   let upstreamBody: string;
@@ -172,18 +178,28 @@ export async function proxyCodexQuestion({
       (attemptId !== undefined && bootstrap.attemptId !== attemptId)
     )
       return unavailable();
+    const agent = scoped?.agent ? agentModelContext(body) : undefined;
+    if (agent === null) return unavailable();
     const serialize = (supplements: string[]) =>
       JSON.stringify({
         model: proxy.model,
-        input: supplements.length
-          ? [bootstrap.instruction, ...supplements].map((text) => ({
-              role: 'user',
-              content: [{ type: 'input_text', text }],
-            }))
-          : bootstrap.instruction,
+        ...(claims.feishu_run &&
+          bootstrap.codexEffort && {
+            reasoning: { effort: bootstrap.codexEffort },
+          }),
+        input:
+          supplements.length || agent
+            ? [
+                ...[bootstrap.instruction, ...supplements].map((text) => ({
+                  role: 'user',
+                  content: [{ type: 'input_text', text }],
+                })),
+                ...(agent?.input ?? []),
+              ]
+            : bootstrap.instruction,
         stream,
         store: false,
-        tools: [],
+        ...(agent ? agent.settings : { tools: [] }),
       });
     let supplements: string[] = [];
     if (claims.feishu_run) {
@@ -194,8 +210,9 @@ export async function proxyCodexQuestion({
         run,
         attemptId: bootstrap.attemptId,
         pilot: feishu?.supplementPilot,
-        action: 'generate',
-        generation,
+        ...(agent?.digests.length && generation
+          ? { action: 'continue' as const, generation, digests: agent.digests }
+          : { action: 'generate' as const, generation }),
         fitsInput: (texts) =>
           Buffer.byteLength(serialize(texts)) <= maximumCodexRequestBytes,
       });

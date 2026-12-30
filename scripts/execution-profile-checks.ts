@@ -1,4 +1,5 @@
 import { YAML } from 'bun';
+import { codexFeishuAgentCapabilityId } from '../packages/contracts/src/codex-feishu';
 import {
   larkOfficeCliVersion,
   larkOfficeSkillCount,
@@ -8,6 +9,7 @@ import {
   type ExecutionProfile,
   expectedRunTitle,
 } from '../packages/contracts/src/execution-profile';
+import { agentRunner, feishuRuntime } from './workflow-boundary';
 
 type FileReader = (relativePath: string) => string;
 type Fields = Record<string, unknown>;
@@ -45,6 +47,7 @@ function executable(source: string) {
 const jobForCallback = {
   'codex-smoke-result.v1': 'smoke',
   'codex-feishu-result.v1': 'feishu-qa',
+  'codex-feishu-agent-result.v1': 'feishu-agent',
   'codex-feishu-office-result.v1': 'office',
   'repository-analysis-result.v1': 'analyze',
   'execution-result.v1': 'execute',
@@ -69,9 +72,11 @@ function checksForAdapter(
   );
   let cli = runs.join('\n');
   const office = identity === 'CODEX_FEISHU_OFFICE';
+  const agent = profile.id === codexFeishuAgentCapabilityId;
   const analysis = identity === 'REPOSITORY_ANALYSIS';
   if (profile.repositorySource === 'fixed-codex') {
-    const officeGuard = office ? ' && github.sha == github.workflow_sha' : '';
+    const officeGuard =
+      office || agent ? ' && github.sha == github.workflow_sha' : '';
     const guard = `github.repository == '${codexSmokeRepository}' && github.ref == 'refs/heads/${policy.workflowRef}' && github.run_attempt == '1'${officeGuard}`;
     if (job.if !== `\${{ ${guard} }}`) errors.push('fixed workflow guard');
     const step = steps.at(-1);
@@ -86,13 +91,76 @@ function checksForAdapter(
     )
       errors.push('fixed execution inputs');
     cli = runs.at(-1) ?? '';
-    if (office) {
-      if (cli.trim() !== `node ${officeRunner}`)
-        errors.push('office runner path');
-      cli = executable(read(officeRunner));
+    if (office || agent) {
+      const adapter = agent ? agentRunner : officeRunner;
+      const runtime = executable(read(feishuRuntime));
       if (
+        cli.trim() !==
+        (agent ? `bun --no-env-file ${adapter}` : `node ${adapter}`)
+      )
+        errors.push('Feishu runner path');
+      cli = executable(read(adapter));
+      if (
+        !cli.includes("from './feishu-codex-runtime.mjs'") ||
         !cli.includes(`const audience = '${audience}';`) ||
-        !cli.includes("searchParams.set('audience', audience)") ||
+        !cli.includes('createGatewayPost(audience)') ||
+        !cli.includes('await readDispatch()') ||
+        !cli.includes('await runCodex(') ||
+        !cli.includes('await serveOfficeMcp(') ||
+        !cli.includes('...codexConfig(') ||
+        !runtime.includes("searchParams.set('audience', audience)") ||
+        !runtime.includes('readCodexFinal(child.stdout)') ||
+        !runtime.includes("stdio: ['pipe', 'pipe', 'ignore']") ||
+        !runtime.includes("'shell_tool = false'") ||
+        !runtime.includes("'unified_exec = false'") ||
+        !runtime.includes('\'web_search = "disabled"\'') ||
+        !runtime.includes("'request_max_retries = 0'") ||
+        !runtime.includes("'stream_max_retries = 0'")
+      )
+        errors.push('Feishu MCP runtime');
+      cli += `\n${runtime}`;
+    }
+    if (agent) {
+      const setup = steps[1];
+      if (
+        steps.length !== 3 ||
+        job['runs-on'] !== 'ubuntu-24.04' ||
+        !keys(env, ['EXECUTION_ID', variable]) ||
+        setup?.uses !==
+          'oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6' ||
+        fields(setup.with)['bun-version'] !== '1.4.2' ||
+        !runs[0]?.includes(
+          '[[ "$(git rev-parse FETCH_HEAD)" == "$GITHUB_WORKFLOW_SHA" ]]',
+        ) ||
+        !runs[0].includes(
+          `checkout -q "$GITHUB_WORKFLOW_SHA" -- ${agentRunner} ${feishuRuntime}`,
+        ) ||
+        policy.id !== codexFeishuAgentCapabilityId ||
+        !cli.includes(
+          'enabled_tools = [' +
+            policy.tools.map((name) => JSON.stringify(name)).join(', ') +
+            ']',
+        ) ||
+        !cli.includes("'/codex/proxy/v1/feishu-agent/tool'") ||
+        !cli.includes("'@openai/codex@0.163.0'") ||
+        !cli.includes("'--ignore-scripts'") ||
+        !cli.includes('bootstrap.supplementVersion !== 1') ||
+        !cli.includes('session.generation !== generation') ||
+        !cli.includes('completedGeneration: 1') ||
+        !cli.includes('deadline - performance.now()') ||
+        !cli.includes(`version: '${policy.callbackSchema}'`) ||
+        (cli.match(/post\(gateway, executionId, 'callback'/g) ?? []).length !==
+          1 ||
+        !/post\(gateway, executionId, 'callback', \{\s*version: '[^']+',\s*attemptId,\s*generation,\s*result,?\s*\}\)/.test(
+          cli,
+        ) ||
+        /lark_cli|lark_batch|lark-office\/tool|DEEPAUTO_OFFICE_|--output-last-message/.test(
+          cli,
+        )
+      )
+        errors.push('Feishu Agent workflow, MCP scope or callback');
+    } else if (office) {
+      if (
         !cli.includes(`const larkVersion = '${larkOfficeCliVersion}';`) ||
         !cli.includes(`const skillCount = ${larkOfficeSkillCount};`) ||
         !cli.includes('/codex/proxy/v1/lark-office/tool') ||

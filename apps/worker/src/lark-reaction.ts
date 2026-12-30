@@ -12,7 +12,7 @@ const supportedReactions = [
   'LAUGH',
   'HUG',
 ] as const satisfies readonly LarkReactionEmoji[];
-const modelReaction = z.enum(supportedReactions);
+export const modelReaction = z.enum(supportedReactions);
 const deepSeekResponse = z.object({
   choices: z
     .array(

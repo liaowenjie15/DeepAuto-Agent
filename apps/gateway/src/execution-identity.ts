@@ -1,11 +1,23 @@
 import {
   type CapabilityId,
+  codexFeishuAgentCapabilityId,
+  codexFeishuRunAttempt,
   codexSmokeRepository,
   codexSmokeRepositoryId,
+  codexSmokeRunAttempt,
   executionProfile,
   expectedWorkflowRef,
 } from '@deepauto/contracts';
-import type { GitHubActionsOidcTrustPolicy } from '@deepauto/github';
+import type { ExecutionRunIdentity, FeishuExecutionScope } from '@deepauto/db';
+import {
+  type GitHubActionsOidcClaims,
+  type GitHubActionsOidcTrustPolicy,
+  verifyGitHubActionsOidcToken,
+} from '@deepauto/github';
+import type {
+  GatewayConfiguration,
+  GitHubActionsGatewayConfiguration,
+} from './app';
 
 type Target = Pick<GitHubActionsOidcTrustPolicy, 'repository' | 'repositoryId'>;
 
@@ -51,4 +63,90 @@ export function matchesWorkflowTrustPolicy(
     policy.ref === expected.ref &&
     policy.eventName === expected.eventName
   );
+}
+
+export function bearerToken(value: string | undefined): string | null {
+  const match = /^Bearer\s+(.+)$/i.exec(value ?? '');
+  return match?.[1]?.trim() || null;
+}
+
+export async function verifyActionsRequest(
+  authorization: string | undefined,
+  configuration: GitHubActionsGatewayConfiguration,
+): Promise<GitHubActionsOidcClaims | null> {
+  const token = bearerToken(authorization);
+  if (!token) return null;
+
+  try {
+    return await verifyGitHubActionsOidcToken(
+      token,
+      configuration.oidcTrustPolicy,
+      configuration.verifyOidcToken,
+    );
+  } catch {
+    return null;
+  }
+}
+
+// 只有验证通过的工作流才能选择执行能力。普通问答的配置仅提供相同的应用范围和代理。
+export function agentScope({
+  workspaceId,
+  appId,
+  tenantKey,
+}: FeishuExecutionScope): FeishuExecutionScope {
+  return { workspaceId, appId, tenantKey, agent: true };
+}
+
+export function createWorkflowVerifier(configuration: GatewayConfiguration) {
+  const {
+    codexSmoke: smoke,
+    codexFeishu: feishu,
+    codexFeishuOffice: office,
+  } = configuration;
+  const agent = feishu && {
+    oidcTrustPolicy: workflowTrustPolicy(codexFeishuAgentCapabilityId),
+    verifyOidcToken: feishu.verifyOidcToken,
+  };
+  return async function workflowRun(
+    authorization: string | undefined,
+  ): Promise<ExecutionRunIdentity | null> {
+    for (const policy of [
+      configuration.githubActions,
+      smoke,
+      feishu,
+      office,
+      agent,
+    ]) {
+      if (!policy) continue;
+      const claims = await verifyActionsRequest(authorization, policy);
+      if (!claims) continue;
+      if (
+        !/^[1-9]\d*$/.test(String(claims.run_id)) ||
+        !Number.isSafeInteger(Number(claims.run_id))
+      )
+        return null;
+      const run = {
+        externalRunId: BigInt(claims.run_id),
+        externalRunAttempt: claims.run_attempt,
+      };
+      if (policy === configuration.githubActions)
+        return {
+          ...run,
+          codeRepositoryId: String(claims.repository_id),
+          codeRepository: claims.repository,
+        };
+      if (policy === smoke)
+        return claims.run_attempt === codexSmokeRunAttempt
+          ? { ...run, smokeWorkspaceId: smoke.workspaceId }
+          : null;
+      if (claims.run_attempt !== codexFeishuRunAttempt) return null;
+      if (policy === office) return { ...run, feishu: office.scope };
+      if (!feishu) return null;
+      return {
+        ...run,
+        feishu: policy === agent ? agentScope(feishu.scope) : feishu.scope,
+      };
+    }
+    return null;
+  };
 }

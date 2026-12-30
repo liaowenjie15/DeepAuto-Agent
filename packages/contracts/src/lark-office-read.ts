@@ -1,4 +1,16 @@
 import { z } from 'zod';
+import { isSafeExecutionSummary } from './execution-summary-safety';
+
+export function officeSafeText(value: string) {
+  // 飞书富文本里可能还包含序列化的 JSON，检查嵌套的密钥字段和带签名的临时下载地址。
+  const text = value.replace(/\\+(?=["'])/g, '');
+  return (
+    isSafeExecutionSummary(text) &&
+    !/(?:\b(?:(?:(?:user|tenant|app)[_-]?)?(?:refresh|access|id)[_-]?token|app[_-]?secret|client[_-]?secret|private[_-]?key|secret|password|api[_-]?key|authorization|cookie|session[_-]?id)["']?\s*[:=]|(?:密码|密钥|令牌|凭据)\s*[:：=]\s*\S|\b(?:sk-|gh[ousr]_)[\w-]{12,}|\beyJ[\w-]{5,}\.[\w-]+\.[\w-]*|[?&](?:x-(?:amz|tos)-signature|signature|sign|ticket|access_token|auth_key|session|token)=|accounts\.feishu\.cn\/open-apis\/authen)/iu.test(
+      text,
+    )
+  );
+}
 
 // 授权页逐项校验应用已开通的权限。接口允许任选其一时，不要把未开通的替代权限也放进授权链接。
 export const officeScopeGroups = {

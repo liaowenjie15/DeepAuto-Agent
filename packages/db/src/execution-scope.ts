@@ -1,10 +1,21 @@
 import {
+  codexFeishuAgentCapabilityId,
   codexFeishuCapabilityId,
   codexFeishuOfficeCapabilityId,
   codexSmokeCapabilityId,
   codexSmokeRepositoryId,
+  createAdmittedSnapshot,
 } from '@deepauto/contracts';
 import type { Prisma } from './generated/prisma/client';
+
+const agentSnapshot = createAdmittedSnapshot(
+  codexFeishuAgentCapabilityId,
+  'feishu',
+);
+const agentPolicy = {
+  capabilityPolicyHash: agentSnapshot.policyHash,
+  capabilityPolicy: { equals: agentSnapshot.policy },
+};
 
 export type ExecutionRunIdentity = {
   externalRunId: bigint;
@@ -19,8 +30,10 @@ export type FeishuExecutionScope = {
   workspaceId: string;
   appId: string;
   tenantKey: string;
-  office?: { memberId: string; groupChatId: string };
-};
+} & (
+  | { agent?: true; office?: never }
+  | { agent?: never; office: { memberId: string; groupChatId: string } }
+);
 
 export type BootstrapScope =
   | 'repository.analyze.v1'
@@ -254,13 +267,17 @@ export function executionWorkflowScope(
     const office = scope.feishu.office;
     const capabilityId = office
       ? codexFeishuOfficeCapabilityId
-      : codexFeishuCapabilityId;
+      : scope.feishu.agent
+        ? codexFeishuAgentCapabilityId
+        : codexFeishuCapabilityId;
     return {
       capabilityId,
+      ...(scope.feishu.agent && agentPolicy),
       cancellationRequest: { is: null },
       attempt: {
         job: {
           capabilityId,
+          ...(scope.feishu.agent && agentPolicy),
           repositoryAnalysis: { is: null },
           planConfirmation: { is: null },
           invocation: {
@@ -271,6 +288,11 @@ export function executionWorkflowScope(
             larkMessage: {
               is: {
                 kind: office ? 'CODEX_FEISHU_OFFICE' : 'CODEX_FEISHU_QA',
+                ...(scope.feishu.agent && {
+                  contextSource: 'UNCLASSIFIED',
+                  codexEffort: { not: null },
+                  cancelledAt: null,
+                }),
                 ...(office
                   ? {
                       OR: [

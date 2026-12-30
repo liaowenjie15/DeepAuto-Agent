@@ -8,6 +8,7 @@ import {
 const executionRoute =
   /^\/github\/actions\/executions\/[A-Za-z0-9_-]{1,128}\/(?:bootstrap|codex\/session|callback)$/;
 const responsesPath = '/codex/proxy/v1/responses';
+const agentPath = '/codex/proxy/v1/feishu-agent/tool';
 const officePath = '/codex/proxy/v1/lark-office/tool';
 
 type TimeoutServer = Pick<Bun.Server<undefined>, 'timeout'>;
@@ -26,6 +27,7 @@ function forward(
 export function createActionsIngress(
   runtime: GatewayRuntime,
   officeEnabled: boolean,
+  agentEnabled = false,
 ) {
   return (request: Request, server: TimeoutServer) => {
     // Match the original path, without normalizing away extra segments or
@@ -46,6 +48,7 @@ export function createActionsIngress(
         request.method === 'POST' &&
         (executionRoute.test(path) ||
           path === responsesPath ||
+          (agentEnabled && path === agentPath) ||
           (officeEnabled && path === officePath))
       )
         return forward(request, server, path, runtime);
@@ -136,6 +139,7 @@ export async function startGatewayListeners(
         fetch: createActionsIngress(
           runtime,
           Boolean(configuration.appConfiguration.codexFeishuOffice),
+          Boolean(configuration.appConfiguration.codexFeishu),
         ),
       });
       listeners.push(actions);

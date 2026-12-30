@@ -6,14 +6,15 @@ import {
   startGatewayRuntime,
 } from '../../apps/gateway/src/gateway-bootstrap';
 import {
-  executeQueuedGitHubActionsJob,
   type ExecuteQueuedGitHubActionsJobDependencies,
+  executeQueuedGitHubActionsJob,
   releaseGitHubActionsExecutionConversation,
 } from '../../apps/worker/src/execute-job';
 import { startExecutionControlWorkerRuntime } from '../../apps/worker/src/execution-control-worker-runtime';
 import { startGitHubActionsExecutionReconciler } from '../../apps/worker/src/github-actions-execution-reconciler';
 import { startGitHubActionsWorkerRuntime } from '../../apps/worker/src/github-actions-worker-runtime';
 import { startLarkChatRuntime } from '../../apps/worker/src/lark-chat-runtime';
+import { processLarkResponder } from '../../apps/worker/src/lark-responder';
 import {
   codexSmokeExpectedAnswer,
   codexSmokeReconciliationGraceMilliseconds,
@@ -22,6 +23,7 @@ import {
 import {
   acceptCodexFeishuCallback,
   acceptCodexSmokeCallback,
+  claimNextLarkMessage,
   consumeExecutionBootstrapCapability,
   createExecutionControlQueue,
   createJobQueue,
@@ -42,11 +44,11 @@ import {
 // Use the same built classes as the worker for its instanceof rejection checks.
 import { GitHubRequestError } from '../../packages/github/dist/index.js';
 import {
-  ExecutorStartError,
   type ExecutorExecutionState,
+  ExecutorStartError,
 } from '../../packages/runner-manager/dist/index.js';
-
 import { testExecutionRouter } from '../fixtures/execution-router';
+import { withResponderModel } from '../fixtures/feishu-responder';
 
 const environment = getTestEnvironment();
 const prisma = createPrismaClient(environment.databaseUrl);
@@ -85,7 +87,7 @@ function scopedClient(client: PrismaClient, workspaceId: string): PrismaClient {
 
 async function fixture(profile: Profile) {
   const workspaceId = `${prefix}-${++sequence}`;
-  const conversation = `${workspaceId}-conversation`;
+
   const scope = {
     workspaceId,
     appId: `${workspaceId}-app`,
@@ -95,6 +97,8 @@ async function fixture(profile: Profile) {
   const senderOpenId = `${workspaceId}-sender`;
   const workerId = `${workspaceId}-worker`;
   const chatId = 'oc_Synthetic';
+  const root = `${workspaceId}-conversation`;
+  const conversation = `feishu:${scope.appId}:${scope.tenantKey}:${chatId}:${root}`;
   const client = scopedClient(prisma, workspaceId);
   const t0 = new Date();
   let current = t0;
@@ -146,7 +150,11 @@ async function fixture(profile: Profile) {
     },
     async getStatus(input: { externalRunId?: bigint }) {
       statusCalls++;
-      return { executionRef: 'fixture', externalRunId: input.externalRunId, state };
+      return {
+        executionRef: 'fixture',
+        externalRunId: input.externalRunId,
+        state,
+      };
     },
   };
   const dependencies: ExecuteQueuedGitHubActionsJobDependencies = {
@@ -161,18 +169,16 @@ async function fixture(profile: Profile) {
     larkTrust: { ...scope, allowedGroupChatIds: [chatId] },
   };
 
-  async function submit(reference: string, thread = conversation) {
-    if (profile === 'smoke') {
-      const result = await enqueueCodexSmoke(client, workspaceId, reference);
-      conversations.add(result.job.conversationKey);
-      return {
-        jobId: result.job.id,
-        invocationId: result.invocation.id,
-        created: result.created,
-      };
-    }
+  const reactions: string[] = [];
+  async function receive(
+    reference: string,
+    enabled: boolean,
+    rootMessageId = root,
+  ) {
+    const thread = `feishu:${scope.appId}:${scope.tenantKey}:${chatId}:${rootMessageId}`;
     conversations.add(thread);
-    const message = await createOrGetLarkMessage(client, {
+    const sourceEventId = `${scope.appId}:${scope.tenantKey}:${workspaceId}-${reference}`;
+    return createOrGetLarkMessage(client, {
       authorized: {
         source: 'feishu',
         workspaceId,
@@ -181,7 +187,7 @@ async function fixture(profile: Profile) {
         conversationKey: thread,
         anchor: 'message',
         instruction: `Synthetic question ${reference}`,
-        sourceEventId: `${workspaceId}-${reference}`,
+        sourceEventId,
         receivedAt: t0.toISOString(),
       },
       anchor: {
@@ -192,11 +198,68 @@ async function fixture(profile: Profile) {
       },
       senderOpenId,
       chatType: 'group',
-      codexFeishu: { idempotencyKey: `${workspaceId}-${reference}` },
+      chatReply: {
+        rootMessageId,
+        allowedGroupChatIds: [chatId],
+        canAccept: () => true,
+      },
+      responder: enabled
+        ? {
+            memberId,
+            groupChatId: chatId,
+            idempotencyKey: `feishu:message:${sourceEventId}`,
+            canAccept: () => true,
+          }
+        : undefined,
     });
-    if (!message.jobId) throw new Error('Missing question job');
+  }
+  async function respond() {
+    const claimed = await claimNextLarkMessage(client, scope);
+    if (!claimed?.responder) return null;
+    const outcome = await withResponderModel((model) =>
+      processLarkResponder(
+        client,
+        { ...scope, allowedGroupChatIds: [chatId] },
+        model,
+        {
+          async react(anchor) {
+            if (
+              anchor.appId !== scope.appId ||
+              anchor.tenantKey !== scope.tenantKey ||
+              anchor.chatId !== chatId
+            )
+              throw new Error('Unexpected scope');
+            reactions.push(anchor.messageId);
+          },
+        },
+        claimed,
+      ),
+    );
+    if (outcome !== 'codex') throw new Error('Missing responder dispatch');
+    return claimed.invocationId;
+  }
+  async function submit(reference: string, thread = root) {
+    if (profile === 'smoke') {
+      const result = await enqueueCodexSmoke(client, workspaceId, reference);
+      conversations.add(result.job.conversationKey);
+      return {
+        jobId: result.job.id,
+        invocationId: result.invocation.id,
+        created: result.created,
+      };
+    }
+    const message = await receive(reference, true, thread);
+    if (message.created) expect(await respond()).toBe(message.invocationId);
+    const job = () =>
+      client.job.findUnique({
+        where: { invocationId: message.invocationId },
+        select: { id: true },
+      });
+    if (!message.created) await until(async () => Boolean(await job()));
+    const saved = await job();
+    if (!saved) throw new Error('Missing question job');
     return {
-      jobId: message.jobId,
+      jobId: saved.id,
       invocationId: message.invocationId,
       created: message.created,
     };
@@ -347,6 +410,9 @@ async function fixture(profile: Profile) {
     workerId,
     owners,
     submit,
+    receive,
+    respond,
+    reactions,
     dispatch,
     started,
     startedAt,
@@ -1422,42 +1488,24 @@ test('D03–D04 a bound execution refuses new Run identities, workspaces and lat
 for (const initialPilot of [true, false]) {
   test(`F02 one message keeps its first route across a pilot toggle from ${initialPilot}`, async () => {
     const f = await fixture('feishu');
-    const { workspaceId, scope, conversation } = f;
-    const receive = (enabled: boolean) =>
-      createOrGetLarkMessage(f.dependencies.prisma, {
-        authorized: {
-          source: 'feishu',
-          workspaceId,
-          actorId: `${workspaceId}-member`,
-          memberRole: 'MEMBER',
-          conversationKey: conversation,
-          anchor: 'message',
-          instruction: 'Synthetic question',
-          sourceEventId: `${workspaceId}-message`,
-          receivedAt: f.t0.toISOString(),
-        },
-        anchor: {
-          appId: scope.appId,
-          tenantKey: scope.tenantKey,
-          chatId: 'oc_Synthetic',
-          messageId: `${workspaceId}-message`,
-        },
-        senderOpenId: `${workspaceId}-sender`,
-        chatType: 'group',
-        codexFeishu: enabled
-          ? { idempotencyKey: `${workspaceId}-message` }
-          : undefined,
-      });
-    const first = await receive(initialPilot);
-    const repeated = await receive(!initialPilot);
+    const { workspaceId } = f;
+    const first = await f.receive('message', initialPilot);
+    const repeated = await f.receive('message', !initialPilot);
     expect(first.created).toBe(true);
     expect(repeated.created).toBe(false);
-    expect(first.kind).toBe(initialPilot ? 'CODEX_FEISHU_QA' : 'CHAT');
+    expect(first.kind).toBe('CHAT');
+    expect(first.jobId).toBeUndefined();
     expect(repeated.kind).toBe(first.kind);
     expect(
       repeated.jobId === first.jobId &&
         repeated.invocationId === first.invocationId,
     ).toBe(true);
+    expect(await f.respond()).toBe(initialPilot ? first.invocationId : null);
+    const final = await f.receive('message', !initialPilot);
+    expect(final.created).toBe(false);
+    expect(final.invocationId).toBe(first.invocationId);
+    expect(final.kind).toBe(initialPilot ? 'CODEX_FEISHU_QA' : 'CHAT');
+    expect(Boolean(final.jobId)).toBe(initialPilot);
     expect(await prisma.invocation.count({ where: { workspaceId } })).toBe(1);
     expect(
       await prisma.job.count({ where: { invocation: { workspaceId } } }),
@@ -1573,8 +1621,9 @@ for (const mode of ['fast', 'slow', 'card', 'reply'] as const) {
     expect(Boolean(saved.finalReplyMessageId)).toBe(mode !== 'reply');
     expect(pump.targets.every(Boolean)).toBe(true);
     expect(pump.answerMatches).toEqual([true]);
+    expect(f.reactions).toEqual([`${f.workspaceId}-synthetic`]);
     expect(pump.counts).toEqual({
-      reactions: 1,
+      reactions: 0,
       cards: 1,
       updates: mode === 'slow' ? 2 : mode === 'card' ? 0 : 1,
       replies: 1,

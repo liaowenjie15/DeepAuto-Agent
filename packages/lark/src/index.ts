@@ -12,3 +12,4 @@ export * from './oauth';
 export * from './office-cli';
 export * from './office-read-commands';
 export * from './office-read-provider';
+export * from './office-reference';

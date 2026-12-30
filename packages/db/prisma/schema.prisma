@@ -45,6 +45,12 @@ enum LarkChatType {
   GROUP
 }
 
+enum CodexQuestionEffort {
+  low
+  medium
+  high
+}
+
 enum LarkMessageKind {
   CHAT
   GITHUB_AUTOMATION
@@ -632,6 +638,9 @@ model LarkMessage {
   officeFollowup      Boolean @default(false)
   officeExpiresAt     DateTime?
   officeDirectChatId  String?
+  // 仅待分诊的原消息持有准入摘要。远端问答只保留核准后的思考强度。
+  responderBinding   String?
+  codexEffort        CodexQuestionEffort?
   codexCardDelivery  LarkDeliveryState @default(SKIPPED)
   codexCardStage     LarkCodexCardStage?
   codexCardMessageId String?

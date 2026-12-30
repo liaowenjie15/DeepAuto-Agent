@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  type CodexFeishuEffort,
   codexFeishuPilotTextSchema,
   codexFeishuRunAttempt,
   codexSmokeInstruction,
@@ -25,12 +26,14 @@ import {
   matchesDevelopmentTarget,
 } from './github-automation';
 import type { CodexSupplementPilot } from './lark-codex-supplement';
+import { isLarkAgentText } from './lark-responder';
 import type { LarkTokenCipher } from './lark-token-cipher';
 
 export type ExecutionBootstrap = {
   executionId: string;
   attemptId: string;
   instruction: string;
+  codexEffort?: CodexFeishuEffort;
   smokeReference?: string;
   planBase?: { ref: string; sha: string };
   commentDelivery?: true;
@@ -215,7 +218,9 @@ export async function consumeExecutionBootstrapCapability(
       data: {
         externalRunId,
         externalRunAttempt,
-        ...(supplementPilot && { codexSupplementPhase: 'OPEN' }),
+        ...((supplementPilot || (feishu && scope.feishu.agent)) && {
+          codexSupplementPhase: 'OPEN',
+        }),
         ...(code && { codeSupplementPhase: 'OPEN', codeBaseSha }),
         bootstrapCapabilityHash: null,
         bootstrapUsedAt: now,
@@ -340,7 +345,12 @@ export async function getActiveExecutionBootstrap(
                   sourceEventId: true,
                   actorId: true,
                   larkMessage: {
-                    select: { id: true, kind: true, senderOpenId: true },
+                    select: {
+                      id: true,
+                      kind: true,
+                      senderOpenId: true,
+                      codexEffort: true,
+                    },
                   },
                   githubAutomationRequest: {
                     select: {
@@ -386,6 +396,7 @@ export async function getActiveExecutionBootstrap(
     );
     if (
       !text.success ||
+      (run.feishu.agent && !isLarkAgentText(text.data)) ||
       !(await canAccessFeishuExecution(prisma, run.feishu, job.invocation))
     )
       return null;
@@ -393,6 +404,10 @@ export async function getActiveExecutionBootstrap(
       executionId: execution.id,
       attemptId: execution.attemptId,
       instruction: text.data,
+      ...(!run.feishu.office &&
+        job.invocation.larkMessage?.codexEffort && {
+          codexEffort: job.invocation.larkMessage.codexEffort,
+        }),
     };
   }
   if (run?.smokeWorkspaceId !== undefined) {

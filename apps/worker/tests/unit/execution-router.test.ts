@@ -137,7 +137,7 @@ test('P2-A04: incomplete, duplicate, extra and mismatched adapters fail before w
   ).toBe(true);
 });
 
-test('P2-A02/F01: each lifecycle path selects exactly one of five distinct adapters', async () => {
+test('P2-A02/F01: each lifecycle path selects exactly one of six distinct adapters', async () => {
   for (const row of executionMatrix) {
     const probes = executionMatrix.map(executionProbe);
     const router = createExecutionRouter(probes);
