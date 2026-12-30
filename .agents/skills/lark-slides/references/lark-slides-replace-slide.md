@@ -166,13 +166,13 @@ PID=xxx
 SID=yyy
 
 # 1) 上传图片
-TOKEN=$(lark-cli slides +media-upload --as user \
+MEDIA_TOKEN=$(lark-cli slides +media-upload --as user \
   --file ./pic.png --presentation "$PID" | jq -r '.data.file_token')
 
 # 2) block_insert 到页末
 lark-cli slides +replace-slide --as user \
   --presentation "$PID" --slide-id "$SID" \
-  --parts "$(jq -n --arg token "$TOKEN" \
+  --parts "$(jq -n --arg token "$MEDIA_TOKEN" \
     '[{action:"block_insert",insertion:("<img src=\""+$token+"\" topLeftX=\"500\" topLeftY=\"100\" width=\"200\" height=\"150\"/>")}]')"
 ```
 

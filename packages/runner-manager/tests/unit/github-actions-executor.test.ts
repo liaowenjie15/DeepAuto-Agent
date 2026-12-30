@@ -423,7 +423,7 @@ test('E05 regular code and analysis executor timeout mapping remains unchanged',
 test('P2-D04/D05: status and cancellation both verify the bound Run and full title', async () => {
   for (const row of executionMatrix) {
     const target = syntheticRepository(row);
-    const pinned = row.minutes === 10;
+    const pinned = row.id.startsWith('codex.');
     const title = `${row.title} sample`;
     const valid = { ...workflowRun, displayTitle: title, runAttempt: 1 };
     let run: GitHubWorkflowRun = valid;
@@ -550,9 +550,9 @@ test('P2-PR R05/R06/R08 read the bound attempt and never cancel a rerun', async 
   }
 });
 
-test('P2-D06 all six adapters preserve provider status and conclusion mappings', async () => {
+test('P2-D06 所有适配器保留 Provider 状态和结论映射', async () => {
   for (const row of executionMatrix) {
-    const pinned = row.callbackMinutes === 17;
+    const pinned = row.id.startsWith('codex.');
     for (const [status, conclusion, expected] of [
       ['queued', null, 'queued'],
       ['in_progress', null, 'running'],

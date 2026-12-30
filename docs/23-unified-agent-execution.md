@@ -12,10 +12,11 @@
 | `codex.feishu-qa.v1` | FEISHU，`CODEX_FEISHU_QA` | `deepauto-feishu-codex.yml`，10 分钟 | `DeepAuto Feishu Codex` | 只读、无工具，`codex-feishu-result.v1` 受理后由 Worker 回原消息 |
 | `codex.feishu-agent.v1` | FEISHU，分诊后需要参考资料的项目问答 | `deepauto-feishu-agent.yml`，10 分钟 | `DeepAuto Feishu Agent` | 只读 Skill 和命令说明，`codex-feishu-agent-result.v1` 按轮次回原消息 |
 | `codex.feishu-office.v1` | FEISHU，`CODEX_FEISHU_OFFICE` 和独立办公策略 | `deepauto-feishu-office.yml`，10 分钟 | `DeepAuto Feishu Office` | Runner 只读，`gateway-feishu-office`，`codex-feishu-office-result.v1` 按收据或专用回复交付 |
+| `codex.feishu-native.v1` | FEISHU，管理员开启后受理的普通消息 | `deepauto-feishu-native.yml`，90 分钟 | `DeepAuto Feishu Native` | 原生 Shell 读取，Runner 领取一次交付权，`codex-feishu-native-result.v1` 仅回传状态和回执 |
 | `repository.analyze.v1` | FEISHU，`REPOSITORY_ANALYSIS`、固定提交和预算 | `deepauto-analyze.yml`，35 分钟 | `DeepAuto analysis` | 只读，专用代理校验预算与证据，`repository-analysis-result.v1` 按分析协议保存报告 |
 | `repository.change-pr.v1` | GITHUB 或 FEISHU，授权仓库、主体及适用的确认计划 | `deepauto-execute.yml`，45 分钟 | `DeepAuto execution` | `workspace-write`，`execution-result.v1`，代码仅通过 PR 交付 |
 
-前四类固定仓库 `liaowenjie15/DeepAuto-Agent`、数字 ID `1423344804`、`refs/heads/main`、`workflow_dispatch`、首次 `run_attempt=1`。每条工作流独立核对 audience 和完整 workflow_ref。分析和代码沿用服务端仓库配置与 `deepauto-actions`，完整 workflow_ref 和协议各自校验。独立 PR Review 使用 `PrReviewExecution` 和 `deepauto-review.yml`，GitHub Automation 中只有[已固定开发目标的飞书群聊请求](./21-feishu-github-oauth-codex-pr-automation-design.md#63-飞书群聊链接开发)进入统一代码执行，其他记录仍按原入口处理。
+所有 `codex.*` 能力固定仓库 `liaowenjie15/DeepAuto-Agent`、数字 ID `1423344804`、`refs/heads/main`、`workflow_dispatch`、首次 `run_attempt=1`。每条工作流独立核对 audience 和完整 workflow_ref。分析和代码沿用服务端仓库配置与 `deepauto-actions`，完整 workflow_ref 和协议各自校验。独立 PR Review 使用 `PrReviewExecution` 和 `deepauto-review.yml`，GitHub Automation 中只有[已固定开发目标的飞书群聊请求](./21-feishu-github-oauth-codex-pr-automation-design.md#63-飞书群聊链接开发)进入统一代码执行，其他记录仍按原入口处理。
 
 ## 生产调用图
 
@@ -46,7 +47,7 @@ worker-bootstrap.startWorkerRuntime → createWorkerExecutionRouter → createEx
   └─ execution-control → forControl → 复用 forBoundExecution
 ```
 
-- 目录启动时检查能力集合、重复项、工作流和适配器。前四类保留独立的受限 GitHub 请求控制器。代码和分析的查询、取消也使用相同的请求限制，每请求最长 15 秒，拒绝重定向并保留更早的取消信号。分析使用专用适配器。业务开关只限制适用的新任务。
+- 目录启动时检查能力集合、重复项、工作流和适配器。`codex.*` 保留独立的受限 GitHub 请求控制器。代码和分析的查询、取消也使用相同的请求限制，每请求最长 15 秒，拒绝重定向并保留更早的取消信号。分析使用专用适配器。业务开关只限制适用的新任务。
 - `packages/db/src/queued-execution.ts` 让预检和抢占后的事务重读使用同一投影。按原 Job、轮次、会话、Invocation、仓库、来源、策略和身份关联比对。事务内复核启用仓库、成员与适用的 OAuth 绑定。冲突抛出 `QueuedExecutionConflict` 回滚，仅对仍可领取的原轮次拒绝。数据库故障保留基础设施错误语义。网络请求在事务外进行。
 - 普通 GitHub 评论从已验签的 `comment.user.id` 取得原作者数字 ID。Gateway 核实成员、仓库与当前 write、maintain 或 admin 权限，PR 评论还须通过同仓检查。准入事务将数字 ID 写入 `Invocation.githubCommentAuthorId`，数据库禁止修改或事后补填。按投递或评论去重时必须匹配原作者。登录名只用于定位协作者，权限响应必须匹配原数字 ID。
 - Worker 预检要求活跃成员当前仍对应原作者，再用原 ID 查询实时仓库权限。抢占事务重读原 Invocation，对匹配的成员和启用仓库加共享行锁至提交。已重绑、已失权或缺失证据时拒绝派发。事务内冲突会回滚 Attempt，再按原 Job 和原轮次记录拒绝。飞书代码任务须校验 OAuth 绑定、角色和相应的原消息、确认计划或链接授权快照。
@@ -100,7 +101,21 @@ worker-bootstrap.startWorkerRuntime → createWorkerExecutionRouter → createEx
 
 升级先应用数据库迁移，再更新 Gateway 和 Worker。受信工作流合入默认分支后，双方才能在首次领取时协商补充协议。已有执行不会中途开窗，已固定目标的群聊链接任务缺少新协议时停止。
 
+## 内部飞书原生执行
+
+管理员明确将当前工作区、应用、租户及 GitHub 托管临时环境纳入信任范围后，新受理的普通私聊和准入群明确 @ 走同一次接待。保留控制指令、专用入口和运行中补充的原归属。分诊只选表情与思考强度。缺少有效模型提议时，在原消息锁下确认授权和未派发才可使用默认 Codex。未知派发不补派。关闭只停止新准入，不能把已受理消息降级成本机问答。
+
+原生能力独立绑定策略、受信提交、工作流身份和唯一尝试。Runner 从该提交装配 Skill、引用和固定版本的 CLI。Codex 在无外网、无凭据的隔离 Shell 自主查询。命令帮助在本地读取，带身份的只读命令由同一 Runner 的独立进程执行。每次模型续轮和凭据领取使用新的 OIDC 身份，复核原执行、成员、会话、取消与预算。代理只允许服务器配置的模型和本轮原生工具往返。
+
+仅此能力由 Docker 实施 Shell 隔离。Linux 上的 Codex 文件沙箱需要嵌套创建命名空间，与非特权容器的限制冲突。模型进程必须先核实非特权身份、禁网、只读根目录与挂载及内存工作区，才可在容器内运行免交互的临时 Codex 会话。核验失败即停止，禁止退回宿主机执行、扩大容器权限或改用其他任务的运行策略。
+
+入站时固定办公预算和可用的本人授权版本，排队时间计入预算。输入按序列化字节保守预留，输出按请求上限预留。运行时长还受主作业 90 分钟上限和收尾余量限制。身份领取只说明获准尝试。核对 `lark.native.read_finished` 可区分 CLI 返回、命令错误和未知结果。命令返回不保证数据完整，须结合分页和本次模型实际收到的结果判断。
+
+Worker 创建状态卡。Runner 发正文前原子领取一次交付权，目标只从原始会话和已使用身份推导，更新同一张卡。未知发送只核对回执。排查先看原 Job 的能力、Run 和发送权，再看命令类别、身份和终态。停止新增派发后等原版本排空，核实未决交付和会话占用再切换或回退。不得重放已受理请求。
+
 ## 飞书项目问答的准入与分诊
+
+本节仅适用于旧版项目问答试点。
 
 Gateway 先核对 SDK 事件、领导租约、应用、租户、工作区、活跃成员与会话范围。控制命令、附件、办公授权和预留操作、仓库分析、GitHub 请求及运行中补充优先。分诊限试点本人在指定准入群明确 @ 或私聊发出的安全纯文本。Gateway 仅在原消息上登记分诊资格，绑定首次受理的身份、会话、消息和正文。重投先复核原身份，不重做已提交的路由决定，不回填旧消息。落库结果不明时向 SDK 报告失败，不主动重放。
 
@@ -144,8 +159,8 @@ Gateway 只向上游提交服务端声明的工具、落库的用户输入和本
 | `UNKNOWN_CAPABILITY`、`INVALID_SNAPSHOT`、`SOURCE_DENIED`、`INCOMPATIBLE_POLICY`、`UNAVAILABLE_CAPABILITY` | 核对登记表、来源、冻结策略和该能力配置。拒绝新执行，不新增 Attempt |
 | 派发响应不明 | smoke、分析保留原执行等待领取或过期。问答与办公只将已知 HTTP 400、401、403、404、422 视作明确拒绝。代码派发失败只有在未领取时才能结算，已分类的临时基础设施错误按原上限最多自动重试两次，已提交取消意图时禁止重试。禁止手工补发 |
 | 未绑定 Run | `retry-outbox-publisher.ts` 扫描未领取过期。保留取消意图，无权从列表、标题片段或时间推测 Run |
-| 已绑定 Run | 只读查询指定已保存的 Run 和轮次，校验完整标题、Run ID 和轮次。前四类只允许第一轮。GitHub 成功仍需有效业务回调，过期后确认原轮次成功但无回调时按 `FAILED / CALLBACK_REJECTED` 处理 |
-| 取消与释放 | 控制队列消息只取 `outboxEventId`。前四类取消只读状态。代码和分析先读原轮次，确认最新轮次仍为原绑定且可取消后，原子占用 `DISPATCHED / RESERVED`。取得写授权后再查最新轮次、完整标题和可取消状态，最后复核本地取消权 |
+| 已绑定 Run | 只读查询指定已保存的 Run 和轮次，校验完整标题、Run ID 和轮次。`codex.*` 只允许第一轮。GitHub 成功仍需有效业务回调，过期后确认原轮次成功但无回调时按 `FAILED / CALLBACK_REJECTED` 处理 |
+| 取消与释放 | 控制队列消息只取 `outboxEventId`。`codex.*` 取消只读远端状态。原生执行收到取消意图后停止新的模型、读取与交付授权，已领取交付权时拒绝取消。代码和分析先读原轮次，确认最新轮次仍为原绑定且可取消后，原子占用 `DISPATCHED / RESERVED`。取得写授权后再查最新轮次、完整标题和可取消状态，最后复核本地取消权 |
 | 取消控制重入 | 发送资格与只读对账次数分开。普通重入只查原轮次。仅同队列、同任务发生停顿恢复且能证明尚未进入发送阶段时，接管者才可重新核验并竞争发送资格 |
 | 取消结果不明 | 一旦进入 `SEND_STARTED` 就禁止补发。受理响应只表示请求获受理，业务终态仍须通过原回调或原轮次对账确认。历史 `DISPATCHED` 缺少发送阶段，保留原值，只读对账 |
 
@@ -162,7 +177,7 @@ Gateway 只向上游提交服务端声明的工具、落库的用户输入和本
 
 ### 执行截止与会话释放
 
-以创建执行的 T0 为起点，领取截止为 5 分钟。前四类回调和对账分别截止于第 17 和第 22 分钟。分析与代码保留 62 分钟远程租约和回调期限，另给 5 分钟只读对账时间。截止点由持久化的回调到期时间加 5 分钟计算，续锁、重跑和重启均不推迟截止点。
+以创建执行的 T0 为起点，领取截止为 5 分钟。10 分钟作业的回调和对账分别截止于第 17 和第 22 分钟，原生飞书执行分别为第 97 和第 102 分钟。分析与代码保留 62 分钟远程租约和回调期限，另给 5 分钟只读对账时间。截止点由持久化的回调到期时间加 5 分钟计算，续锁、重跑和重启均不推迟截止点。
 
 本地扫描独立于远端请求。到达对账截止点后停止续锁。原轮次仍在运行、状态未知、反复出错或查询挂起时，首次成功扫描会将该 Execution 记为 `TIMED_OUT / TIMEOUT`，Attempt 和 Job 记为 `FAILED`。该状态只表示本地等待超时，不能证明远端已停止。事务只消费一次回调凭证，记录 `execution.closed_without_callback` 和释放 Outbox。禁止自动重派。释放时只删除原 executionId 持有的锁。分析任务记录结束时间，不生成报告或新检查点，沿用原消息的未交付或取消回执。迟到回调与重复事件不得覆盖终态。
 

@@ -115,13 +115,13 @@ lark-cli slides +create --as user --title "图测试" --slides '[
 
 ```bash
 # 1) 上传图片
-TOKEN=$(lark-cli slides +media-upload --as user \
+MEDIA_TOKEN=$(lark-cli slides +media-upload --as user \
   --file ./pic.png --presentation $PRES_ID | jq -r .data.file_token)
 
 # 2) 用返回的 file_token 创建带图新页
 lark-cli slides xml_presentation.slide create --as user \
   --params "{\"xml_presentation_id\":\"$PRES_ID\"}" \
-  --data "{\"slide\":{\"content\":\"<slide xmlns=\\\"http://www.larkoffice.com/sml/2.0\\\"><data><img src=\\\"$TOKEN\\\" topLeftX=\\\"100\\\" topLeftY=\\\"100\\\" width=\\\"200\\\" height=\\\"200\\\"/></data></slide>\"}}"
+  --data "{\"slide\":{\"content\":\"<slide xmlns=\\\"http://www.larkoffice.com/sml/2.0\\\"><data><img src=\\\"$MEDIA_TOKEN\\\" topLeftX=\\\"100\\\" topLeftY=\\\"100\\\" width=\\\"200\\\" height=\\\"200\\\"/></data></slide>\"}}"
 ```
 
 ## 创建后续步骤

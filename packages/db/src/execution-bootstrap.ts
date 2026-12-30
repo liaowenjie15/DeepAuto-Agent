@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
   type CodexFeishuEffort,
+  codexFeishuNativeTextSchema,
   codexFeishuPilotTextSchema,
   codexFeishuRunAttempt,
   codexSmokeInstruction,
@@ -104,7 +105,8 @@ export async function consumeExecutionBootstrapCapability(
   const feishu = typeof scope === 'object' && 'feishu' in scope;
   const smoke = typeof scope === 'object' && 'smokeWorkspaceId' in scope;
   if (
-    (supplementPilot && (!feishu || scope.feishu.office)) ||
+    (supplementPilot &&
+      (!feishu || scope.feishu.office || scope.feishu.native)) ||
     (smoke && externalRunAttempt !== codexSmokeRunAttempt) ||
     (feishu && externalRunAttempt !== codexFeishuRunAttempt)
   )
@@ -227,6 +229,22 @@ export async function consumeExecutionBootstrapCapability(
       },
     });
     if (consumed.count === 1) {
+      // 首次领取时将 OIDC 验证的工作流提交与 Run 一起固定，后续取件、模型调用和交付不得换版。
+      if (feishu && scope.feishu.native) {
+        const bound = await transaction.larkNativeRun.updateMany({
+          where: {
+            workflowSha: null,
+            deadlineAt: { gt: now },
+            message: {
+              invocation: {
+                job: { attempts: { some: { execution: { id: executionId } } } },
+              },
+            },
+          },
+          data: { workflowSha: scope.feishu.native.workflowSha },
+        });
+        if (bound.count !== 1) throw new Error('NATIVE_BINDING_CHANGED');
+      }
       // 仅首次绑定能协商分析补充协议。同一运行重复领取不能重新开窗或升级旧协议。
       if (
         typeof scope === 'object' &&
@@ -391,9 +409,11 @@ export async function getActiveExecutionBootstrap(
   if (!execution) return null;
   const job = execution.attempt.job;
   if (run?.feishu) {
-    const text = codexFeishuPilotTextSchema.safeParse(
-      job.invocation.instruction,
-    );
+    const text = (
+      run.feishu.native
+        ? codexFeishuNativeTextSchema
+        : codexFeishuPilotTextSchema
+    ).safeParse(job.invocation.instruction);
     if (
       !text.success ||
       (run.feishu.agent && !isLarkAgentText(text.data)) ||

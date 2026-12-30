@@ -149,11 +149,11 @@ lark-cli event consume card.action.trigger --as bot --max-events 1 --timeout 60s
 
 # Button clicks only (not form submit), with action value
 lark-cli event consume card.action.trigger --as bot \
-  --jq 'select(.action_tag == "button" and .form_value == "") | {op: .operator_id, val: (.action_value | fromjson?), token: .token}'
+  --jq 'select(.action_tag == "button" and .form_value == "") | {op: .operator_id, val: (.action_value | fromjson?), "token": .token}'
 
 # Form submits (button with form_value present)
 lark-cli event consume card.action.trigger --as bot \
-  --jq 'select(.action_tag == "button" and .form_value != "") | {op: .operator_id, form: (.form_value | fromjson), token: .token}'
+  --jq 'select(.action_tag == "button" and .form_value != "") | {op: .operator_id, form: (.form_value | fromjson), "token": .token}'
 
 # Date picker interactions
 lark-cli event consume card.action.trigger --as bot \

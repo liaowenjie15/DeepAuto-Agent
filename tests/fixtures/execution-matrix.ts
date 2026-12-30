@@ -91,12 +91,27 @@ export const executionMatrix = [
     policyHash:
       '5180d3c6e97c9483cb96a6a49df3a25cf11995d163ab3613c8c3f34ca57ee115',
   },
+  {
+    id: 'codex.feishu-native.v1',
+    sources: ['feishu'],
+    kind: 'CODEX_FEISHU_QA',
+    workflow: 'deepauto-feishu-native.yml',
+    title: 'DeepAuto Feishu Native',
+    audience: 'deepauto-codex-feishu-native-v1',
+    minutes: 90,
+    callbackMinutes: 97,
+    callback: 'codex-feishu-native-result.v1',
+    sandbox: 'docker',
+    write: 'runner-feishu-receipt',
+    policyHash:
+      '787485835730b7d3642b236cc34cbf770c88ebd06b0c35b269afa4ed7e4e44b0',
+  },
 ] as const;
 
 export type ExpectedExecution = (typeof executionMatrix)[number];
 
 export function syntheticRepository(row: ExpectedExecution) {
-  return row.callbackMinutes === 17
+  return row.id.startsWith('codex.')
     ? { repository: 'liaowenjie15/DeepAuto-Agent', repositoryId: '1423344804' }
     : { repository: 'example/synthetic', repositoryId: '12345' };
 }

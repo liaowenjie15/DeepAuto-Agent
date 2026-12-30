@@ -92,6 +92,7 @@ import {
   verifyActionsRequest,
 } from './execution-identity';
 import { agentToolDeclarations, handleAgentTool } from './feishu-agent';
+import { mountNativeRoutes, nativeCallback } from './feishu-native';
 import { admitGitHubAutomationComment } from './github-automation-ingress';
 import {
   type LarkOAuthConfiguration,
@@ -213,6 +214,10 @@ export type GatewayConfiguration = {
     scope: NonNullable<ExecutionRunIdentity['feishu']>;
     proxy: CodexProxyConfiguration;
     supplementPilot?: CodexSupplementPilot;
+    native?: {
+      allowedGroupChatIds: readonly string[];
+      botAccessToken(): Promise<string>;
+    };
   };
   codexFeishuOffice?: NonNullable<GatewayConfiguration['codexFeishu']> & {
     service: LarkOfficeServiceConfiguration;
@@ -318,6 +323,11 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       ) ||
       feishu.scope.office ||
       feishu.scope.agent ||
+      feishu.scope.native ||
+      (feishu.native &&
+        (configuration.larkOAuth?.workspaceId !== workspaceId ||
+          configuration.larkOAuth.appId !== appId ||
+          configuration.larkOAuth.tenantKey !== tenantKey)) ||
       !matchesWorkflowTrustPolicy(codexFeishuCapabilityId, policy) ||
       configuration.githubActions?.oidcTrustPolicy.workflowRef ===
         policy.workflowRef
@@ -374,6 +384,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
 
   const workflowRun = createWorkflowVerifier(configuration);
 
+  mountNativeRoutes(app, configuration, workflowRun, readBoundedJson);
   mountCodeTaskRoutes(app, configuration, workflowRun, readBoundedJson);
   if (configuration.attachments)
     mountArtifactRoutes(app, configuration.prisma, configuration.attachments);
@@ -736,7 +747,8 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       )
         return context.json({ error: 'invalid bootstrap payload' }, 400);
       if (
-        (body.data.supplementVersion && (!run.feishu || run.feishu.office)) ||
+        (body.data.supplementVersion &&
+          (!run.feishu || run.feishu.office || run.feishu.native)) ||
         (run.feishu?.agent &&
           body.data.supplementVersion !== codexFeishuSupplementVersion)
       )
@@ -788,19 +800,21 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
       )
         return context.json({ error: 'execution is unavailable' }, 404);
 
-      const payload = run.feishu?.agent
-        ? {
-            executionId: bootstrap.executionId,
-            attemptId: bootstrap.attemptId,
-            supplementVersion: codexFeishuSupplementVersion,
-          }
-        : run.feishu?.office
-          ? await officeService?.bootstrap(
-              bootstrap.executionId,
-              bootstrap.attemptId,
-              run,
-            )
-          : bootstrap;
+      const payload = run.feishu?.native
+        ? { executionId: bootstrap.executionId, attemptId: bootstrap.attemptId }
+        : run.feishu?.agent
+          ? {
+              executionId: bootstrap.executionId,
+              attemptId: bootstrap.attemptId,
+              supplementVersion: codexFeishuSupplementVersion,
+            }
+          : run.feishu?.office
+            ? await officeService?.bootstrap(
+                bootstrap.executionId,
+                bootstrap.attemptId,
+                run,
+              )
+            : bootstrap;
       if (!payload)
         return context.json({ error: 'execution is unavailable' }, 404);
       context.header('Cache-Control', 'no-store');
@@ -826,6 +840,7 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         );
       }
 
+      if (run.feishu?.native) return context.notFound();
       const proxy = run.feishu
         ? run.feishu.office
           ? officeProxy
@@ -1310,6 +1325,13 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
 
       const executionId = context.req.param('executionId');
       const now = configuration.now?.();
+      if (run.feishu?.native)
+        return nativeCallback(
+          configuration,
+          run,
+          context.req.param('executionId'),
+          await readBoundedJson(context.req.raw, 2048),
+        );
       if (run.feishu?.office && officeService) {
         const body = codexFeishuOfficeCallbackSchema.safeParse(
           await readBoundedJson(context.req.raw, 24 * 1024),

@@ -1,6 +1,8 @@
 import {
+  codexFeishuNativeTextSchema,
   isSafeExecutionSummary,
   type LarkOfficePilot,
+  officeControl,
 } from '@deepauto/contracts';
 import type { PrismaClient } from '@deepauto/db';
 import {
@@ -60,6 +62,7 @@ export type LarkIngressConfiguration = {
   analysisRepository?: import('@deepauto/db').AnalysisRepository;
   attachmentsEnabled?: boolean;
   attachmentCipher?: import('@deepauto/db').LarkTokenCipher;
+  nativeExecution?: boolean;
   codexPilot?: {
     memberId: string;
     groupChatId: string;
@@ -87,6 +90,13 @@ export type LarkIngressConfiguration = {
 };
 
 export type LarkIngressDependencies = {
+  nativeEnabled: (
+    db: PrismaClient,
+    scope: Pick<
+      LarkIngressConfiguration,
+      'workspaceId' | 'appId' | 'tenantKey'
+    >,
+  ) => Promise<boolean>;
   authorizeInboundInvocation: typeof authorizeInboundInvocation;
   createOrGetLarkMessage: typeof createOrGetLarkMessage;
   resolveLarkActiveTask: typeof resolveLarkActiveTask;
@@ -101,6 +111,13 @@ export type LarkIngressDependencies = {
 };
 
 const defaultDependencies: LarkIngressDependencies = {
+  async nativeEnabled(db, scope) {
+    const policy = await db.larkOfficePolicy.findUnique({
+      where: { workspaceId_appId_tenantKey: scope },
+      select: { nativeEnabled: true },
+    });
+    return policy?.nativeEnabled === true;
+  },
   authorizeInboundInvocation,
   createOrGetLarkMessage,
   resolveLarkActiveTask,
@@ -536,13 +553,40 @@ export function createLarkIngress(
       /^\/office-(authorize|confirm|reconfirm)(?:\s|$)/i.test(
         authorized.instruction,
       );
-    const officeRequest = office?.pilot.requests.find(
-      ({ text }) => text === authorized.instruction,
-    );
+    // 专用命令和已有任务归属优先。原生准入不参考历史试点的问句或业务主题。
+    const ordinary =
+      !attachmentRequest &&
+      !command &&
+      !officeCommand &&
+      !officeControl(authorized.instruction) &&
+      (message.messageType === 'text' || message.messageType === 'post') &&
+      (message.chatType === 'p2p' || message.mentionedBot) &&
+      !isLarkRepositoryAnalysisInstruction(authorized.instruction) &&
+      !isGitHubAutomationRequest(authorized.instruction) &&
+      !isGitHubDevelopmentRequest(authorized.instruction);
+    const native =
+      ordinary && (await dependencies.nativeEnabled(prisma, messageScope));
+    if (native && !configuration.nativeExecution) {
+      reportRejected('native_unavailable');
+      return;
+    }
+    if (
+      native &&
+      !codexFeishuNativeTextSchema.safeParse(authorized.instruction).success
+    ) {
+      reportRejected('native_data_boundary');
+      return;
+    }
+    const officeRequest = native
+      ? undefined
+      : office?.pilot.requests.find(
+          ({ text }) => text === authorized.instruction,
+        );
     if (
       officeCommand ||
       officeRequest ||
-      configuration.officeReservedTexts?.includes(authorized.instruction)
+      (!native &&
+        configuration.officeReservedTexts?.includes(authorized.instruction))
     ) {
       if (
         !office ||
@@ -673,31 +717,39 @@ export function createLarkIngress(
     }
 
     if (
+      !native &&
       !attachmentRequest &&
       !command &&
       (await handleGitHubAutomation(message, authorized))
     )
       return;
 
-    // 只登记本条纯文本的分诊资格。回复关系和运行中的补充在同一个入站事务内优先裁决。
-    const responder =
-      pilot &&
-      !attachmentRequest &&
-      !command &&
-      !message.mentions?.length &&
-      message.messageType === 'text' &&
-      authorized.actorId === pilot.memberId &&
-      (message.chatType === 'p2p' ||
-        (message.mentionedBot &&
-          message.anchor.chatId === pilot.groupChatId)) &&
-      (pilot.texts
-        ? message.plainText === authorized.instruction &&
-          pilot.texts.includes(authorized.instruction)
-        : message.invocation.instruction === authorized.instruction) &&
-      !isLarkRepositoryAnalysisInstruction(authorized.instruction) &&
-      !isGitHubAutomationRequest(authorized.instruction) &&
-      !isGitHubDevelopmentRequest(authorized.instruction) &&
-      isLarkResponderText(authorized.instruction)
+    // 这里只登记分诊资格。回复关系和运行中的补充在同一个入站事务内优先裁决。
+    const responder = native
+      ? {
+          native: true as const,
+          memberId: authorized.actorId,
+          groupChatId: message.anchor.chatId,
+          idempotencyKey: message.invocation.idempotencyKey,
+          canAccept,
+        }
+      : pilot &&
+          !attachmentRequest &&
+          !command &&
+          !message.mentions?.length &&
+          message.messageType === 'text' &&
+          authorized.actorId === pilot.memberId &&
+          (message.chatType === 'p2p' ||
+            (message.mentionedBot &&
+              message.anchor.chatId === pilot.groupChatId)) &&
+          (pilot.texts
+            ? message.plainText === authorized.instruction &&
+              pilot.texts.includes(authorized.instruction)
+            : message.invocation.instruction === authorized.instruction) &&
+          !isLarkRepositoryAnalysisInstruction(authorized.instruction) &&
+          !isGitHubAutomationRequest(authorized.instruction) &&
+          !isGitHubDevelopmentRequest(authorized.instruction) &&
+          isLarkResponderText(authorized.instruction)
         ? {
             memberId: pilot.memberId,
             groupChatId: pilot.groupChatId,

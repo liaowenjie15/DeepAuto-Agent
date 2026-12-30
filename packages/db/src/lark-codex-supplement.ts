@@ -66,6 +66,7 @@ export async function prepareLarkCodexQuestion(
   const scope = run.feishu;
   if (
     !scope ||
+    scope.native ||
     scope.office ||
     (!scope.agent &&
       (request.action === 'tool' || request.action === 'continue')) ||

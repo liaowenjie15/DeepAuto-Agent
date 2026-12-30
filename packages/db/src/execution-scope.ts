@@ -1,6 +1,7 @@
 import {
   codexFeishuAgentCapabilityId,
   codexFeishuCapabilityId,
+  codexFeishuNativeCapabilityId,
   codexFeishuOfficeCapabilityId,
   codexSmokeCapabilityId,
   codexSmokeRepositoryId,
@@ -17,6 +18,15 @@ const agentPolicy = {
   capabilityPolicy: { equals: agentSnapshot.policy },
 };
 
+const nativeSnapshot = createAdmittedSnapshot(
+  codexFeishuNativeCapabilityId,
+  'feishu',
+);
+const nativePolicy = {
+  capabilityPolicyHash: nativeSnapshot.policyHash,
+  capabilityPolicy: { equals: nativeSnapshot.policy },
+};
+
 export type ExecutionRunIdentity = {
   externalRunId: bigint;
   externalRunAttempt: number;
@@ -31,8 +41,17 @@ export type FeishuExecutionScope = {
   appId: string;
   tenantKey: string;
 } & (
-  | { agent?: true; office?: never }
-  | { agent?: never; office: { memberId: string; groupChatId: string } }
+  | { agent?: true; office?: never; native?: never }
+  | {
+      agent?: never;
+      office: { memberId: string; groupChatId: string };
+      native?: never;
+    }
+  | {
+      agent?: never;
+      office?: never;
+      native: { workflowSha: string; allowedGroupChatIds: readonly string[] };
+    }
 );
 
 export type BootstrapScope =
@@ -171,6 +190,7 @@ export const executionBindingWhere: Prisma.ExecutionWhereInput = {
 
 export function executionWorkflowScope(
   scope?: BootstrapScope,
+  phase: 'bootstrap' | 'bound' = 'bootstrap',
 ): Prisma.ExecutionWhereInput {
   // An independent startExecution may also back a short-lived artifact
   // transfer. Only the verified analysis route supplies the repository scope.
@@ -265,19 +285,27 @@ export function executionWorkflowScope(
     };
   if ('feishu' in scope) {
     const office = scope.feishu.office;
-    const capabilityId = office
-      ? codexFeishuOfficeCapabilityId
+    const native = scope.feishu.native;
+    const policy = native
+      ? nativePolicy
       : scope.feishu.agent
-        ? codexFeishuAgentCapabilityId
-        : codexFeishuCapabilityId;
+        ? agentPolicy
+        : {};
+    const capabilityId = native
+      ? codexFeishuNativeCapabilityId
+      : office
+        ? codexFeishuOfficeCapabilityId
+        : scope.feishu.agent
+          ? codexFeishuAgentCapabilityId
+          : codexFeishuCapabilityId;
     return {
       capabilityId,
-      ...(scope.feishu.agent && agentPolicy),
+      ...policy,
       cancellationRequest: { is: null },
       attempt: {
         job: {
           capabilityId,
-          ...(scope.feishu.agent && agentPolicy),
+          ...policy,
           repositoryAnalysis: { is: null },
           planConfirmation: { is: null },
           invocation: {
@@ -288,7 +316,24 @@ export function executionWorkflowScope(
             larkMessage: {
               is: {
                 kind: office ? 'CODEX_FEISHU_OFFICE' : 'CODEX_FEISHU_QA',
-                ...(scope.feishu.agent && {
+                ...(!native && { nativeRun: { is: null } }),
+                ...(native && {
+                  nativeRun: {
+                    is: {
+                      workflowSha:
+                        phase === 'bound' ? native.workflowSha : null,
+                    },
+                  },
+                  finalText: null,
+                  OR: [
+                    { chatType: 'P2P' },
+                    {
+                      chatType: 'GROUP',
+                      chatId: { in: [...native.allowedGroupChatIds] },
+                    },
+                  ],
+                }),
+                ...((scope.feishu.agent || native) && {
                   contextSource: 'UNCLASSIFIED',
                   codexEffort: { not: null },
                   cancelledAt: null,
@@ -338,5 +383,6 @@ export function runWorkflowScope(
         : run?.codeRepositoryId !== undefined
           ? { codeRepositoryId: run.codeRepositoryId }
           : undefined,
+    'bound',
   );
 }

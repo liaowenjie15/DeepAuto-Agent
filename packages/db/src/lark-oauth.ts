@@ -294,6 +294,8 @@ export async function saveLarkUserConnection(
       refreshExpiresAt: tokens.refreshExpiresAt,
       refreshUncertainAt: null,
       scopes: actual,
+      nativeReadVerified:
+        state.officeRead && tokens.scopes.every((s) => actual.includes(s)),
       grantSequence: state.sequence,
     };
     await tx.larkUserConnection.upsert({
@@ -511,6 +513,9 @@ export async function getLarkUserAccessToken(
       accessExpiresAt: tokens.accessExpiresAt,
       refreshExpiresAt: tokens.refreshExpiresAt,
       scopes,
+      nativeReadVerified:
+        connection.nativeReadVerified &&
+        tokens.scopes.every((s) => scopes.includes(s)),
       refreshUncertainAt: null,
     },
   });

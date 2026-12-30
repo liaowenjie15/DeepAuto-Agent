@@ -217,6 +217,17 @@ export async function officeManagement(
       throw new Error('Lark office private control required');
     const scope = tenant(owner);
     const key = { ...larkConnectionKey(owner), officeRead: true };
+    if (command === 'enable_native' || command === 'disable_native') {
+      if (role !== 'ADMIN') return { kind: 'denied' } as const;
+      const nativeEnabled = command === 'enable_native';
+      await tx.larkOfficePolicy.upsert({
+        where: { workspaceId_appId_tenantKey: scope },
+        create: { ...scope, nativeEnabled },
+        update: { nativeEnabled },
+      });
+      await audit(tx, owner, command);
+      return { kind: 'native', enabled: nativeEnabled } as const;
+    }
     if (command === 'budget') {
       if (role !== 'ADMIN') return { kind: 'denied' } as const;
       const text = message.invocation.instruction.trim();

@@ -1,4 +1,5 @@
 import {
+  codexFeishuNativeCapabilityId,
   codexFeishuOfficeCapabilityId,
   codexFeishuPilotTextSchema,
   isFeishuQuestionCapability,
@@ -527,16 +528,26 @@ export function startLarkChatRuntime(
         let messageId: string | undefined;
         try {
           const card =
-            message.kind === 'CODEX_FEISHU_OFFICE' &&
-            (stage === 'COMPLETED' || stage === 'FAILED')
+            job.capabilityId === codexFeishuNativeCapabilityId
               ? {
                   ...codexCards[stage],
                   text:
-                    stage === 'COMPLETED'
-                      ? '办公操作结果将发回此会话。'
-                      : '本次办公请求未能完成。',
+                    message.finalReply === 'UNKNOWN'
+                      ? '回复送达状态未确认，请核对原会话。'
+                      : stage === 'QUEUED'
+                        ? '已接收，正在准备云端执行。'
+                        : '本次云端执行已结束。',
                 }
-              : codexCards[stage];
+              : message.kind === 'CODEX_FEISHU_OFFICE' &&
+                  (stage === 'COMPLETED' || stage === 'FAILED')
+                ? {
+                    ...codexCards[stage],
+                    text:
+                      stage === 'COMPLETED'
+                        ? '办公操作结果将发回此会话。'
+                        : '本次办公请求未能完成。',
+                  }
+                : codexCards[stage];
           const existing = message.codexCardMessageId;
           const send = existing
             ? client
@@ -564,6 +575,7 @@ export function startLarkChatRuntime(
     const messages = await prisma.larkMessage.findMany({
       where: {
         ...codexWhere,
+        nativeRun: { is: null },
         finalReply: 'PENDING',
         invocation: {
           ...codexWhere.invocation,

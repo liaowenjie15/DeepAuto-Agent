@@ -91,7 +91,7 @@ lark-cli base +form-submit \
 ```json
 {
   "文本字段": "Hello World",
-  "电话字段": "13800000000",
+  "电话字段": "1XXXXXXXXXX",
   "超链接字段": "https://example.com",
   "数字字段": 12.5,
   "单选字段": "选项A",

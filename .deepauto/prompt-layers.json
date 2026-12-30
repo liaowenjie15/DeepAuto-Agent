@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "global": {
     "path": "AGENTS.md",
-    "version": "7"
+    "version": "8"
   },
   "layers": [
-    { "path": ".github/AGENTS.md", "version": "1", "scope": "workflow" },
+    { "path": ".github/AGENTS.md", "version": "2", "scope": "workflow" },
     { "path": "apps/gateway/AGENTS.md", "version": "3", "scope": "gateway" },
     { "path": "apps/worker/AGENTS.md", "version": "2", "scope": "worker" },
     { "path": "packages/db/AGENTS.md", "version": "2", "scope": "database" },

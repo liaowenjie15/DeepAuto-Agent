@@ -14,6 +14,8 @@ import {
   codexFeishuAgentCapabilityId,
   codexFeishuAudience,
   codexFeishuCapabilityId,
+  codexFeishuNativeAudience,
+  codexFeishuNativeCapabilityId,
   codexFeishuRunAttempt,
 } from './codex-feishu';
 import {
@@ -91,6 +93,15 @@ const bindings = {
     identity: 'CODEX_FEISHU_QA',
     audience: codexFeishuAgentAudience,
     runTitlePrefix: 'DeepAuto Feishu Agent',
+    runAttempt: codexFeishuRunAttempt,
+    dispatchFailure: 'feishu-rejection',
+    queuedPolicy: 'current',
+  },
+  [codexFeishuNativeCapabilityId]: {
+    ...codex,
+    identity: 'CODEX_FEISHU_QA',
+    audience: codexFeishuNativeAudience,
+    runTitlePrefix: 'DeepAuto Feishu Native',
     runAttempt: codexFeishuRunAttempt,
     dispatchFailure: 'feishu-rejection',
     queuedPolicy: 'current',

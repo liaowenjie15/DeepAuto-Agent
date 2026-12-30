@@ -5,6 +5,13 @@ import { join } from 'node:path';
 export const agentRunner = '.github/scripts/feishu-agent-runner.mjs';
 export const feishuRuntime = '.github/scripts/feishu-codex-runtime.mjs';
 
+export const nativeRunner = '.github/scripts/feishu-native-runner.mjs';
+export const nativeModel = '.github/scripts/feishu-native-model.mjs';
+export const nativeCli = '.github/scripts/feishu-native-cli.mjs';
+export const nativeSend = '.github/scripts/feishu-native-send.mjs';
+export const feishuTools = '.github/scripts/feishu-tools.mjs';
+const nativeWorkflow = '.github/workflows/deepauto-feishu-native.yml';
+
 const EXECUTION_WORKFLOW_PATH = '.github/workflows/deepauto-execute.yml';
 const CODE_TASK_SUPPLEMENT_PATH = '.github/scripts/code-task-supplement.mjs';
 const CODEX_SMOKE_WORKFLOW_PATH = '.github/workflows/codex.yml';
@@ -84,6 +91,129 @@ function hasPinnedExecutorImage(workflow: string): boolean {
     ) &&
     !/\bnpm\s+install\s+--global\s+@openai\/codex\b/.test(workflow)
   );
+}
+
+export function inspectNativeWorkflow(read: (path: string) => string) {
+  const workflow = read(nativeWorkflow);
+  const runner = read(nativeRunner);
+  const model = read(nativeModel);
+  const cli = read(nativeCli);
+  const sender = read(nativeSend);
+  const runtime = read(feishuRuntime);
+  const tools = read(feishuTools);
+  const source = [workflow, runner, model, cli, sender, runtime, tools].join(
+    '\n',
+  );
+  const readGate = runner.indexOf(
+    'if (!(await isReadCommand(executable, command.command)))',
+  );
+  const identity = runner.indexOf('await claim(command.identity)');
+  const executeRead = runner.indexOf('await read(command, auth)');
+  const audit = runner.indexOf("await claim('read_finished'");
+  const output = runner.indexOf(
+    'return Response.json({ ok: result.ok, text: result.text })',
+  );
+  // 仅模型容器内这一处固定启动参数可将隔离交给 Docker，其他脚本和工作流仍禁止使用。
+  const launch = model.indexOf('const child = spawn(');
+  const guard = model.indexOf('await requireModelContainer();');
+  const modelArgs = model.slice(launch).replace(/\s+/g, ' ');
+  const errors: string[] = [];
+  for (const { message, pattern } of FORBIDDEN_PATTERNS)
+    if (pattern.test(source)) errors.push(message);
+  if (
+    !hasRequiredExecutionInput(workflow) ||
+    !/^permissions: \{\}$/m.test(workflow) ||
+    !workflow.includes('id-token: write') ||
+    /^\s*(?!id-token:)[a-z-]+:\s*(?:read|write)\s*$/m.test(workflow) ||
+    !workflow.includes('github.sha == github.workflow_sha') ||
+    !workflow.includes("github.ref == 'refs/heads/main'") ||
+    !workflow.includes("github.run_attempt == '1'") ||
+    !workflow.includes('timeout-minutes: 90') ||
+    !workflow.includes(
+      '[[ "$(git rev-parse FETCH_HEAD)" == "$GITHUB_WORKFLOW_SHA" ]]',
+    ) ||
+    !workflow.includes(
+      'checkout -q "$GITHUB_WORKFLOW_SHA" -- ' +
+        [
+          nativeRunner,
+          feishuRuntime,
+          feishuTools,
+          nativeModel,
+          nativeCli,
+          nativeSend,
+          "'.agents/skills/lark-*'",
+        ].join(' '),
+    ) ||
+    !workflow.includes('run: bun --no-env-file ' + nativeRunner) ||
+    /upload-artifact|actions\/cache|GITHUB_STEP_SUMMARY|--output-last-message|--add-dir|--privileged|--cap-add|--device|--net(?:work)?=|--pid\b|--ipc|--userns|--volumes-from|docker\.sock|unconfined|\.\.\.process\.env|\$\{\{\s*inputs\.bootstrap_capability/.test(
+      source,
+    )
+  )
+    errors.push('native workflow scope');
+  if (
+    !/spawn\(\s*'docker',\s*\[\s*'run',\s*'--rm',\s*'--pull=never'/.test(
+      runner,
+    ) ||
+    !/'--network',\s*'none',\s*'--tmpfs',\s*'\/work:rw,nosuid,nodev,size=128m,mode=1777'/.test(
+      runner,
+    ) ||
+    runner.match(/'--network'/g)?.length !== 1 ||
+    !runner.includes("'--read-only'") ||
+    !/'--log-driver',\s*'none'/.test(runner) ||
+    !/'--user',\s*'65534:65534',\s*'--cap-drop',\s*'ALL',\s*'--security-opt',\s*'no-new-privileges'/.test(
+      runner,
+    ) ||
+    !runner.includes("'/tmp:rw,nosuid,nodev,size=128m,mode=1777'") ||
+    !/type=bind,src=\$\{src\},dst=\$\{dst\},readonly`/.test(runner) ||
+    !runner.includes("...mount(bin, '/opt/bin')") ||
+    !runner.includes("...mount(skills, '/work/.agents/skills')") ||
+    !runner.includes("...mount(dir, '/bridge')") ||
+    !runner.includes("['/opt/bin/feishu-native-model.mjs']") ||
+    !runner.includes('oven/bun@sha256:') ||
+    !runner.includes('await assembleSkills(') ||
+    !runner.includes('await installLark(') ||
+    !tools.includes("hash.digest('hex') !== larkArchiveHash") ||
+    !runner.includes("'@openai/codex@0.163.0'") ||
+    !runner.includes("'--ignore-scripts'") ||
+    source.match(/--dangerously-bypass-/g)?.length !== 1 ||
+    guard < 0 ||
+    guard >= launch ||
+    !modelArgs.startsWith(
+      "const child = spawn( '/opt/bin/codex', [ 'exec', '--ephemeral', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check', '--json', '-', ],",
+    ) ||
+    !model.includes("interfaces[0] !== 'lo'") ||
+    !model.includes("'/proc/self/mountinfo'") ||
+    !model.includes("'/proc/self/status'") ||
+    !model.includes("'allow_login_shell = false'") ||
+    !runtime.includes("'shell_tool = true'") ||
+    !runtime.includes("'unified_exec = true'") ||
+    !runtime.includes("'shell_tool = false'") ||
+    !runtime.includes("'unified_exec = false'") ||
+    !model.includes('readCodexFinal(child.stdout)') ||
+    /LARKSUITE_CLI_(?:USER|TENANT)_ACCESS_TOKEN|ACTIONS_ID_TOKEN|\.accessToken/.test(
+      model,
+    ) ||
+    /read_skill|cli_help|lark_cli|lark_batch|serveOfficeMcp|mcp_servers/.test(
+      [model, runner, cli, sender].join('\n'),
+    ) ||
+    !cli.includes('LARKSUITE_CLI_STRICT_MODE') ||
+    !cli.includes('LARKSUITE_CLI_USER_ACCESS_TOKEN') ||
+    !cli.includes('LARKSUITE_CLI_TENANT_ACCESS_TOKEN') ||
+    !cli.includes('^Risk: read') ||
+    !(
+      readGate >= 0 &&
+      readGate < identity &&
+      identity < executeRead &&
+      executeRead < audit &&
+      audit < output
+    ) ||
+    !runner.includes("await claim('delivery')") ||
+    !sender.includes("'--reply-in-thread'") ||
+    !sender.includes("'--idempotency-key'") ||
+    !sender.includes("'patch'")
+  )
+    errors.push('native identity, sandbox or delivery');
+  return errors;
 }
 
 export function inspectWorkflowBoundary(root: string): string[] {
@@ -329,6 +459,16 @@ export function inspectWorkflowBoundary(root: string): string[] {
       errors.push(`${agentPath}: unexpected credential or publication path`);
     for (const { message, pattern } of FORBIDDEN_PATTERNS) {
       if (pattern.test(source)) errors.push(`${agentPath}: ${message}`);
+    }
+  }
+  if (existsSync(join(root, nativeWorkflow))) {
+    try {
+      for (const error of inspectNativeWorkflow((path) =>
+        readFileSync(join(root, path), 'utf8'),
+      ))
+        errors.push(nativeWorkflow + ': ' + error);
+    } catch {
+      errors.push(nativeWorkflow + ': missing native runner');
     }
   }
   const officePath = join(root, CODEX_OFFICE_WORKFLOW_PATH);

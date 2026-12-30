@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
-import { isFeishuQuestionCapability } from '@deepauto/contracts';
+import {
+  codexFeishuNativeCapabilityId,
+  isFeishuQuestionCapability,
+} from '@deepauto/contracts';
 import {
   type ExecutionBinding,
   executionBindingSelect,
@@ -18,6 +21,7 @@ import {
 } from './generated/prisma/client';
 import { settleCodeTask } from './lark-code-supplement';
 import { settleLarkCodexSupplements } from './lark-codex-supplement';
+import { settleNativeDelivery } from './lark-native';
 
 export type ExternalExecutionTerminalStatus =
   | typeof ExecutionStatus.COMPLETED
@@ -559,6 +563,11 @@ export async function recordExternalExecutionTerminalStatus(
 
     if (execution.codeBindingId)
       await settleCodeTask(transaction, execution.id);
+    if (
+      execution.capabilityId === codexFeishuNativeCapabilityId &&
+      !(await settleNativeDelivery(transaction, attempt.jobId, now))
+    )
+      throw new Error('NATIVE_CONTROL_LOST');
     if (isFeishuQuestionCapability(execution.capabilityId))
       await settleLarkCodexSupplements(transaction, execution.id, 'reconciled');
 

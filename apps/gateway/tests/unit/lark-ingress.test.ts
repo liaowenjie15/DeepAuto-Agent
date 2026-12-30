@@ -60,6 +60,7 @@ const parseLarkSdkMessage = mock(() => ({
 }));
 
 const dependencies: LarkIngressDependencies = {
+  nativeEnabled: async () => false,
   getLarkFeedbackChatId: async () => null,
   recordLarkFeedback: async () => {
     throw new Error('Unexpected feedback route');
@@ -118,6 +119,7 @@ test('routes ordinary mentions and task controls separately from GitHub automati
   );
   const parseTarget = mock();
   const lookupBinding = mock();
+  let nativeEnabled = false;
   const ingress = createLarkIngress(
     {} as never,
     {
@@ -128,6 +130,7 @@ test('routes ordinary mentions and task controls separately from GitHub automati
       allowedGroupChatIds: ['chat-allowed'],
       taskControlEnabled: true,
       conversationEnabled: true,
+      nativeExecution: true,
       client: client as never,
       githubAutomation: {
         repository,
@@ -138,6 +141,7 @@ test('routes ordinary mentions and task controls separately from GitHub automati
     },
     {
       ...dependencies,
+      nativeEnabled: async () => nativeEnabled,
       authorizeInboundInvocation: async (_prisma, invocation) => ({
         ...invocation,
         actorId: 'member-1',
@@ -195,6 +199,27 @@ test('routes ordinary mentions and task controls separately from GitHub automati
     expect.objectContaining({ title: '请指定 GitHub 执行目标' }),
     expect.any(String),
   );
+
+  nativeEnabled = true;
+  for (const [id, text] of [
+    ['reference', `请总结上周的项目资料，参考 ${prUrl}`],
+    ['code', `修复测试 ${prUrl}`],
+  ] as const) {
+    const direct = feishuGroupMention(id, text);
+    await ingress.handle({
+      ...direct,
+      message: {
+        ...direct.message,
+        chat_type: 'p2p',
+        content: JSON.stringify({ text }),
+        mentions: [],
+      },
+    });
+  }
+  expect(createMessage.mock.calls.at(-2)?.[1].responder?.native).toBe(true);
+  expect(createMessage.mock.calls.at(-1)?.[1].githubAutomation).toBe('reserve');
+  expect(parseTarget).not.toHaveBeenCalled();
+  expect(lookupBinding).not.toHaveBeenCalled();
 });
 
 function feishuGroupMention(messageId: string, instruction: string) {

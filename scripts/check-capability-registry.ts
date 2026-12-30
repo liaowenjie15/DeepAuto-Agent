@@ -4,7 +4,10 @@ import {
   registeredExecutionCapabilities,
   validateExecutionCapabilityRegistry,
 } from '../packages/contracts/src/capability-registry';
-import { codexFeishuAgentCapabilityId } from '../packages/contracts/src/codex-feishu';
+import {
+  codexFeishuAgentCapabilityId,
+  codexFeishuNativeCapabilityId,
+} from '../packages/contracts/src/codex-feishu';
 import {
   codexFeishuOfficeCapabilityId,
   larkOfficeCliVersion,
@@ -65,8 +68,10 @@ for (const profile of executionProfiles) {
       `${capability.id}: workflow is missing the registered CLI and Skills adapter`,
     );
   }
+  // 原生飞书的 Docker 及其内部唯一的 CLI 启动点由 checkExecutionWorkflow 一起检查。
   if (
-    capability.id === 'repository.analyze.v1'
+    capability.id !== codexFeishuNativeCapabilityId &&
+    (capability.id === 'repository.analyze.v1'
       ? !analysisAdapter.includes(
           "'exec', '--ephemeral', '--sandbox', 'read-only'",
         ) ||
@@ -86,7 +91,7 @@ for (const profile of executionProfiles) {
           )
         : !workflow.includes(
             `codex exec --ephemeral --sandbox ${capability.sandbox}`,
-          )
+          ))
   ) {
     errors.push(`${capability.id}: workflow sandbox does not match registry`);
   }
@@ -107,7 +112,8 @@ for (const profile of executionProfiles) {
   }
   if (
     (capability.writePolicy === 'none' ||
-      capability.writePolicy === 'gateway-feishu-office') &&
+      capability.writePolicy === 'gateway-feishu-office' ||
+      capability.writePolicy === 'runner-feishu-receipt') &&
     /(?:contents|pull-requests|issues|checks):\s*write/.test(workflow)
   ) {
     errors.push(`${capability.id}: read-only workflow grants external writes`);

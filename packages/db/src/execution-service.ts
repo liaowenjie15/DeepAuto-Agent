@@ -1,9 +1,12 @@
 import {
   type CodexFeishuCallback,
   type CodexFeishuGeneration,
+  type CodexFeishuNativeCallback,
   type CodexSmokeCallback,
   codexFeishuAgentCallbackSchema,
   codexFeishuCallbackSchema,
+  codexFeishuNativeCallbackSchema,
+  codexFeishuNativeCapabilityId,
   codexFeishuOfficeCapabilityId,
   codexFeishuQuestionIds,
   codexFeishuRunAttempt,
@@ -49,6 +52,7 @@ import {
 import { beginJobAttemptInTransaction } from './job-lifecycle';
 import { settleCodeTask } from './lark-code-supplement';
 import { settleLarkCodexSupplements } from './lark-codex-supplement';
+import { settleNativeDelivery } from './lark-native';
 import {
   type QueuedExecutionPreflight,
   verifyClaimedExecution,
@@ -98,6 +102,7 @@ export type ExecutionCallbackResult = {
 type CallbackAcceptanceOptions = {
   codeRepository?: string;
   generation?: CodexFeishuGeneration;
+  nativeReceipt?: CodexFeishuNativeCallback['result'];
   executionId?: string;
   externalRunId?: bigint;
   externalRunAttempt?: number | null;
@@ -606,7 +611,11 @@ export async function acceptCodexFeishuCallback(
   },
   run: ExecutionRunIdentity & { feishu: FeishuExecutionScope },
 ): Promise<ExecutionCallbackResult> {
-  if (run.feishu.office || run.externalRunAttempt !== codexFeishuRunAttempt)
+  if (
+    run.feishu.native ||
+    run.feishu.office ||
+    run.externalRunAttempt !== codexFeishuRunAttempt
+  )
     return { accepted: false };
   const schema = run.feishu.agent
     ? codexFeishuAgentCallbackSchema
@@ -623,6 +632,52 @@ export async function acceptCodexFeishuCallback(
     run,
     callback,
     'Feishu Codex',
+  );
+}
+
+export async function acceptNativeCallback(
+  prisma: PrismaClient,
+  executionId: string,
+  run: ExecutionRunIdentity,
+  payload: CodexFeishuNativeCallback,
+  now = new Date(),
+): Promise<ExecutionCallbackResult> {
+  if (!run.feishu?.native || run.externalRunAttempt !== codexFeishuRunAttempt)
+    return { accepted: false };
+  const { attemptId, result } = codexFeishuNativeCallbackSchema.parse(payload);
+  const status = result.status === 'UNKNOWN' ? 'FAILED' : result.status;
+  return acceptWorkflowCallback(
+    prisma,
+    {
+      executionId,
+      attemptId,
+      now,
+      result: {
+        status,
+        finishedAt: now.toISOString(),
+        artifacts: [],
+        retryable: status === 'TIMED_OUT',
+        failureCategory:
+          status === 'COMPLETED'
+            ? undefined
+            : status === 'TIMED_OUT'
+              ? 'TIMEOUT'
+              : 'VALIDATION_FAILED',
+        safeSummary: 'Native Feishu delivery: ' + result.status,
+      },
+      events:
+        status === 'COMPLETED'
+          ? [
+              { type: 'started', attemptId },
+              { type: 'completed', attemptId },
+            ]
+          : [],
+    },
+    run,
+    undefined,
+    undefined,
+    undefined,
+    result,
   );
 }
 
@@ -731,6 +786,7 @@ async function acceptWorkflowCallback(
   answerText?: string,
   officeDeliveryInvocationId?: string,
   generation?: CodexFeishuGeneration,
+  nativeReceipt?: CodexFeishuNativeCallback['result'],
 ): Promise<ExecutionCallbackResult> {
   const now = input.now ?? new Date();
   const capabilityWhere = runWorkflowScope(run);
@@ -787,6 +843,7 @@ async function acceptWorkflowCallback(
     codeRepository: run?.codeRepository,
     answerText,
     generation,
+    nativeReceipt,
     rejectCancellation: Boolean(run?.feishu),
     officeDeliveryInvocationId,
   };
@@ -904,10 +961,12 @@ async function acceptExecutionCallbackWithOptions(
         execution.capabilityId === 'repository.change-pr.v1') &&
       attempt.number <= maximumAutomaticRetries;
     let cancellationRequested = false;
+    const native = execution.capabilityId === codexFeishuNativeCapabilityId;
     const codexQuestion = isFeishuQuestionCapability(execution.capabilityId);
     if (
       options.rejectCancellation ||
       mayRetry ||
+      native ||
       codexQuestion ||
       execution.codeSupplementPhase
     ) {
@@ -936,6 +995,19 @@ async function acceptExecutionCallbackWithOptions(
           execution.id,
           result,
           options.codeRepository,
+        )))
+    )
+      return { accepted: false };
+    if (
+      native &&
+      (options.answerText !== undefined ||
+        (result.status === 'COMPLETED' &&
+          options.nativeReceipt?.status !== 'COMPLETED') ||
+        !(await settleNativeDelivery(
+          transaction,
+          attempt.jobId,
+          now,
+          options.nativeReceipt,
         )))
     )
       return { accepted: false };
@@ -981,7 +1053,7 @@ async function acceptExecutionCallbackWithOptions(
     });
     if (updatedJob.count !== 1) {
       // 此处问答已持有 Job 行锁并结算补充。状态冲突必须连同补充一起回滚。
-      if (codexQuestion || execution.codeSupplementPhase)
+      if (native || codexQuestion || execution.codeSupplementPhase)
         throw new Error('CODEX_JOB_TRANSITION_LOST');
       return { accepted: false };
     }
@@ -1277,6 +1349,7 @@ const questionScope: Prisma.ExecutionWhereInput = {
     in: [
       codexSmokeCapabilityId,
       ...codexFeishuQuestionIds,
+      codexFeishuNativeCapabilityId,
       codexFeishuOfficeCapabilityId,
     ],
   },

@@ -7,6 +7,8 @@ import {
 
 const executionRoute =
   /^\/github\/actions\/executions\/[A-Za-z0-9_-]{1,128}\/(?:bootstrap|codex\/session|callback)$/;
+const nativeRoute =
+  /^\/github\/actions\/executions\/[A-Za-z0-9_-]{1,128}\/native\/(?:claim|responses)$/;
 const responsesPath = '/codex/proxy/v1/responses';
 const agentPath = '/codex/proxy/v1/feishu-agent/tool';
 const officePath = '/codex/proxy/v1/lark-office/tool';
@@ -19,7 +21,8 @@ function forward(
   path: string,
   runtime: GatewayRuntime,
 ) {
-  if (path === responsesPath) server.timeout(request, 120);
+  if (path === responsesPath || nativeRoute.test(path))
+    server.timeout(request, 120);
   if (path === officePath) server.timeout(request, 230);
   return runtime.fetch(request);
 }
@@ -28,6 +31,7 @@ export function createActionsIngress(
   runtime: GatewayRuntime,
   officeEnabled: boolean,
   agentEnabled = false,
+  nativeEnabled = false,
 ) {
   return (request: Request, server: TimeoutServer) => {
     // Match the original path, without normalizing away extra segments or
@@ -48,6 +52,7 @@ export function createActionsIngress(
         request.method === 'POST' &&
         (executionRoute.test(path) ||
           path === responsesPath ||
+          (nativeEnabled && nativeRoute.test(path)) ||
           (agentEnabled && path === agentPath) ||
           (officeEnabled && path === officePath))
       )
@@ -140,6 +145,7 @@ export async function startGatewayListeners(
           runtime,
           Boolean(configuration.appConfiguration.codexFeishuOffice),
           Boolean(configuration.appConfiguration.codexFeishu),
+          Boolean(configuration.appConfiguration.codexFeishu?.native),
         ),
       });
       listeners.push(actions);

@@ -1,6 +1,7 @@
 import {
   type CapabilityId,
   codexFeishuAgentCapabilityId,
+  codexFeishuNativeCapabilityId,
   codexFeishuRunAttempt,
   codexSmokeRepository,
   codexSmokeRepositoryId,
@@ -103,6 +104,10 @@ export function createWorkflowVerifier(configuration: GatewayConfiguration) {
     codexFeishu: feishu,
     codexFeishuOffice: office,
   } = configuration;
+  const native = feishu?.native && {
+    oidcTrustPolicy: workflowTrustPolicy(codexFeishuNativeCapabilityId),
+    verifyOidcToken: feishu.verifyOidcToken,
+  };
   const agent = feishu && {
     oidcTrustPolicy: workflowTrustPolicy(codexFeishuAgentCapabilityId),
     verifyOidcToken: feishu.verifyOidcToken,
@@ -116,6 +121,7 @@ export function createWorkflowVerifier(configuration: GatewayConfiguration) {
       feishu,
       office,
       agent,
+      native,
     ]) {
       if (!policy) continue;
       const claims = await verifyActionsRequest(authorization, policy);
@@ -142,6 +148,27 @@ export function createWorkflowVerifier(configuration: GatewayConfiguration) {
       if (claims.run_attempt !== codexFeishuRunAttempt) return null;
       if (policy === office) return { ...run, feishu: office.scope };
       if (!feishu) return null;
+      if (policy === native && feishu.native) {
+        if (
+          !claims.sha ||
+          !/^[a-f0-9]{40}$/.test(claims.sha) ||
+          claims.sha !== claims.workflow_sha
+        )
+          return null;
+        const { workspaceId, appId, tenantKey } = feishu.scope;
+        return {
+          ...run,
+          feishu: {
+            workspaceId,
+            appId,
+            tenantKey,
+            native: {
+              workflowSha: claims.sha,
+              allowedGroupChatIds: feishu.native.allowedGroupChatIds,
+            },
+          },
+        };
+      }
       return {
         ...run,
         feishu: policy === agent ? agentScope(feishu.scope) : feishu.scope,

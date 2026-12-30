@@ -102,8 +102,8 @@ test('P2-A03/A04: full directory and explicit ID are mandatory', () => {
   }
 });
 
-test('P2-A05/A06: seven allowed source pairs and exact workflow identities', () => {
-  expect(executionProfiles).toHaveLength(6);
+test('P2-A05/A06: eight allowed source pairs and exact workflow identities', () => {
+  expect(executionProfiles).toHaveLength(7);
   let admitted = 0;
   for (const row of executionMatrix) {
     const snapshot = createAdmittedSnapshot(row.id, row.sources[0]);
@@ -111,7 +111,9 @@ test('P2-A05/A06: seven allowed source pairs and exact workflow identities', () 
     expect(snapshot.policyHash).toBe(row.policyHash);
     expect(snapshot.policy).toEqual(profile.policy);
     expect(profile.audience).toBe(row.audience);
-    expect(profile.runAttempt).toBe(row.minutes === 10 ? 1 : 'existing-policy');
+    expect(profile.runAttempt).toBe(
+      row.id.startsWith('codex.') ? 1 : 'existing-policy',
+    );
     expect(expectedRunTitle(row.id, 'abc')).toBe(`${row.title} abc`);
     expect(expectedWorkflowRef(row.id, 'test/repo')).toBe(
       `test/repo/.github/workflows/${row.workflow}@refs/heads/main`,
@@ -134,7 +136,7 @@ test('P2-A05/A06: seven allowed source pairs and exact workflow identities', () 
       }
     }
   }
-  expect(admitted).toBe(7);
+  expect(admitted).toBe(8);
 });
 
 test('P2-B10: only compatible v1 metadata may drift and no snapshot is upgraded', () => {
