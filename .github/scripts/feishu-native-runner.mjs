@@ -16,6 +16,7 @@ import {
   readDispatch,
 } from './feishu-codex-runtime.mjs';
 import { isReadCommand, readRequest } from './feishu-native-cli.mjs';
+import { nativeSearchAcceptance } from './feishu-native-search-acceptance.mjs';
 import { sendNativeReply } from './feishu-native-send.mjs';
 import { assembleSkills, installLark, runQuiet } from './feishu-tools.mjs';
 
@@ -228,6 +229,7 @@ export async function serveNativeBridge(
   respond,
   executable,
   read,
+  search,
 ) {
   let active = false;
   const unavailable = () =>
@@ -243,10 +245,13 @@ export async function serveNativeBridge(
     idleTimeout: 130,
     maxRequestBodySize: 1024 * 1024,
     async fetch(req) {
-      if (req.method !== 'POST' || active || Date.now() >= task.deadline)
-        return unavailable();
       const path = new URL(req.url).pathname;
+      if (req.method !== 'POST' || active || Date.now() >= task.deadline) {
+        if (search && path === '/read') search.close();
+        return unavailable();
+      }
       active = true;
+      let allowContinuation = false;
       try {
         if (path === '/responses') return await respond(await req.json());
         if (path !== '/read') return unavailable();
@@ -257,7 +262,12 @@ export async function serveNativeBridge(
             ok: false,
             text: 'Only typed read commands are available.',
           });
-        const auth = await claim(command.identity);
+        const page = search ? search.page(command) : null;
+        if (page === 0) return unavailable();
+        const auth = await claim(
+          command.identity,
+          page === null ? undefined : { searchAcceptancePage: page },
+        );
         if (command.identity === 'user' && !auth.authorized)
           return Response.json({
             ok: false,
@@ -268,6 +278,7 @@ export async function serveNativeBridge(
         let result;
         let receipt;
         try {
+          if (search?.stopped()) return unavailable();
           result = await read(command, auth);
           if (
             typeof result.ok !== 'boolean' ||
@@ -285,9 +296,14 @@ export async function serveNativeBridge(
             outcome,
           });
         }
-        if (receipt.status !== 'accepted') return unavailable();
+        if (receipt.status !== 'accepted' || search?.stopped())
+          return unavailable();
+        // 只有首次命令成功且本次审计已确认，才允许尝试同一检索的下一页。
+        if (page === 1 && result.ok)
+          allowContinuation = search.remember(result.text);
         return Response.json({ ok: result.ok, text: result.text });
       } finally {
+        if (search && path === '/read' && !allowContinuation) search.close();
         active = false;
       }
     },
@@ -424,6 +440,7 @@ async function main() {
     task.deadline = Math.min(task.deadline, started + 88 * 60_000);
     if (!Number.isSafeInteger(task.deadline) || !task.instruction)
       throw new Error();
+    const search = nativeSearchAcceptance(bootstrap.searchAcceptance, task);
     state = await mkdtemp(join(process.env.RUNNER_TEMP, 'deepauto-native-'));
     const env = { PATH: process.env.PATH, HOME: state, LANG: 'C.UTF-8' };
     const { bin, skills } = await install(state, env, task.deadline);
@@ -456,6 +473,7 @@ async function main() {
             Math.min(45000, task.deadline - Date.now()),
           ),
         ),
+      search,
     );
     try {
       result = await runNativeTask(

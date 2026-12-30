@@ -36,7 +36,7 @@ jobs:
           git init -q
           git -c core.hooksPath=/dev/null fetch --no-tags --depth=1 https://github.com/liaowenjie15/DeepAuto-Agent.git "$GITHUB_WORKFLOW_SHA" >/dev/null 2>&1
           [[ "$(git rev-parse FETCH_HEAD)" == "$GITHUB_WORKFLOW_SHA" ]]
-          git -c core.hooksPath=/dev/null checkout -q "$GITHUB_WORKFLOW_SHA" -- .github/scripts/feishu-native-runner.mjs .github/scripts/feishu-codex-runtime.mjs .github/scripts/feishu-tools.mjs .github/scripts/feishu-native-model.mjs .github/scripts/feishu-native-cli.mjs .github/scripts/feishu-native-send.mjs '.agents/skills/lark-*'
+          git -c core.hooksPath=/dev/null checkout -q "$GITHUB_WORKFLOW_SHA" -- .github/scripts/feishu-native-runner.mjs .github/scripts/feishu-codex-runtime.mjs .github/scripts/feishu-tools.mjs .github/scripts/feishu-native-model.mjs .github/scripts/feishu-native-cli.mjs .github/scripts/feishu-native-send.mjs .github/scripts/feishu-native-search-acceptance.mjs '.agents/skills/lark-*'
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
