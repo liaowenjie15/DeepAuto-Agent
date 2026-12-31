@@ -13,6 +13,7 @@ import {
   createOrGetLarkMessage,
   getActiveGitHubIdentityBinding,
   getLarkFeedbackChatId,
+  isLarkAnalysisCommand,
   isLarkRepositoryAnalysisInstruction,
   isLarkResponderText,
   isSafeAnalysisQuestion,
@@ -96,7 +97,7 @@ export type LarkIngressDependencies = {
       LarkIngressConfiguration,
       'workspaceId' | 'appId' | 'tenantKey'
     >,
-  ) => Promise<boolean>;
+  ) => Promise<boolean | 'v2'>;
   authorizeInboundInvocation: typeof authorizeInboundInvocation;
   createOrGetLarkMessage: typeof createOrGetLarkMessage;
   resolveLarkActiveTask: typeof resolveLarkActiveTask;
@@ -114,9 +115,12 @@ const defaultDependencies: LarkIngressDependencies = {
   async nativeEnabled(db, scope) {
     const policy = await db.larkOfficePolicy.findUnique({
       where: { workspaceId_appId_tenantKey: scope },
-      select: { nativeEnabled: true },
+      select: { nativeEnabled: true, nativeVersion: true },
     });
-    return policy?.nativeEnabled === true;
+    if (!policy?.nativeEnabled) return false;
+    if (policy.nativeVersion === 2) return 'v2';
+    if (policy.nativeVersion !== 1) throw new Error('Unknown native policy');
+    return true;
   },
   authorizeInboundInvocation,
   createOrGetLarkMessage,
@@ -558,14 +562,19 @@ export function createLarkIngress(
       !attachmentRequest &&
       !command &&
       !officeCommand &&
+      !isLarkAnalysisCommand(authorized.instruction) &&
       !officeControl(authorized.instruction) &&
       (message.messageType === 'text' || message.messageType === 'post') &&
-      (message.chatType === 'p2p' || message.mentionedBot) &&
-      !isLarkRepositoryAnalysisInstruction(authorized.instruction) &&
-      !isGitHubAutomationRequest(authorized.instruction) &&
-      !isGitHubDevelopmentRequest(authorized.instruction);
-    const native =
+      (message.chatType === 'p2p' || message.mentionedBot);
+    const policy =
       ordinary && (await dependencies.nativeEnabled(prisma, messageScope));
+    // 仅 v1 的回退路径保留旧版业务分流。新版即使带仓库链接也只分诊一次。
+    const native =
+      policy === 'v2' ||
+      (policy &&
+        !isLarkRepositoryAnalysisInstruction(authorized.instruction) &&
+        !isGitHubAutomationRequest(authorized.instruction) &&
+        !isGitHubDevelopmentRequest(authorized.instruction));
     if (native && !configuration.nativeExecution) {
       reportRejected('native_unavailable');
       return;
@@ -727,7 +736,7 @@ export function createLarkIngress(
     // 这里只登记分诊资格。回复关系和运行中的补充在同一个入站事务内优先裁决。
     const responder = native
       ? {
-          native: true as const,
+          native: policy === 'v2' ? ('v2' as const) : (true as const),
           memberId: authorized.actorId,
           groupChatId: message.anchor.chatId,
           idempotencyKey: message.invocation.idempotencyKey,
@@ -767,6 +776,7 @@ export function createLarkIngress(
         ? {
             allowedGroupChatIds: configuration.allowedGroupChatIds,
             analysisRepository: configuration.analysisRepository,
+            // 只有解析到已在运行的原任务后，回复关系才可沿用那次任务的权限。
             codeReply: codeReply(message, authorized.instruction),
             codexPilot: pilot && {
               memberId: pilot.memberId,
@@ -812,6 +822,7 @@ export function createLarkIngress(
       });
     if (
       !persisted?.created ||
+      policy === 'v2' ||
       (persisted.kind !== 'CHAT' && persisted.kind !== 'CONVERSATION') ||
       (message.messageType !== 'text' && message.messageType !== 'post') ||
       !canAccept()

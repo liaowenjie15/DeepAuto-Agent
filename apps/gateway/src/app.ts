@@ -217,6 +217,11 @@ export type GatewayConfiguration = {
     native?: {
       allowedGroupChatIds: readonly string[];
       botAccessToken(): Promise<string>;
+      canEditNative(
+        type: 'bitable' | 'docx' | 'sheet',
+        resourceId: string,
+        accessToken: string,
+      ): Promise<boolean>;
     };
   };
   codexFeishuOffice?: NonNullable<GatewayConfiguration['codexFeishu']> & {
@@ -801,7 +806,11 @@ export function createGatewayApp(configuration: GatewayConfiguration) {
         return context.json({ error: 'execution is unavailable' }, 404);
 
       const payload = run.feishu?.native
-        ? { executionId: bootstrap.executionId, attemptId: bootstrap.attemptId }
+        ? {
+            executionId: bootstrap.executionId,
+            attemptId: bootstrap.attemptId,
+            ...(run.feishu.native.version === 2 && { nativeVersion: 2 }),
+          }
         : run.feishu?.agent
           ? {
               executionId: bootstrap.executionId,

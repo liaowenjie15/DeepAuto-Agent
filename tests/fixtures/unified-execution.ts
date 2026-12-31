@@ -42,7 +42,7 @@ import {
 
 import { reactStep, withResponderModel } from './feishu-responder';
 
-export const [smoke, qa, office, analysis, code, agent, native] =
+export const [smoke, qa, office, analysis, code, agent, native, nativeV2] =
   executionMatrix;
 export const referenceQuestion =
   '项目接入飞书时，能结合 lark-doc 说明解释 docs +fetch 的参数吗？';
@@ -481,11 +481,16 @@ export async function executionFixture() {
   ) {
     if (row.id === smoke.id)
       return (await enqueueCodexSmoke(prisma, workspaceId, reference)).job.id;
-    if (row.id === native.id) {
+    if (row.id === native.id || row.id === nativeV2.id) {
+      const nativeVersion = row.id === nativeV2.id ? 2 : 1;
       await prisma.larkOfficePolicy.upsert({
         where: { workspaceId_appId_tenantKey: scope },
-        create: { ...scope, nativeEnabled: true },
-        update: { nativeEnabled: true },
+        create: { ...scope, nativeEnabled: true, nativeVersion },
+        update: {
+          nativeEnabled: true,
+          nativeVersion,
+          ...(nativeVersion === 1 && { nativeGrants: [] }),
+        },
       });
       await receive('om_' + reference, question, true, prisma, undefined, true);
       if ((await respond()) !== 'native')

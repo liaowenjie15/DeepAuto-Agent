@@ -177,6 +177,49 @@ test('checks Base edit rights using only the supplied user access token', async 
   );
 });
 
+test('已有原生资源每次用同一签发身份核权，未知或缺失的结果不放行', async () => {
+  const checks: { type: string; granted: unknown }[] = [
+    { type: 'bitable', granted: false },
+    { type: 'docx', granted: true },
+    { type: 'sheet', granted: 'unknown' },
+  ];
+  const accessToken = crypto.randomUUID();
+  const request = mock(
+    async (url: string | URL | Request, init?: RequestInit) => {
+      const check = checks.shift();
+      if (!check) throw new Error('Unexpected permission check');
+      expect(String(url)).toBe(
+        `${api}/drive/v1/permissions/resSample/members/auth?type=${check.type}&action=edit`,
+      );
+      expect(init?.method).toBe('GET');
+      expect(init?.redirect).toBe('error');
+      expect(
+        new Headers(init?.headers).get('authorization') ===
+          `Bearer ${accessToken}`,
+      ).toBe(true);
+      return Response.json({ code: 0, data: { auth_result: check.granted } });
+    },
+  );
+  const client = createLarkDataClient({
+    appId: 'synthetic',
+    appSecret: crypto.randomUUID(),
+    fetch: Object.assign(request, { preconnect: mock() }),
+  });
+  expect(await client.canEditNative('bitable', 'resSample', accessToken)).toBe(
+    false,
+  );
+  expect(await client.canEditNative('docx', 'resSample', accessToken)).toBe(
+    true,
+  );
+  await expect(
+    client.canEditNative('sheet', 'resSample', accessToken),
+  ).rejects.toThrow();
+  await expect(
+    client.canEditNative('sheet', '../invalid', accessToken),
+  ).rejects.toThrow();
+  expect(request).toHaveBeenCalledTimes(3);
+});
+
 test('matches the requested table in a Base with mixed block types', () => {
   expect(
     resolvedBaseTableId(

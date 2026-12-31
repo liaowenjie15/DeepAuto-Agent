@@ -20,6 +20,7 @@ import {
   type ExecutionFixture,
   field,
   native,
+  nativeV2,
   office,
   qa,
   question,
@@ -205,7 +206,7 @@ export function runnerGateway(
         typeof body.input === 'string' && body.input.includes('17 + 25');
     if (row === office)
       calls.safe &&= body.instructions?.includes('base +field-create') === true;
-    if (row === native)
+    if (row === native || row === nativeV2)
       return new Response('data: [DONE]\n\n', {
         headers: { 'content-type': 'text/event-stream' },
       });
@@ -225,6 +226,7 @@ export function runnerGateway(
   };
   const identity = { openId: f.senderOpenId, tenantKey: f.scope.tenantKey };
   const refreshScopes: string[] = [];
+  const edit = { allowed: true, checks: 0, async beforeIssue() {} };
   const oauth = {
     getIdentity: async () => identity,
     authorizationUrl() {
@@ -264,6 +266,11 @@ export function runnerGateway(
       scope: f.scope,
       native: {
         allowedGroupChatIds: [f.chatId],
+        async canEditNative() {
+          edit.checks++;
+          await edit.beforeIssue();
+          return edit.allowed;
+        },
         async botAccessToken() {
           return crypto.randomUUID();
         },
@@ -405,5 +412,6 @@ export function runnerGateway(
     commit,
     identity,
     refreshScopes,
+    edit,
   };
 }

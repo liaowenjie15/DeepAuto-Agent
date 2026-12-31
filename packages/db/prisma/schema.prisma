@@ -105,6 +105,7 @@ enum LarkCodexCardStage {
 
 enum LarkToolOperationState {
   CLAIMED
+  RETURNED
   SUCCEEDED
   UNKNOWN
   REJECTED
@@ -251,6 +252,9 @@ model LarkOfficePolicy {
   tenantKey   String
   enabled     Boolean @default(false)
   nativeEnabled Boolean @default(false)
+  nativeVersion Int @default(1)
+  nativeRevision Int @default(0)
+  nativeGrants Json @default("[]")
   budget      Json?
   workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 
@@ -262,6 +266,9 @@ model LarkNativeRun {
   messageId    String @id
   message      LarkMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
   workflowSha  String?
+  version      Int @default(1)
+  revision     Int @default(0)
+  grants       Json @default("[]")
   grant        BigInt?
   privateOnly  Boolean @default(false)
   userRead     Boolean @default(false)
@@ -506,6 +513,9 @@ model LarkWriteConfirmation {
   createdAt       DateTime @default(now())
   officeCodeHash  String? @unique
   officePreviousCodeHash String? @unique
+  nativeOperationId String? @unique
+  nativeCardId String?
+  nativeOperation LarkToolOperation? @relation("NativeConfirmation", fields: [nativeOperationId], references: [id], onDelete: Cascade)
   officeOperationId String? @unique
   officeOutcome   LarkToolOperationState?
   officeOperation LarkToolOperation? @relation(fields: [officeOperationId], references: [id], onDelete: Cascade)
@@ -625,6 +635,17 @@ model LarkToolOperation {
   finishedAt   DateTime?
   invocation   Invocation @relation(fields: [invocationId], references: [id], onDelete: Cascade)
   officeConfirmation LarkWriteConfirmation?
+  nativeConfirmation LarkWriteConfirmation? @relation("NativeConfirmation")
+  nativeAttemptId String?
+  nativeAttempt JobAttempt? @relation(fields: [nativeAttemptId], references: [id], onDelete: Cascade)
+  nativeStep Int?
+  nativeResourceHash String?
+  nativeRisk String?
+  nativeItems String[] @default([])
+  nativeIssuedAt DateTime?
+  nativeElapsedMs Int?
+
+  @@unique([invocationId, nativeStep])
 
   @@index([invocationId, createdAt])
 }
@@ -855,6 +876,7 @@ model JobAttempt {
   finishedAt DateTime?
   job        Job           @relation(fields: [jobId], references: [id], onDelete: Cascade)
   execution  Execution?
+  nativeOperations LarkToolOperation[]
 
   @@unique([jobId, number])
   @@index([jobId, status])

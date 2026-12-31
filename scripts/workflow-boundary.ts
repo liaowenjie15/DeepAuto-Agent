@@ -12,6 +12,9 @@ export const nativeSend = '.github/scripts/feishu-native-send.mjs';
 const nativeSearch = '.github/scripts/feishu-native-search-acceptance.mjs';
 export const feishuTools = '.github/scripts/feishu-tools.mjs';
 const nativeWorkflow = '.github/workflows/deepauto-feishu-native.yml';
+const nativeV2Workflow = '.github/workflows/deepauto-feishu-native-v2.yml';
+const nativeWrite = '.github/scripts/feishu-native-write.mjs';
+const nativeRules = 'packages/contracts/src/native-write-rules.ts';
 
 const EXECUTION_WORKFLOW_PATH = '.github/workflows/deepauto-execute.yml';
 const CODE_TASK_SUPPLEMENT_PATH = '.github/scripts/code-task-supplement.mjs';
@@ -94,8 +97,12 @@ function hasPinnedExecutorImage(workflow: string): boolean {
   );
 }
 
-export function inspectNativeWorkflow(read: (path: string) => string) {
-  const workflow = read(nativeWorkflow);
+export function inspectNativeWorkflow(
+  read: (path: string) => string,
+  v2 = false,
+) {
+  const workflow = read(v2 ? nativeV2Workflow : nativeWorkflow);
+  const writes = read(nativeWrite);
   const runner = read(nativeRunner);
   const model = read(nativeModel);
   const cli = read(nativeCli);
@@ -110,6 +117,8 @@ export function inspectNativeWorkflow(read: (path: string) => string) {
     cli,
     sender,
     search,
+    writes,
+    read(nativeRules),
     runtime,
     tools,
   ].join('\n');
@@ -155,6 +164,8 @@ export function inspectNativeWorkflow(read: (path: string) => string) {
           nativeCli,
           nativeSend,
           nativeSearch,
+          nativeWrite,
+          nativeRules,
           "'.agents/skills/lark-*'",
         ].join(' '),
     ) ||
@@ -247,6 +258,37 @@ export function inspectNativeWorkflow(read: (path: string) => string) {
     !sender.includes("'patch'")
   )
     errors.push('native identity, sandbox or delivery');
+  if (v2) {
+    const prepare = writes.indexOf("await claim('write_prepare'");
+    const issue = writes.indexOf("await claim('write_issue'");
+    const execute = writes.search(/await execute\(\s*\{/);
+    const receipt = writes.indexOf("await claim('write_finished'");
+    const accepted = writes.indexOf("receipt.status !== 'accepted'");
+    const release = writes.indexOf('return { ok: true, text: result.text }');
+    if (
+      !/task\.nativeVersion === 2 && !search/.test(runner) ||
+      !runner.includes('bootstrap.nativeVersion !== 2') ||
+      !runner.includes('await write(args, occurrence)') ||
+      !cli.includes('await freezeInput(args)') ||
+      !cli.includes('constants.O_NOFOLLOW') ||
+      !cli.includes('localCommand(args)') ||
+      !writes.includes('writeRequest(args, occurrence)') ||
+      !writes.includes("claim('write_status'") ||
+      !writes.includes('officialRisk') ||
+      !writes.includes("auth.status !== 'issued'") ||
+      !runner.includes('!write.permitsRead(command)') ||
+      !writes.includes('resourceId: request.resourceId') ||
+      !(
+        prepare >= 0 &&
+        prepare < issue &&
+        issue < execute &&
+        execute < receipt &&
+        receipt < accepted &&
+        accepted < release
+      )
+    )
+      errors.push('native v2 scope, approval or write receipt');
+  }
   return errors;
 }
 
@@ -495,14 +537,16 @@ export function inspectWorkflowBoundary(root: string): string[] {
       if (pattern.test(source)) errors.push(`${agentPath}: ${message}`);
     }
   }
-  if (existsSync(join(root, nativeWorkflow))) {
+  for (const file of [nativeWorkflow, nativeV2Workflow]) {
+    if (!existsSync(join(root, file))) continue;
     try {
-      for (const error of inspectNativeWorkflow((path) =>
-        readFileSync(join(root, path), 'utf8'),
+      for (const error of inspectNativeWorkflow(
+        (path) => readFileSync(join(root, path), 'utf8'),
+        file === nativeV2Workflow,
       ))
-        errors.push(nativeWorkflow + ': ' + error);
+        errors.push(`${file}: ${error}`);
     } catch {
-      errors.push(nativeWorkflow + ': missing native runner');
+      errors.push(`${file}: missing native runner`);
     }
   }
   const officePath = join(root, CODEX_OFFICE_WORKFLOW_PATH);

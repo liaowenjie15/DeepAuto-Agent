@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
-  codexFeishuNativeCapabilityId,
   isFeishuQuestionCapability,
+  isNativeCapability,
 } from '@deepauto/contracts';
 import {
   type ExecutionBinding,
@@ -564,7 +564,7 @@ export async function recordExternalExecutionTerminalStatus(
     if (execution.codeBindingId)
       await settleCodeTask(transaction, execution.id);
     if (
-      execution.capabilityId === codexFeishuNativeCapabilityId &&
+      isNativeCapability(execution.capabilityId) &&
       !(await settleNativeDelivery(transaction, attempt.jobId, now))
     )
       throw new Error('NATIVE_CONTROL_LOST');

@@ -93,7 +93,17 @@ async function manage(
   const result = await officeManagement(db, owner, command);
   switch (result.kind) {
     case 'denied':
-      return '仅工作区管理员可以管理办公检索。';
+      return command.startsWith('native_') || command.endsWith('_native')
+        ? '仅工作区管理员可以管理飞书云端执行和写入范围。'
+        : '仅工作区管理员可以管理办公检索。';
+    case 'invalid_native_grants':
+      return '写入范围无效，请核对工作区成员、会话、资源摘要与允许的操作。原配置未更改。';
+    case 'native_unavailable':
+      return '当前未开启相应版本的云端执行，未更改写入范围。';
+    case 'native_policy':
+      return result.version === 2
+        ? `已使用新版云端执行。当前授权范围共 ${result.count} 项，未授权的写入会停止。此前任务不会获得新权限。`
+        : '已恢复只读版。已撤销在途任务尚未领取的写入权限。';
     case 'native':
       return result.enabled
         ? '已允许本工作区的飞书请求在 GitHub 托管的临时环境中执行。个人读取仍需本人只读授权。'

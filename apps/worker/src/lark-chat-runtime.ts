@@ -1,8 +1,8 @@
 import {
-  codexFeishuNativeCapabilityId,
   codexFeishuOfficeCapabilityId,
   codexFeishuPilotTextSchema,
   isFeishuQuestionCapability,
+  isNativeCapability,
   officeReadSource,
 } from '@deepauto/contracts';
 import {
@@ -510,7 +510,7 @@ export function startLarkChatRuntime(
         )
           return;
         const status = job.attempts[0]?.execution?.status;
-        const native = job.capabilityId === codexFeishuNativeCapabilityId;
+        const native = isNativeCapability(job.capabilityId);
         // 原生执行可在首次领取或终态时直接发出当前阶段。旧问答仍由 Worker 先发排队卡再更新。
         const queued =
           message.codexCardDelivery === 'PENDING' &&
@@ -529,11 +529,18 @@ export function startLarkChatRuntime(
         if (!claimedAt) return;
         let messageId: string | undefined;
         try {
+          const lastWrite = message.invocation.larkToolOperations[0];
+          const writeNotice =
+            lastWrite && job.status !== 'RUNNING'
+              ? lastWrite.state === 'UNKNOWN'
+                ? '有写入结果尚未核实，请先核对原目标，避免重复提交。'
+                : '已发出的操作不会自动撤销，请核对原目标。'
+              : '';
           const card = native
             ? {
                 ...codexCards[stage],
                 text:
-                  message.finalReply === 'UNKNOWN'
+                  (message.finalReply === 'UNKNOWN'
                     ? '回复送达状态未确认，请核对原会话。'
                     : {
                         QUEUED: '已接收，正在准备云端执行。',
@@ -542,7 +549,7 @@ export function startLarkChatRuntime(
                         CANCELLED: '本次任务已取消。',
                         TIMED_OUT: '等待云端执行结果超时。',
                         FAILED: '本次云端执行未能完成。',
-                      }[stage],
+                      }[stage]) + writeNotice,
               }
             : message.kind === 'CODEX_FEISHU_OFFICE' &&
                 (stage === 'COMPLETED' || stage === 'FAILED')

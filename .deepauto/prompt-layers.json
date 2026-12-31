@@ -2,19 +2,19 @@
   "schemaVersion": 1,
   "global": {
     "path": "AGENTS.md",
-    "version": "8"
+    "version": "9"
   },
   "layers": [
-    { "path": ".github/AGENTS.md", "version": "2", "scope": "workflow" },
-    { "path": "apps/gateway/AGENTS.md", "version": "3", "scope": "gateway" },
-    { "path": "apps/worker/AGENTS.md", "version": "2", "scope": "worker" },
-    { "path": "packages/db/AGENTS.md", "version": "2", "scope": "database" },
-    { "path": "packages/github/AGENTS.md", "version": "2", "scope": "github" },
+    { "path": ".github/AGENTS.md", "version": "3", "scope": "workflow" },
+    { "path": "apps/gateway/AGENTS.md", "version": "4", "scope": "gateway" },
+    { "path": "apps/worker/AGENTS.md", "version": "3", "scope": "worker" },
+    { "path": "packages/db/AGENTS.md", "version": "3", "scope": "database" },
+    { "path": "packages/github/AGENTS.md", "version": "3", "scope": "github" },
     {
       "path": "packages/runner-manager/AGENTS.md",
       "version": "1",
       "scope": "runner-manager"
     },
-    { "path": "packages/lark/AGENTS.md", "version": "2", "scope": "lark" }
+    { "path": "packages/lark/AGENTS.md", "version": "3", "scope": "lark" }
   ]
 }

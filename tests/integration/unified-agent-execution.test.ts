@@ -2053,7 +2053,8 @@ for (const row of executionMatrix) {
         row === qa ||
         row === agent ||
         row === office ||
-        row.id === 'codex.feishu-native.v1'
+        row.id === 'codex.feishu-native.v1' ||
+        row.id === 'codex.feishu-native.v2'
           ? [400, 401, 403, 404, 422, 503, 0]
           : [403, 0];
       for (const status of codes) {
@@ -2073,7 +2074,8 @@ for (const row of executionMatrix) {
           ((row === qa ||
             row === agent ||
             row === office ||
-            row.id === 'codex.feishu-native.v1') &&
+            row.id === 'codex.feishu-native.v1' ||
+            row.id === 'codex.feishu-native.v2') &&
             [400, 401, 403, 404, 422].includes(status));
         expect(attempt.status).toBe(failed ? 'failed' : 'dispatched');
         const job = await f.stored(jobId);

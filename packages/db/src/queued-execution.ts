@@ -106,7 +106,9 @@ const queuedExecutionSelect = {
           chatId: true,
           chatType: true,
           contextSource: true,
-          nativeRun: { select: { workflowSha: true, deadlineAt: true } },
+          nativeRun: {
+            select: { version: true, workflowSha: true, deadlineAt: true },
+          },
         },
       },
     },

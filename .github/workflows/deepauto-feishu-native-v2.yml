@@ -1,0 +1,49 @@
+name: DeepAuto Feishu Native v2
+run-name: DeepAuto Feishu Native v2 ${{ inputs.execution_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      execution_id:
+        description: Authorized native Feishu execution
+        required: true
+        type: string
+      bootstrap_capability:
+        description: One-time execution bootstrap capability
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: deepauto-codex-feishu-native-v2-${{ inputs.execution_id }}
+  cancel-in-progress: false
+
+jobs:
+  feishu-native-v2:
+    if: ${{ github.repository == 'liaowenjie15/DeepAuto-Agent' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.sha == github.workflow_sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      id-token: write
+    steps:
+      - name: Load the runner and Feishu Skills from the workflow commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+          git init -q
+          git -c core.hooksPath=/dev/null fetch --no-tags --depth=1 https://github.com/liaowenjie15/DeepAuto-Agent.git "$GITHUB_WORKFLOW_SHA" >/dev/null 2>&1
+          [[ "$(git rev-parse FETCH_HEAD)" == "$GITHUB_WORKFLOW_SHA" ]]
+          git -c core.hooksPath=/dev/null checkout -q "$GITHUB_WORKFLOW_SHA" -- .github/scripts/feishu-native-runner.mjs .github/scripts/feishu-codex-runtime.mjs .github/scripts/feishu-tools.mjs .github/scripts/feishu-native-model.mjs .github/scripts/feishu-native-cli.mjs .github/scripts/feishu-native-send.mjs .github/scripts/feishu-native-search-acceptance.mjs .github/scripts/feishu-native-write.mjs packages/contracts/src/native-write-rules.ts '.agents/skills/lark-*'
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.2
+      - name: Run Codex through the DeepAuto Gateway
+        shell: bash
+        env:
+          DEEPAUTO_CODEX_FEISHU_GATEWAY_URL: ${{ vars.DEEPAUTO_CODEX_FEISHU_GATEWAY_URL }}
+          EXECUTION_ID: ${{ inputs.execution_id }}
+        run: bun --no-env-file .github/scripts/feishu-native-runner.mjs v2

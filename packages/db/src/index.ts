@@ -48,6 +48,7 @@ export {
   prepareNativeAction,
   rejectNativeIdentity,
 } from './lark-native';
+export { acceptNativeWriteClick, nativeWrite } from './lark-native-write';
 export * from './lark-notification';
 export * from './lark-oauth';
 export * from './lark-office-context';

@@ -1,11 +1,12 @@
 import {
   type CodexFeishuNativeCallback,
-  codexFeishuNativeCapabilityId,
   codexFeishuRunAttempt,
   codexSmokeRepositoryId,
   isOfficeReadGrant,
   type NativeClaim,
   type NativeReadReceipt,
+  nativeCapability,
+  nativeCapabilityIds,
 } from '@deepauto/contracts';
 import {
   type ExecutionRunIdentity,
@@ -57,7 +58,7 @@ export async function rejectNativeIdentity(
   });
 }
 
-async function lockNativeRun(
+export async function lockNativeRun(
   tx: Prisma.TransactionClient,
   run: ExecutionRunIdentity,
   executionId: string,
@@ -68,6 +69,7 @@ async function lockNativeRun(
   if (!scope?.native || run.externalRunAttempt !== codexFeishuRunAttempt)
     return null;
   const { workspaceId, appId, tenantKey } = scope;
+  const capability = nativeCapability(scope.native.version);
   // 飞书控制命令先锁成员再锁 Job。领取按相同次序，防止与并发取消互相等待。
   const [owner] = await tx.$queryRaw<{ id: string; larkOpenId: string }[]>`
       SELECT a.id, a."larkOpenId"
@@ -77,7 +79,7 @@ async function lockNativeRun(
       JOIN "JobAttempt" t ON t."jobId"=j.id
       WHERE a."workspaceId"=${workspaceId} AND a.active AND a."larkOpenId" IS NOT NULL
         AND r.enabled AND r."providerRepositoryId"=${codexSmokeRepositoryId}
-        AND t.id=${attemptId} AND j."capabilityId"=${codexFeishuNativeCapabilityId}
+        AND t.id=${attemptId} AND j."capabilityId"=${capability}
       FOR SHARE OF a,r`;
   if (!owner) return null;
   const [lock] = await tx.$queryRaw<{ id: string }[]>`
@@ -85,7 +87,7 @@ async function lockNativeRun(
       JOIN "Execution" e ON e."attemptId"=a.id
       WHERE e.id=${executionId} AND a.id=${attemptId} AND j."status"='RUNNING'
         AND e."externalRunId"=${run.externalRunId} AND e."externalRunAttempt"=${run.externalRunAttempt}
-        AND e."capabilityId"=${codexFeishuNativeCapabilityId}
+        AND e."capabilityId"=${capability}
         AND j."currentAttemptNumber"=a.number
       FOR UPDATE OF j`;
   if (!lock) return null;
@@ -123,6 +125,7 @@ async function lockNativeRun(
               conversationKey: true,
               invocation: {
                 select: {
+                  id: true,
                   actorId: true,
                   sourceEventId: true,
                   conversationKey: true,
@@ -135,6 +138,7 @@ async function lockNativeRun(
                       messageId: true,
                       officeReplyTo: true,
                       codexEffort: true,
+                      codexCardStage: true,
                       codexCardDelivery: true,
                       codexCardMessageId: true,
                       finalReply: true,
@@ -187,10 +191,50 @@ async function lockNativeRun(
     expectedOpenId,
     thread,
     jobId: lock.id,
+    invocationId: job.invocation.id,
+    conversationKey: job.conversationKey,
     message,
     state,
     stopping: Boolean(execution.cancellationRequest),
   };
+}
+
+export type NativeRunBinding = NonNullable<
+  Awaited<ReturnType<typeof lockNativeRun>>
+>;
+
+export async function nativeUserGrant(
+  tx: Prisma.TransactionClient,
+  bound: NativeRunBinding,
+  user = false,
+  refreshing = false,
+) {
+  const { workspaceId, actorId, tenantKey, appId, expectedOpenId, now, state } =
+    bound;
+  const key = { workspaceId, actorId, tenantKey, appId };
+  let grant: bigint | undefined;
+  if (user || state.userRead) {
+    if (state.grant && (await officeEnabled(tx, key))) {
+      const [connection] = await tx.$queryRaw<
+        { scopes: string[]; refreshUncertainAt: Date | null }[]
+      >`
+          SELECT scopes, "refreshUncertainAt" FROM "LarkUserConnection" WHERE "workspaceId"=${workspaceId} AND "actorId"=${actorId}
+            AND "appId"=${appId} AND "tenantKey"=${tenantKey} AND "openId"=${expectedOpenId}
+            AND "grantSequence"=${state.grant} AND "officeRead" AND "nativeReadVerified"
+            AND "refreshExpiresAt" > ${now}
+          FOR SHARE`;
+      if (
+        connection &&
+        isOfficeReadGrant(connection.scopes) &&
+        // 只有首次领取可在事务外等待同一授权的刷新。真正发放和交付时必须重新核对已提交结果。
+        (!connection.refreshUncertainAt ||
+          (refreshing && larkRefreshInProgress(connection.refreshUncertainAt)))
+      )
+        grant = state.grant;
+    }
+  }
+
+  return grant;
 }
 
 export async function nativeControl(
@@ -256,30 +300,9 @@ export async function prepareNativeAction(
     const user = action === 'user' || action === 'check_user';
     const privateOnly = state.privateOnly || user;
     const key = { workspaceId, actorId, tenantKey, appId };
-    let grant: bigint | undefined;
-    if (user || state.userRead) {
-      if (state.grant && (await officeEnabled(tx, key))) {
-        const [connection] = await tx.$queryRaw<
-          { scopes: string[]; refreshUncertainAt: Date | null }[]
-        >`
-          SELECT scopes, "refreshUncertainAt" FROM "LarkUserConnection" WHERE "workspaceId"=${workspaceId} AND "actorId"=${actorId}
-            AND "appId"=${appId} AND "tenantKey"=${tenantKey} AND "openId"=${expectedOpenId}
-            AND "grantSequence"=${state.grant} AND "officeRead" AND "nativeReadVerified"
-            AND "refreshExpiresAt" > ${now}
-          FOR SHARE`;
-        if (
-          connection &&
-          isOfficeReadGrant(connection.scopes) &&
-          // 只有首次领取可在事务外等待同一授权的刷新。真正发放和交付时必须重新核对已提交结果。
-          (!connection.refreshUncertainAt ||
-            (action === 'user' &&
-              larkRefreshInProgress(connection.refreshUncertainAt)))
-        )
-          grant = state.grant;
-      }
-      if (!grant && state.userRead)
-        throw new Error('NATIVE_AUTHORIZATION_CHANGED');
-    }
+    const grant = await nativeUserGrant(tx, bound, user, action === 'user');
+    if (!grant && state.userRead)
+      throw new Error('NATIVE_AUTHORIZATION_CHANGED');
     // 用请求字节保守预留输入上界，输出限制直接发给模型。拒绝时不退还未知耗用。
     const bytes = operation.action === 'model' ? operation.bytes : 0;
     const output =
@@ -294,7 +317,24 @@ export async function prepareNativeAction(
           output < 1))
     )
       throw new Error('NATIVE_BUDGET_EXHAUSTED');
+    let writeOutcome: 'UNKNOWN' | 'REJECTED' | 'RETURNED' | undefined;
     if (action === 'delivery') {
+      if (state.version === 2) {
+        // 不把答复送达当作写入成功。只向独立交付进程说明步骤状态，正文仍由 Agent 生成。
+        const writes = await tx.larkToolOperation.findMany({
+          where: {
+            invocationId: bound.invocationId,
+            nativeStep: { not: null },
+          },
+          select: { state: true },
+        });
+        const states = new Set(writes.map((row) => row.state));
+        if (states.has('CLAIMED') || states.has('SUCCEEDED'))
+          throw new Error('NATIVE_WRITE_UNSETTLED');
+        if (states.has('UNKNOWN')) writeOutcome = 'UNKNOWN';
+        else if (states.has('REJECTED')) writeOutcome = 'REJECTED';
+        else if (states.has('RETURNED')) writeOutcome = 'RETURNED';
+      }
       if (
         message.codexCardDelivery === 'PENDING' ||
         message.codexCardDelivery === 'CLAIMED'
@@ -380,6 +420,7 @@ export async function prepareNativeAction(
     return {
       ...key,
       auditId: audit.id,
+      writeOutcome,
       expectedOpenId,
       grant,
       privateOnly,
@@ -410,7 +451,7 @@ export async function settleNativeDelivery(
   const message = await tx.larkMessage.findFirst({
     where: {
       invocation: {
-        job: { id: jobId, capabilityId: codexFeishuNativeCapabilityId },
+        job: { id: jobId, capabilityId: { in: [...nativeCapabilityIds] } },
       },
       // 派发前若准入记录缺失，仍要关闭待发送消息。回调和运行中的任务必须有原准入。
       OR: [
@@ -431,6 +472,9 @@ export async function settleNativeDelivery(
     },
     select: {
       id: true,
+      invocationId: true,
+      invocation: { select: { actorId: true, workspaceId: true } },
+      nativeRun: { select: { version: true } },
       finalReply: true,
       codexCardDelivery: true,
       codexCardMessageId: true,
@@ -468,5 +512,46 @@ export async function settleNativeDelivery(
           : { codexCardDelivery: 'UNKNOWN' })),
     },
   });
-  return updated.count === 1;
+  if (updated.count !== 1) return false;
+  if (message.nativeRun?.version === 2) {
+    // 在终态事务中清点失联步骤。已领权后没有可靠回执，即便取消成功也不能声称未写入。
+    const pending = await tx.larkToolOperation.findMany({
+      where: {
+        invocationId: message.invocationId,
+        nativeStep: { not: null },
+        state: 'CLAIMED',
+      },
+      select: {
+        id: true,
+        nativeStep: true,
+        nativeIssuedAt: true,
+        nativeAttemptId: true,
+      },
+    });
+    for (const operation of pending) {
+      const outcome = operation.nativeIssuedAt ? 'UNKNOWN' : 'REJECTED';
+      await tx.larkToolOperation.update({
+        where: { id: operation.id },
+        data: { state: outcome, finishedAt: now },
+      });
+      await tx.larkWriteConfirmation.updateMany({
+        where: {
+          nativeOperationId: operation.id,
+          consumedAt: null,
+          invalidatedAt: null,
+        },
+        data: { invalidatedAt: now },
+      });
+      await tx.auditEvent.create({
+        data: {
+          ...message.invocation,
+          jobId,
+          attemptId: operation.nativeAttemptId,
+          action: 'lark.native.write_closed',
+          metadata: { step: operation.nativeStep, outcome },
+        },
+      });
+    }
+  }
+  return true;
 }

@@ -1,5 +1,13 @@
-import { acceptMergeClick, type PrismaClient } from '@deepauto/db';
-import { type CardToast, parseMergeCardAction } from '@deepauto/lark';
+import {
+  acceptMergeClick,
+  acceptNativeWriteClick,
+  type PrismaClient,
+} from '@deepauto/db';
+import {
+  type CardToast,
+  parseMergeCardAction,
+  parseNativeWriteCardAction,
+} from '@deepauto/lark';
 import type { LarkIngressConfiguration } from './lark-ingress';
 
 const response: Record<
@@ -23,7 +31,8 @@ export async function handleLarkCardAction(
   event: unknown,
   canAccept: () => boolean,
 ): Promise<CardToast> {
-  const action = parseMergeCardAction(event, config);
+  const native = parseNativeWriteCardAction(event, config);
+  const action = native ?? parseMergeCardAction(event, config);
   if (!action || !config.attachmentCipher || !canAccept())
     return response.denied;
   const deadline = Date.now() + 2300;
@@ -36,17 +45,42 @@ export async function handleLarkCardAction(
   };
   try {
     return await Promise.race([
-      acceptMergeClick(db, config, {
-        ...action,
-        cipher: config.attachmentCipher,
-        canAccept: () => canAccept() && Date.now() < deadline,
-      }).then((state) => response[state]),
+      native
+        ? acceptNativeWriteClick(db, config, {
+            ...native,
+            cipher: config.attachmentCipher,
+            canAccept: () => canAccept() && Date.now() < deadline,
+          }).then((state): CardToast => {
+            if (state === 'approved')
+              return {
+                toast: {
+                  type: 'info',
+                  content: '已确认，执行前将再次核对权限。',
+                },
+              };
+            if (state === 'declined')
+              return {
+                toast: { type: 'info', content: '已拒绝，未执行这一步。' },
+              };
+            if (state === 'duplicate') return response.duplicate;
+            return {
+              toast: {
+                type: 'warning',
+                content: '无法确认当前操作，请核对账号、原卡和有效期。',
+              },
+            };
+          })
+        : acceptMergeClick(db, config, {
+            ...action,
+            cipher: config.attachmentCipher,
+            canAccept: () => canAccept() && Date.now() < deadline,
+          }).then((state) => response[state]),
       new Promise<CardToast>((resolve) => {
         timer = setTimeout(() => resolve(uncertain), 2400);
       }),
     ]);
   } catch {
-    console.warn('Lark merge admission unavailable');
+    console.warn('Lark card admission unavailable');
     return uncertain;
   } finally {
     clearTimeout(timer);

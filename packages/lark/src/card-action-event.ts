@@ -14,7 +14,7 @@ const callback = z.object({
   action: z.object({
     tag: z.literal('button'),
     value: z.strictObject({
-      action: z.literal('squash_merge'),
+      action: z.enum(['squash_merge', 'native_write']),
       ticket: z.string().min(40).max(2048),
     }),
   }),
@@ -24,11 +24,16 @@ export type CardToast = {
   toast: { type: 'info' | 'warning' | 'error' | 'success'; content: string };
 };
 
-export function parseMergeCardAction(event: unknown, scope: LarkEventScope) {
+function parseCardAction(
+  event: unknown,
+  scope: LarkEventScope,
+  kind: 'native_write' | 'squash_merge',
+) {
   const parsed = callback.safeParse(event);
   if (!parsed.success) return null;
   const data = parsed.data;
   if (
+    data.action.value.action !== kind ||
     data.app_id !== scope.appId ||
     data.tenant_key !== scope.tenantKey ||
     (data.operator.tenant_key !== undefined &&
@@ -61,10 +66,22 @@ export function parseMergeCardAction(event: unknown, scope: LarkEventScope) {
       providerActorId: data.operator.open_id,
       actorId: data.operator.open_id,
       conversationKey: `feishu:${scope.appId}:${scope.tenantKey}:${chatId}:${messageId}`,
-      instruction: 'Human squash merge and conditional source branch cleanup',
+      instruction:
+        kind === 'native_write'
+          ? 'Human decision on a native write'
+          : 'Human squash merge and conditional source branch cleanup',
       sourceEventId,
       idempotencyKey: 'feishu:' + sourceEventId,
       receivedAt: new Date(Number(data.create_time)).toISOString(),
     }),
   };
+}
+export function parseMergeCardAction(event: unknown, scope: LarkEventScope) {
+  return parseCardAction(event, scope, 'squash_merge');
+}
+export function parseNativeWriteCardAction(
+  event: unknown,
+  scope: LarkEventScope,
+) {
+  return parseCardAction(event, scope, 'native_write');
 }

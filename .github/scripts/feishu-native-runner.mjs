@@ -15,13 +15,26 @@ import {
   gatewayOrigin,
   readDispatch,
 } from './feishu-codex-runtime.mjs';
-import { isReadCommand, readRequest } from './feishu-native-cli.mjs';
+import {
+  isReadCommand,
+  localCommand,
+  readRequest,
+} from './feishu-native-cli.mjs';
 import { nativeSearchAcceptance } from './feishu-native-search-acceptance.mjs';
 import { sendNativeReply } from './feishu-native-send.mjs';
+import { nativeWriter } from './feishu-native-write.mjs';
 import { assembleSkills, installLark, runQuiet } from './feishu-tools.mjs';
 
-const audience = 'deepauto-codex-feishu-native-v1';
-const post = createGatewayPost(audience);
+const profiles = {
+  v1: {
+    audience: 'deepauto-codex-feishu-native-v1',
+    version: 'codex-feishu-native-result.v1',
+  },
+  v2: {
+    audience: 'deepauto-codex-feishu-native-v2',
+    version: 'codex-feishu-native-result.v2',
+  },
+};
 const larkVersion = '1.0.98';
 const skillCount = 27;
 const image =
@@ -186,7 +199,7 @@ async function isolated(
   }
 }
 
-// 关闭时先阻止新启动，再等待模型和所有独立读取都完成清理。未确认不能提交取消证明。
+// 关闭时先阻止新启动，再等待模型和所有独立命令都完成清理。未确认不能提交取消证明。
 export function nativeContainers(state, env) {
   const controller = new AbortController();
   const active = new Set();
@@ -231,6 +244,10 @@ export async function serveNativeBridge(
   read,
   search,
 ) {
+  const write =
+    task.nativeVersion === 2 && !search
+      ? nativeWriter(task, claim, read, executable)
+      : null;
   let active = false;
   const unavailable = () =>
     Response.json(
@@ -242,7 +259,7 @@ export async function serveNativeBridge(
     );
   const bridge = Bun.serve({
     unix: socket,
-    idleTimeout: 130,
+    idleTimeout: 200,
     maxRequestBodySize: 1024 * 1024,
     async fetch(req) {
       const path = new URL(req.url).pathname;
@@ -255,8 +272,31 @@ export async function serveNativeBridge(
       try {
         if (path === '/responses') return await respond(await req.json());
         if (path !== '/read') return unavailable();
-        const command = readRequest(await req.json(), task);
-        if (!command) return unavailable();
+        const body = await req.json();
+        const args = Array.isArray(body) ? body : body?.args;
+        if (
+          !Array.isArray(args) ||
+          args.some((a) => typeof a !== 'string') ||
+          localCommand(args)
+        )
+          return unavailable();
+        const command = readRequest(args, task);
+        if (!command && write) {
+          const occurrence = Array.isArray(body) ? 1 : body.occurrence;
+          if (
+            !Number.isSafeInteger(occurrence) ||
+            occurrence < 1 ||
+            occurrence > 300
+          )
+            return unavailable();
+          return Response.json(await write(args, occurrence));
+        }
+        if (
+          !command ||
+          !Array.isArray(body) ||
+          (write && !write.permitsRead(command))
+        )
+          return unavailable();
         if (!(await isReadCommand(executable, command.command)))
           return Response.json({
             ok: false,
@@ -407,6 +447,10 @@ export async function runNativeTask(
 }
 
 async function main() {
+  const version = process.argv[2] ?? 'v1';
+  if (!Object.hasOwn(profiles, version)) throw new Error();
+  const { audience, version: callbackVersion } = profiles[version];
+  const post = createGatewayPost(audience);
   const started = Date.now();
   const gateway = gatewayOrigin();
   const { executionId, capability } = await readDispatch();
@@ -415,6 +459,9 @@ async function main() {
   });
   const { attemptId } = bootstrap;
   if (
+    (version === 'v2'
+      ? bootstrap.nativeVersion !== 2
+      : bootstrap.nativeVersion !== undefined) ||
     bootstrap.executionId !== executionId ||
     !/^[A-Za-z0-9_-]{1,128}$/.test(attemptId ?? '')
   )
@@ -430,13 +477,16 @@ async function main() {
         ...receipt,
       },
       false,
-      action === 'control' ? AbortSignal.timeout(10000) : signal,
+      action === 'control' || action === 'write_finished'
+        ? AbortSignal.timeout(10000)
+        : signal,
     );
   let state;
   let result;
   let containers;
   try {
     const task = await claim('context');
+    task.nativeVersion = version === 'v2' ? 2 : 1;
     task.deadline = Math.min(task.deadline, started + 88 * 60_000);
     if (!Number.isSafeInteger(task.deadline) || !task.instruction)
       throw new Error();
@@ -466,9 +516,9 @@ async function main() {
           await containers.run(
             [
               ...mount(join(bin, 'lark-official'), '/opt/lark-cli'),
-              ...mount(join(bin, 'feishu-native-cli.mjs'), '/opt/read.mjs'),
+              ...mount(join(bin, 'feishu-native-cli.mjs'), '/opt/command.mjs'),
             ],
-            ['/opt/read.mjs', '--isolated-read'],
+            ['/opt/command.mjs', '--isolated-command'],
             { request, auth },
             Math.min(45000, task.deadline - Date.now()),
           ),
@@ -502,7 +552,7 @@ async function main() {
       bridge.stop(true);
     }
   } catch {
-    // 启动前也可能收到取消，此时还没有创建任何模型或读取容器。
+    // 启动前也可能收到取消，此时还没有创建任何模型或业务容器。
     result ??=
       !containers && (await checkControl(claim)) === 'stop'
         ? { status: 'CANCELLED', stopped: true }
@@ -511,7 +561,7 @@ async function main() {
     if (state) await rm(state, { recursive: true, force: true });
   }
   const callback = await post(gateway, executionId, 'callback', {
-    version: 'codex-feishu-native-result.v1',
+    version: callbackVersion,
     attemptId,
     result,
   });

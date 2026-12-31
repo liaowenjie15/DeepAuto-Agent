@@ -36,18 +36,35 @@ export async function sendNativeReply(executable, executionId, claim, text) {
   let card = 'UNAVAILABLE';
   if (cardId) {
     card = 'UNKNOWN';
+    const uncertain = claim.writeOutcome === 'UNKNOWN';
+    const stopped = claim.writeOutcome === 'REJECTED';
+    const notice = uncertain
+      ? '有写入结果尚未核实，请先核对原目标，避免重复提交。'
+      : stopped
+        ? '最后一步未执行，此前已完成的操作保留。'
+        : '';
     const content = JSON.stringify({
       config: { wide_screen_mode: true, update_multi: true },
       header: {
-        template: 'green',
-        title: { tag: 'plain_text', content: '已完成' },
+        template: notice ? 'orange' : 'green',
+        title: {
+          tag: 'plain_text',
+          content: uncertain
+            ? '写入结果待核对'
+            : stopped
+              ? '已停止后续写入'
+              : claim.writeOutcome
+                ? '已回复'
+                : '已完成',
+        },
       },
       elements: [
         {
           tag: 'div',
           text: {
             tag: 'plain_text',
-            content: direct ? '已私聊回复发起人。' : '已回复本次请求。',
+            content:
+              (direct ? '已私聊回复发起人。' : '已回复本次请求。') + notice,
           },
         },
       ],
