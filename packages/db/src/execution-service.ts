@@ -5,8 +5,6 @@ import {
   type CodexSmokeCallback,
   codexFeishuAgentCallbackSchema,
   codexFeishuCallbackSchema,
-  codexFeishuNativeCallbackSchema,
-  codexFeishuNativeCapabilityId,
   codexFeishuOfficeCapabilityId,
   codexFeishuQuestionIds,
   codexFeishuRunAttempt,
@@ -23,6 +21,9 @@ import {
   executionResultSchema,
   isFeishuCodexCapability,
   isFeishuQuestionCapability,
+  isNativeCapability,
+  nativeCallbackSchema,
+  nativeCapabilityIds,
 } from '@deepauto/contracts';
 import {
   type ExecutionBinding,
@@ -646,7 +647,9 @@ export async function acceptNativeCallback(
 ): Promise<ExecutionCallbackResult> {
   if (!run.feishu?.native || run.externalRunAttempt !== codexFeishuRunAttempt)
     return { accepted: false };
-  const { attemptId, result } = codexFeishuNativeCallbackSchema.parse(payload);
+  const { attemptId, result } = nativeCallbackSchema(
+    run.feishu.native.version,
+  ).parse(payload);
   const status = result.status === 'UNKNOWN' ? 'FAILED' : result.status;
   return acceptWorkflowCallback(
     prisma,
@@ -981,7 +984,7 @@ async function acceptExecutionCallbackWithOptions(
         execution.capabilityId === 'repository.change-pr.v1') &&
       attempt.number <= maximumAutomaticRetries;
     let cancellationRequested = false;
-    const native = execution.capabilityId === codexFeishuNativeCapabilityId;
+    const native = isNativeCapability(execution.capabilityId);
     const codexQuestion = isFeishuQuestionCapability(execution.capabilityId);
     if (
       options.rejectCancellation ||
@@ -1383,7 +1386,7 @@ const questionScope: Prisma.ExecutionWhereInput = {
     in: [
       codexSmokeCapabilityId,
       ...codexFeishuQuestionIds,
-      codexFeishuNativeCapabilityId,
+      ...nativeCapabilityIds,
       codexFeishuOfficeCapabilityId,
     ],
   },

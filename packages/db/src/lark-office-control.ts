@@ -1,6 +1,6 @@
 import {
-  codexFeishuNativeCapabilityId,
   codexSmokeRepositoryId,
+  nativeCapabilityIds,
   officeReadSource,
   officeStageText,
 } from '@deepauto/contracts';
@@ -73,9 +73,11 @@ function nativeTargets(m: Control) {
     nativeRun: { isNot: null },
     invocation: {
       ...scope.invocation,
+      // 旧工具任务不能冒用原生控制。原生写入仍由原消息的同一 Job 取消。
+      larkToolOperations: { none: { nativeStep: null } },
       repositoryId: codexSmokeRepositoryId,
       job: {
-        capabilityId: codexFeishuNativeCapabilityId,
+        capabilityId: { in: [...nativeCapabilityIds] },
         conversationKey: m.invocation.conversationKey,
       },
     },

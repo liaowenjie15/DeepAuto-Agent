@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import {
-  codexFeishuNativeCapabilityId,
   codexFeishuPilotTextSchema,
   isFeishuQuestionCapability,
+  isNativeCapability,
 } from './codex-feishu';
 import { codexSmokeFailureStageSchema } from './codex-smoke';
 import { isSafeExecutionSummary } from './execution-summary-safety';
@@ -123,7 +123,7 @@ export const codexFeishuOfficeCallbackSchema = z.strictObject({
 
 export function isFeishuCodexCapability(capabilityId: string | null) {
   return (
-    capabilityId === codexFeishuNativeCapabilityId ||
+    isNativeCapability(capabilityId) ||
     isFeishuQuestionCapability(capabilityId) ||
     capabilityId === codexFeishuOfficeCapabilityId
   );

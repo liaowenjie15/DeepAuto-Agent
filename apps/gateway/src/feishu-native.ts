@@ -1,8 +1,11 @@
 import {
-  codexFeishuNativeCallbackSchema,
   codexFeishuNativeClaimSchema,
   codexFeishuNativeControlSchema,
   codexFeishuNativeReadSchema,
+  nativeCallbackSchema,
+  nativeWriteIssueSchema,
+  nativeWriteRequestSchema,
+  nativeWriteResource,
   officeSafeText,
 } from '@deepauto/contracts';
 import {
@@ -12,6 +15,7 @@ import {
   getLarkUserAccessToken,
   NativeCardPending,
   nativeControl,
+  nativeWrite,
   prepareNativeAction,
   rejectNativeIdentity,
 } from '@deepauto/db';
@@ -119,7 +123,7 @@ function safeNativeFrame(item: z.infer<typeof frame>) {
             '"process":',
           )
         : item.arguments.replace(
-            /--(page|base|file|folder|spreadsheet|node|parent)-token=/g,
+            /--(page|base|file|folder|spreadsheet|node|parent|share)-token=/g,
             '--$1-cursor=',
           );
     return officeSafeText(item.call_id) && officeSafeText(args);
@@ -141,8 +145,59 @@ async function claim(
 ) {
   const feishu = config.codexFeishu;
   const oauth = config.larkOAuth;
+  if (!feishu?.native || !oauth) return denied(400);
+  if (run.feishu?.native?.version === 2) {
+    const issue = nativeWriteIssueSchema.safeParse(body);
+    const { resourceId, ...digest } = issue.success
+      ? issue.data
+      : { resourceId: undefined };
+    const write = nativeWriteRequestSchema.safeParse(
+      issue.success ? digest : body,
+    );
+    if (write.success) {
+      const op = write.data;
+      const apply = (request: typeof op) =>
+        nativeWrite(config.prisma, run, executionId, request, oauth.cipher);
+      // 出站前的最后一次权限检查必须在网络取证之后。等待、预览、重复提交都不能拿到写入凭据。
+      if (op.action === 'write_issue') {
+        if (!resourceId) return denied(400);
+        const target = nativeWriteResource(op.command, resourceId);
+        if (target.resourceHash !== op.resourceHash) return denied();
+        const current = await apply({ ...op, action: 'write_status' });
+        if (current.status !== 'ready') return json(current);
+        const accessToken = await feishu.native.botAccessToken();
+        signal.throwIfAborted();
+        if (
+          target.permission &&
+          !(await feishu.native.canEditNative(
+            target.permission,
+            resourceId,
+            accessToken,
+          ))
+        )
+          return denied();
+        signal.throwIfAborted();
+        const issued = await apply(op);
+        return issued.status === 'issued'
+          ? json({ ...issued, accessToken })
+          : json(issued);
+      }
+      const result = await apply(op);
+      if (result.status === 'confirm') {
+        const accessToken = await feishu.native.botAccessToken();
+        const current = await apply({
+          ...op,
+          action: 'write_status',
+          operationId: result.operationId,
+        });
+        if (current.status !== 'waiting' || signal.aborted) return denied();
+        return json({ ...result, appId: run.feishu.appId, accessToken });
+      }
+      return json(result);
+    }
+  }
   const parsed = claimRequest.safeParse(body);
-  if (!parsed.success || !feishu?.native || !oauth) return denied(400);
+  if (!parsed.success) return denied(400);
   if (parsed.data.action === 'control') {
     const status = await nativeControl(
       config.prisma,
@@ -234,6 +289,7 @@ async function claim(
     appId: current.appId,
     accessToken,
     cardId: current.cardId,
+    writeOutcome: current.writeOutcome,
     target:
       current.privateOnly && current.chatType === 'GROUP'
         ? { userId: current.expectedOpenId }
@@ -334,12 +390,19 @@ export function mountNativeRoutes(
         try {
           const body = await read(
             request,
-            operation === 'claim' ? 1024 : maximumCodexRequestBytes,
+            operation === 'claim'
+              ? run.feishu.native.version === 2
+                ? 16 * 1024
+                : 1024
+              : maximumCodexRequestBytes,
           );
           // 读体期间 OIDC 可能过期。凭据和上游访问均须从本次请求的有效身份重新派生。
           const current = await verify(authorization);
           if (
             !current?.feishu?.native ||
+            current.feishu.native.version !== run.feishu.native.version ||
+            current.feishu.native.workflowSha !==
+              run.feishu.native.workflowSha ||
             current.externalRunId !== run.externalRunId
           )
             return denied(401);
@@ -369,7 +432,10 @@ export async function nativeCallback(
   id: string,
   payload: unknown,
 ) {
-  const body = codexFeishuNativeCallbackSchema.safeParse(payload);
+  if (!run.feishu?.native) return denied(401);
+  const body = nativeCallbackSchema(run.feishu.native.version).safeParse(
+    payload,
+  );
   if (!body.success) return denied(400);
   try {
     const settled = await acceptNativeCallback(

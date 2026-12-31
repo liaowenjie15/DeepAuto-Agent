@@ -1,11 +1,11 @@
 import {
   codexFeishuAgentCapabilityId,
   codexFeishuCapabilityId,
-  codexFeishuNativeCapabilityId,
   codexFeishuOfficeCapabilityId,
   codexSmokeCapabilityId,
   codexSmokeRepositoryId,
   createAdmittedSnapshot,
+  nativeCapability,
 } from '@deepauto/contracts';
 import type { Prisma } from './generated/prisma/client';
 
@@ -18,14 +18,13 @@ const agentPolicy = {
   capabilityPolicy: { equals: agentSnapshot.policy },
 };
 
-const nativeSnapshot = createAdmittedSnapshot(
-  codexFeishuNativeCapabilityId,
-  'feishu',
-);
-const nativePolicy = {
-  capabilityPolicyHash: nativeSnapshot.policyHash,
-  capabilityPolicy: { equals: nativeSnapshot.policy },
-};
+function nativePolicy(version: number) {
+  const snapshot = createAdmittedSnapshot(nativeCapability(version), 'feishu');
+  return {
+    capabilityPolicyHash: snapshot.policyHash,
+    capabilityPolicy: { equals: snapshot.policy },
+  };
+}
 
 export type ExecutionRunIdentity = {
   externalRunId: bigint;
@@ -50,7 +49,11 @@ export type FeishuExecutionScope = {
   | {
       agent?: never;
       office?: never;
-      native: { workflowSha: string; allowedGroupChatIds: readonly string[] };
+      native: {
+        version: 1 | 2;
+        workflowSha: string;
+        allowedGroupChatIds: readonly string[];
+      };
     }
 );
 
@@ -301,12 +304,12 @@ function workflowScope(
       },
     };
     const policy = native
-      ? nativePolicy
+      ? nativePolicy(native.version)
       : scope.feishu.agent
         ? agentPolicy
         : {};
     const capabilityId = native
-      ? codexFeishuNativeCapabilityId
+      ? nativeCapability(native.version)
       : office
         ? codexFeishuOfficeCapabilityId
         : scope.feishu.agent
@@ -338,6 +341,7 @@ function workflowScope(
                 ...(native && {
                   nativeRun: {
                     is: {
+                      version: native.version,
                       workflowSha:
                         phase === 'bound' ? native.workflowSha : null,
                     },

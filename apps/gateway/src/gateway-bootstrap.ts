@@ -638,6 +638,7 @@ export function parseGatewayConfiguration(
       .map((value) => value.trim())
       .filter(Boolean);
     const codexFeishu = parseCodexFeishuConfiguration(parsed.data, lark);
+    const nativeClient = lark && createLarkDataClient(lark);
     const ports = parseGatewayPorts(environment);
     if (ports.actionsIngressPort !== undefined)
       requireActionsProxy(codexSmoke, codexFeishu);
@@ -859,9 +860,10 @@ export function parseGatewayConfiguration(
         codexSmoke,
         codexFeishu: codexFeishu && {
           ...codexFeishu,
-          native: lark && {
+          native: nativeClient && {
             allowedGroupChatIds,
-            botAccessToken: createLarkDataClient(lark).botAccessToken,
+            botAccessToken: nativeClient.botAccessToken,
+            canEditNative: nativeClient.canEditNative,
           },
           supplementPilot: codexPilot && {
             memberId: codexPilot.memberId,

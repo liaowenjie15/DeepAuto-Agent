@@ -67,7 +67,9 @@ for (const row of executionMatrix) {
     const agent = row.id === 'codex.feishu-agent.v1';
     const analysis = row.id === 'repository.analyze.v1';
     const workflow = `.github/workflows/${row.workflow}`;
-    const native = row.id === 'codex.feishu-native.v1';
+    const native =
+      row.id === 'codex.feishu-native.v1' ||
+      row.id === 'codex.feishu-native.v2';
     const runner = native
       ? '.github/scripts/feishu-native-runner.mjs'
       : office
@@ -153,6 +155,23 @@ for (const row of executionMatrix) {
         { file: runner, from: "'read_finished'", to: "'untracked'" },
         { file: cli, from: '--ephemeral', to: '--keep-session' },
       );
+    if (row.id === 'codex.feishu-native.v2') {
+      const writer = '.github/scripts/feishu-native-write.mjs';
+      edits.push(
+        { file: writer, from: "'write_issue'", to: "'write_prepare'" },
+        { file: writer, from: "'write_finished'", to: "'write_prepare'" },
+        { file: writer, from: "'write_status'", to: "'write_abandon'" },
+        { file: writer, from: "receipt.status !== 'accepted'", to: 'false' },
+        {
+          file: writer,
+          from: 'resourceId: request.resourceId',
+          to: 'resourceId: null',
+        },
+        { file: runner, from: '!write.permitsRead(command)', to: 'false' },
+        { file: runner, from: 'task.nativeVersion === 2', to: 'true' },
+        { file: runner, from: 'bootstrap.nativeVersion !== 2', to: 'false' },
+      );
+    }
     if (native || office || analysis || agent)
       edits.push({ file: workflow, from: runner, to: 'another.mjs' });
     if (agent)

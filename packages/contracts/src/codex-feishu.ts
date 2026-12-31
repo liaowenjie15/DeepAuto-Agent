@@ -13,6 +13,23 @@ export const codexFeishuAgentAudience = 'deepauto-codex-feishu-agent-v1';
 export const codexFeishuNativeCapabilityId = 'codex.feishu-native.v1';
 export const codexFeishuNativeWorkflow = 'deepauto-feishu-native.yml';
 export const codexFeishuNativeAudience = 'deepauto-codex-feishu-native-v1';
+export const codexFeishuNativeV2CapabilityId = 'codex.feishu-native.v2';
+export const codexFeishuNativeV2Workflow = 'deepauto-feishu-native-v2.yml';
+export const codexFeishuNativeV2Audience = 'deepauto-codex-feishu-native-v2';
+export const nativeCapabilityIds = [
+  codexFeishuNativeCapabilityId,
+  codexFeishuNativeV2CapabilityId,
+] as const;
+export function isNativeCapability(
+  id: unknown,
+): id is (typeof nativeCapabilityIds)[number] {
+  return nativeCapabilityIds.some((value) => value === id);
+}
+export function nativeCapability(version: number) {
+  if (version === 1) return codexFeishuNativeCapabilityId;
+  if (version === 2) return codexFeishuNativeV2CapabilityId;
+  throw new Error('Unsupported native version');
+}
 export const codexFeishuNativeDurationMinutes = 90;
 export const codexFeishuAgentTools = ['read_skill', 'cli_help'] as const;
 export const codexFeishuAgentToolLimit = 8;
@@ -111,8 +128,18 @@ export const codexFeishuNativeCallbackSchema = z.strictObject({
     z.strictObject({ status: z.literal('TIMED_OUT') }),
   ]),
 });
+// 两版的最终回调只结算交付。业务操作必须在原执行内单独领取和结算。
+export const codexFeishuNativeV2CallbackSchema =
+  codexFeishuNativeCallbackSchema.extend({
+    version: z.literal('codex-feishu-native-result.v2'),
+  });
+export function nativeCallbackSchema(version: number) {
+  if (version === 2) return codexFeishuNativeV2CallbackSchema;
+  if (version === 1) return codexFeishuNativeCallbackSchema;
+  throw new Error('Unsupported native callback');
+}
 export type CodexFeishuNativeCallback = z.infer<
-  typeof codexFeishuNativeCallbackSchema
+  ReturnType<typeof nativeCallbackSchema>
 >;
 
 export const codexFeishuCallbackSchema = z.strictObject({

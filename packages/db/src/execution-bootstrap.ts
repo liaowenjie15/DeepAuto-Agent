@@ -233,6 +233,7 @@ export async function consumeExecutionBootstrapCapability(
       if (feishu && scope.feishu.native) {
         const bound = await transaction.larkNativeRun.updateMany({
           where: {
+            version: scope.feishu.native.version,
             workflowSha: null,
             deadlineAt: { gt: now },
             message: {

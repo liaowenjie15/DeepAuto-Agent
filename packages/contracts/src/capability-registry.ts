@@ -8,6 +8,8 @@ import {
   codexFeishuCapabilityId,
   codexFeishuNativeCapabilityId,
   codexFeishuNativeDurationMinutes,
+  codexFeishuNativeV2CapabilityId,
+  codexFeishuNativeV2Workflow,
   codexFeishuNativeWorkflow,
   codexFeishuWorkflow,
 } from './codex-feishu';
@@ -137,6 +139,16 @@ const codexFeishuNativeExecutionCapabilitySchema =
     callbackSchema: z.literal('codex-feishu-native-result.v1'),
   });
 
+const codexFeishuNativeV2ExecutionCapabilitySchema =
+  codexFeishuNativeExecutionCapabilitySchema.extend({
+    id: z.literal(codexFeishuNativeV2CapabilityId),
+    workflow: z.literal(codexFeishuNativeV2Workflow),
+    workflowPath: z.literal(`.github/workflows/${codexFeishuNativeV2Workflow}`),
+    promptAdapter: z.literal('gateway-feishu-native-v2'),
+    writePolicy: z.literal('runner-feishu-scoped'),
+    callbackSchema: z.literal('codex-feishu-native-result.v2'),
+  });
+
 const codexFeishuOfficeExecutionCapabilitySchema =
   codexFeishuExecutionCapabilitySchema.extend({
     id: z.literal(codexFeishuOfficeCapabilityId),
@@ -155,6 +167,7 @@ export const executionCapabilitySchema = z.discriminatedUnion('id', [
   codexFeishuExecutionCapabilitySchema,
   codexFeishuAgentExecutionCapabilitySchema,
   codexFeishuNativeExecutionCapabilitySchema,
+  codexFeishuNativeV2ExecutionCapabilitySchema,
   codexFeishuOfficeExecutionCapabilitySchema,
 ]);
 
@@ -316,6 +329,28 @@ export const registeredExecutionCapabilities: readonly ExecutionCapability[] = [
     writePolicy: 'runner-feishu-receipt',
     validationTargets: ['verify:capabilities'],
     callbackSchema: 'codex-feishu-native-result.v1',
+    owner: 'platform-security',
+    risk: 'high',
+    securityReview: 'required',
+  },
+  {
+    id: codexFeishuNativeV2CapabilityId,
+    allowedSources: ['feishu'],
+    repositoryAllowlist: 'workspace-enabled',
+    executor: 'github-actions-codex',
+    workflow: codexFeishuNativeV2Workflow,
+    workflowPath: `.github/workflows/${codexFeishuNativeV2Workflow}`,
+    workflowRef: 'main',
+    promptAdapter: 'gateway-feishu-native-v2',
+    toolProfile: 'codex-feishu-native-shell',
+    sandbox: 'docker',
+    allowsAdditionalWritableDirectories: false,
+    usesUserConfig: false,
+    persistsSession: false,
+    maximumDurationMinutes: codexFeishuNativeDurationMinutes,
+    writePolicy: 'runner-feishu-scoped',
+    validationTargets: ['verify:capabilities'],
+    callbackSchema: 'codex-feishu-native-result.v2',
     owner: 'platform-security',
     risk: 'high',
     securityReview: 'required',

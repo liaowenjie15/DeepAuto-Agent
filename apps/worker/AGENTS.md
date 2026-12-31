@@ -1,6 +1,6 @@
 # DeepAuto Worker Prompt Layer
 
-Version: `2`
+Version: `3`
 
 Worker 只处理已获准的工作，并依赖持久化的 Job、Attempt、Execution 与审计事实推进异步执行。队列消息传递受控标识，不是授权、所有权或状态的来源。
 
@@ -9,6 +9,8 @@ Worker 只处理已获准的工作，并依赖持久化的 Job、Attempt、Execu
 - 保持同一会话的 FIFO 顺序；远端执行活跃期间，保留 callback claim 与会话占用，不能因进程重启或本地缓存丢失而并发启动同一会话的新执行。
 - 每次状态转换必须符合既有执行状态机并留下可对账事实；请求被受理、远端执行中、结果未知、失败与完成不可相互替代。
 - execution-control 事件独立于普通执行工作。带取消意图的远端 Execution 不得因此创建新的 Attempt，也不得绕过既有取消和对账流程。
+
+- 原生版本来自准入。业务步骤和原卡确认在原 Run 内处理，Worker 不补做写入、不补发答案、不用通知状态推断业务成功。
 
 ## 失败、重试与副作用
 

@@ -1,4 +1,4 @@
-import { codexFeishuNativeCapabilityId } from '@deepauto/contracts';
+import { isNativeCapability, nativeCapabilityIds } from '@deepauto/contracts';
 import {
   AttemptStatus,
   ExecutionStatus,
@@ -135,7 +135,7 @@ export async function rejectQueuedJobForPolicy(
     });
     if (rejected.count !== 1) return false;
     if (
-      job.capabilityId === codexFeishuNativeCapabilityId &&
+      isNativeCapability(job.capabilityId) &&
       !(await settleNativeDelivery(transaction, job.id, now))
     )
       throw new Error('NATIVE_REJECTION_LOST');
@@ -205,7 +205,7 @@ export async function requeueFailedJob(
       cancelledAt: null,
       OR: [
         { capabilityId: null },
-        { capabilityId: { not: codexFeishuNativeCapabilityId } },
+        { capabilityId: { notIn: [...nativeCapabilityIds] } },
       ],
       invocation: { larkMessage: { isNot: { nativeRun: { isNot: null } } } },
       attempts: { none: { execution: { codeSupplementPhase: { not: null } } } },
@@ -244,7 +244,7 @@ export async function requestJobCancellationInTransaction(
   )
     return { accepted: false, state: 'not_cancellable' };
 
-  const native = job.capabilityId === codexFeishuNativeCapabilityId;
+  const native = isNativeCapability(job.capabilityId);
   if (job.status === JobStatus.QUEUED) {
     const cancelled = await transaction.job.updateMany({
       where: {
@@ -287,7 +287,7 @@ export async function requestJobCancellationInTransaction(
     !(await transaction.larkMessage.findFirst({
       where: {
         invocation: {
-          job: { id: input.jobId, capabilityId: codexFeishuNativeCapabilityId },
+          job: { id: input.jobId, capabilityId: job.capabilityId },
         },
         nativeRun: { isNot: null },
         kind: 'CODEX_FEISHU_QA',

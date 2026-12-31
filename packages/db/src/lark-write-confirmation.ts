@@ -70,6 +70,7 @@ function confirmationKey(input: LarkWriteConfirmationInput) {
     conversationKey: input.conversationKey,
     action: input.action,
     targetHash: digest(input.target),
+    nativeOperationId: null,
     payloadHash: digest(JSON.stringify(input.payload)),
   };
 }

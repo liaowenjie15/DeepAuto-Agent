@@ -221,7 +221,14 @@ export function officeControl(text: string) {
     text.trim() === '查看飞书办公检索预算'
   )
     return 'budget';
+  if (text.trim().startsWith('设置飞书云端写入范围 ')) return 'native_grants';
   switch (text.trim()) {
+    case '启用飞书云端执行新版':
+      return 'native_v2';
+    case '恢复飞书云端执行只读版':
+      return 'native_v1';
+    case '清空飞书云端写入范围':
+      return 'native_clear';
     case '开启飞书云端执行':
       return 'enable_native';
     case '关闭飞书云端执行':

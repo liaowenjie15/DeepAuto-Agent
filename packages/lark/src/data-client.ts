@@ -278,9 +278,26 @@ export function createLarkDataClient(configuration: {
     return parsed.data.data ?? null;
   }
 
+  async function canEditNative(
+    type: 'bitable' | 'docx' | 'sheet',
+    resourceId: string,
+    accessToken: string,
+  ): Promise<boolean> {
+    const token = tokenPart.parse(resourceId);
+    const data = await executeRequest(
+      {
+        path: `/drive/v1/permissions/${token}/members/auth?type=${type}&action=edit`,
+        method: 'GET',
+      },
+      accessToken,
+    );
+    return z.object({ auth_result: z.boolean() }).parse(data).auth_result;
+  }
+
   return {
     // 仅由受信 Runner 的身份签发与独立回执路径使用，不注册到模型工具。
     botAccessToken,
+    canEditNative,
     // 反馈调查只向 Worker 提供单条定位和关联线索，不进入普通聊天的通用数据工具。
     feedbackBase: {
       async resolveShare(
@@ -330,15 +347,7 @@ export function createLarkDataClient(configuration: {
       appToken: string,
       userAccessToken: string,
     ): Promise<boolean> {
-      const token = tokenPart.parse(appToken);
-      const data = await executeRequest(
-        {
-          path: `/drive/v1/permissions/${token}/members/auth?type=bitable&action=edit`,
-          method: 'GET',
-        },
-        userAccessToken,
-      );
-      return z.object({ auth_result: z.boolean() }).parse(data).auth_result;
+      return canEditNative('bitable', appToken, userAccessToken);
     },
     async execute(
       operation: LarkDataOperation,

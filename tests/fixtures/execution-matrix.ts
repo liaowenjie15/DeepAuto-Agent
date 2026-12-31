@@ -106,6 +106,21 @@ export const executionMatrix = [
     policyHash:
       '787485835730b7d3642b236cc34cbf770c88ebd06b0c35b269afa4ed7e4e44b0',
   },
+  {
+    id: 'codex.feishu-native.v2',
+    sources: ['feishu'],
+    kind: 'CODEX_FEISHU_QA',
+    workflow: 'deepauto-feishu-native-v2.yml',
+    title: 'DeepAuto Feishu Native v2',
+    audience: 'deepauto-codex-feishu-native-v2',
+    minutes: 90,
+    callbackMinutes: 97,
+    callback: 'codex-feishu-native-result.v2',
+    sandbox: 'docker',
+    write: 'runner-feishu-scoped',
+    policyHash:
+      '6cb52f93aba40fcafac84c9059bed89aa0cd390b6237ffbceac0536dbc8a4a5f',
+  },
 ] as const;
 
 export type ExpectedExecution = (typeof executionMatrix)[number];

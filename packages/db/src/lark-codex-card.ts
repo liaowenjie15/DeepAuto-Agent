@@ -1,9 +1,10 @@
 import {
-  codexFeishuNativeCapabilityId,
   codexFeishuOfficeCapabilityId,
   codexFeishuQuestionIds,
   codexFeishuRunAttempt,
   codexSmokeRepositoryId,
+  isNativeCapability,
+  nativeCapabilityIds,
 } from '@deepauto/contracts';
 import type {
   LarkCodexCardStage,
@@ -15,7 +16,7 @@ type LarkScope = { appId: string; tenantKey: string; workspaceId: string };
 
 const codexCapabilityIds = [
   ...codexFeishuQuestionIds,
-  codexFeishuNativeCapabilityId,
+  ...nativeCapabilityIds,
   codexFeishuOfficeCapabilityId,
 ];
 const codexJobWhere = { capabilityId: { in: codexCapabilityIds } };
@@ -46,7 +47,7 @@ function runningCard(
 ): Prisma.LarkMessageWhereInput {
   const now = new Date();
   const job = native
-    ? { capabilityId: codexFeishuNativeCapabilityId }
+    ? { capabilityId: { in: [...nativeCapabilityIds] } }
     : {
         capabilityId: {
           in: [...codexFeishuQuestionIds, codexFeishuOfficeCapabilityId],
@@ -151,6 +152,12 @@ export async function listPendingLarkCodexCards(
       invocation: {
         select: {
           actorId: true,
+          larkToolOperations: {
+            where: { nativeStep: { not: null }, nativeIssuedAt: { not: null } },
+            orderBy: { nativeStep: 'desc' },
+            take: 1,
+            select: { state: true },
+          },
           job: {
             select: {
               id: true,
@@ -202,7 +209,7 @@ export async function claimLarkCodexCard(
       Boolean(candidate.codexCardMessageId)
   )
     return null;
-  const native = job.capabilityId === codexFeishuNativeCapabilityId;
+  const native = isNativeCapability(job.capabilityId);
   return prisma.$transaction(async (tx) => {
     // 取消、回调和 Runner 正文领取均先锁 Job。取锁后用新语句重读，不能依赖轮询时的快照。
     const [current] = await tx.$queryRaw<{ id: string }[]>`

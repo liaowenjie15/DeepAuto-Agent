@@ -1,9 +1,10 @@
 // Runner 上的进程边界。Shell 直接运行官方帮助；有身份的命令在独立的一次性工作区执行。
 // 只有此文件的命令执行分支可接收单次访问身份，配置目录、输入和输出均不跨命令共享。
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { mkdtemp, open, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const rawLimit = 128 * 1024;
@@ -60,7 +61,7 @@ export function readRequest(args, task) {
       if (identity !== 'user' && identity !== 'bot') return null;
     } else {
       if (
-        /^(?:--(?:profile|file|output|download-resources|yes|debug|verbose|config|endpoint|base-url|proxy|help)(?:=|$)|-[^-]|--$|@)|=@/.test(
+        /^(?:--(?:profile|file|output|download-resources|yes|debug|verbose|config|endpoint|base-url|proxy|help|dry-run|print-schema|version)(?:=|$)|-[^-]|--$|@)|=@/.test(
           arg,
         )
       )
@@ -161,11 +162,18 @@ export async function invokeLark(executable, argv, identity, auth, stdin) {
     }
     const child = spawn(
       executable,
-      identity ? [...argv, '--as', identity, '--format=json'] : argv,
+      identity
+        ? [
+            ...argv,
+            '--as',
+            identity,
+            ...(argv[0] === 'docs' ? [] : ['--format=json']),
+          ]
+        : argv,
       {
         cwd: dir,
         env,
-        stdio: ['pipe', 'pipe', 'ignore'],
+        stdio: ['pipe', 'pipe', 'pipe'],
         timeout: 30000,
         killSignal: 'SIGKILL',
       },
@@ -177,21 +185,50 @@ export async function invokeLark(executable, argv, identity, auth, stdin) {
     child.stdin.on('error', () => child.kill('SIGKILL'));
     child.stdin.end(stdin);
     let bytes = 0;
-    const chunks = [];
-    for await (const chunk of child.stdout) {
-      bytes += chunk.length;
-      if (bytes > rawLimit) {
-        child.kill('SIGKILL');
-        break;
+    async function collect(stream) {
+      const chunks = [];
+      for await (const chunk of stream) {
+        bytes += chunk.length;
+        if (bytes > rawLimit) {
+          child.kill('SIGKILL');
+          break;
+        }
+        chunks.push(chunk);
       }
-      chunks.push(chunk);
+      return Buffer.concat(chunks).toString('utf8');
     }
-    const code = await finished;
+    const [text, errors, code] = await Promise.all([
+      collect(child.stdout),
+      collect(child.stderr),
+      finished,
+    ]);
     if (bytes > rawLimit)
       return fail('Output too large. Use a smaller page, range or selection.');
-    const text = Buffer.concat(chunks).toString('utf8');
-    if (code !== 0 || !text || (auth && text.includes(auth.accessToken)))
-      return fail();
+    const output = text + errors;
+    if (
+      (auth && output.includes(auth.accessToken)) ||
+      /-----BEGIN .*PRIVATE KEY|\bBearer\s+\S+|(?:access_token|refresh_token|app_secret)["'\s]*[:=]/i.test(
+        output,
+      )
+    )
+      return fail('CLI output withheld. Do not repeat a possible write.');
+    if (code !== 0 || !text) {
+      // 诊断供模型判断，绝不用错误文案判定未出站。只转交有界且不含身份信息的诊断。
+      const detail = errors.trim() || text.trim();
+      const safe =
+        detail.length <= 2048 &&
+        ![...detail].some(
+          (c) => c.charCodeAt(0) < 32 && !['\t', '\n'].includes(c),
+        ) &&
+        !/\b(?:authorization|credentials?|cookie|cli_|ou_|oc_|https?:\/\/|token[=:])/i.test(
+          detail,
+        );
+      return fail(
+        safe && detail
+          ? detail
+          : 'CLI command did not return a usable result. Check local help.',
+      );
+    }
     return { ok: true, text };
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -211,13 +248,119 @@ export async function isReadCommand(executable, command) {
   );
 }
 
-async function shell(args) {
-  const discovery =
+const inputLimit = 64 * 1024;
+function inputText(bytes) {
+  if (!bytes.length || bytes.length > inputLimit || bytes.includes(0))
+    throw new Error();
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+}
+
+// 文件只在无凭据的模型容器中打开一次。桥接和一次性进程只见冻结的字节，不再解析文件路径。
+export async function freezeInput(
+  args,
+  root = '/work',
+  stream = process.stdin,
+) {
+  let consumed = false;
+  let total = 0;
+  const frozen = [];
+  for (let i = 0; i < args.length; i++) {
+    const option =
+      /^(--(?:json|fields|cells|content|data|writes|values))(?:=(.*))?$/s.exec(
+        args[i],
+      );
+    if (!option) {
+      frozen.push(args[i]);
+      continue;
+    }
+    const value = option[2] ?? args[i + 1];
+    if (value !== '-' && !value?.startsWith('@')) {
+      frozen.push(args[i]);
+      continue;
+    }
+    if (option[2] === undefined) i++;
+    let text;
+    if (value === '-') {
+      if (consumed || stream.isTTY) throw new Error();
+      consumed = true;
+      const chunks = [];
+      for await (const chunk of stream) {
+        const bytes = Buffer.from(chunk);
+        total += bytes.length;
+        if (total > inputLimit) throw new Error();
+        chunks.push(bytes);
+      }
+      text = inputText(Buffer.concat(chunks));
+    } else {
+      const relative = value.slice(1);
+      if (
+        !relative ||
+        isAbsolute(relative) ||
+        relative.split('/').includes('..')
+      )
+        throw new Error();
+      const file = resolve(relative);
+      if (!file.startsWith(`${root}/`) || (await realpath(file)) !== file)
+        throw new Error();
+      const handle = await open(
+        file,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.size > inputLimit - total) throw new Error();
+        const buffer = Buffer.alloc(inputLimit - total + 1);
+        const { bytesRead } = await handle.read(buffer);
+        if (bytesRead !== stat.size) throw new Error();
+        total += bytesRead;
+        text = inputText(buffer.subarray(0, bytesRead));
+      } finally {
+        await handle.close();
+      }
+    }
+    if (text.startsWith('@') || text === '-') throw new Error();
+    frozen.push(option[1], text);
+  }
+  return frozen;
+}
+
+export function localCommand(args) {
+  return (
     !args.length ||
     ['help', 'schema', 'skills'].includes(args[0]) ||
-    args.some((a) => ['--help', '-h', '--version', '-v'].includes(a));
-  if (discovery) {
-    const result = await invokeLark('/opt/bin/lark-official', args);
+    args.some(
+      (a) =>
+        [
+          '--help',
+          '-h',
+          '--version',
+          '-v',
+          '--print-schema',
+          '--dry-run',
+        ].includes(a) || /^--(?:dry-run|print-schema|help|version)=/.test(a),
+    )
+  );
+}
+
+async function shell(args) {
+  const local = localCommand(args);
+  const help = local && !args.some((a) => a.startsWith('--dry-run'));
+  let frozen;
+  try {
+    frozen = help ? args : await freezeInput(args);
+  } catch {
+    process.stdout.write(
+      'Invalid local input. Use a bounded UTF-8 stream or a regular relative file in /work. Nothing was submitted.',
+    );
+    process.exitCode = 1;
+    return;
+  }
+  if (local) {
+    const result = await invokeLark('/opt/bin/lark-official', frozen);
+    if (!result.ok && !help)
+      result.text =
+        'Offline preview only. Network resolution and identities are unavailable. ' +
+        result.text;
     process.stdout.write(result.text);
     if (!result.ok) process.exitCode = 1;
     return;
@@ -225,8 +368,15 @@ async function shell(args) {
   const response = await fetch('http://localhost/read', {
     unix: '/bridge/native.sock',
     method: 'POST',
-    body: JSON.stringify(args),
-    signal: AbortSignal.timeout(65000),
+    body: JSON.stringify(
+      process.env.DEEPAUTO_COPY_NUMBER === undefined
+        ? frozen
+        : {
+            args: frozen,
+            occurrence: Number(process.env.DEEPAUTO_COPY_NUMBER),
+          },
+    ),
+    signal: AbortSignal.timeout(180000),
   });
   const result = await response.json();
   process.stdout.write(result.text);
@@ -238,7 +388,7 @@ if (
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   try {
-    if (process.argv[2] === '--isolated-read') {
+    if (process.argv[2] === '--isolated-command') {
       const { request, auth } = JSON.parse(await Bun.stdin.text());
       const args =
         request.identity === 'user'
@@ -247,7 +397,13 @@ if (
       process.stdout.write(
         JSON.stringify(
           args
-            ? await invokeLark('/opt/lark-cli', args, request.identity, auth)
+            ? await invokeLark(
+                '/opt/lark-cli',
+                args,
+                request.identity,
+                auth,
+                request.stdin,
+              )
             : fail(
                 'The original creator filter could not be verified. Do not broaden the search.',
               ),

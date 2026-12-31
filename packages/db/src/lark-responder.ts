@@ -4,12 +4,13 @@ import {
   codexFeishuAgentCapabilityId,
   codexFeishuCapabilityId,
   codexFeishuEffortSchema,
-  codexFeishuNativeCapabilityId,
   codexFeishuNativeTextSchema,
   codexFeishuSupplementTextSchema,
   codexSmokeRepositoryId,
   createAdmittedSnapshot,
   isOfficeReadGrant,
+  nativeCapability,
+  nativeWriteGrantsSchema,
   officeBudget,
   officeSafeText,
 } from '@deepauto/contracts';
@@ -50,9 +51,14 @@ type Origin = Pick<
   | 'instruction'
 >;
 
+function responderCapability(version: ClaimedLarkMessage['nativeVersion']) {
+  if (version === undefined) throw new Error('LARK_NATIVE_VERSION_REQUIRED');
+  return nativeCapability(version);
+}
+
 // 试点准入由 Gateway 决定。将其绑定到这一次已规范化的消息，不能挪给别的会话或替换正文。
 export function larkResponderBinding(
-  message: Origin & { responder?: true | 'native' },
+  message: Origin & { responder?: true | 'native'; nativeVersion?: number },
 ) {
   const {
     workspaceId,
@@ -67,7 +73,7 @@ export function larkResponderBinding(
     .update(
       JSON.stringify([
         ...(message.responder === 'native'
-          ? [codexFeishuNativeCapabilityId]
+          ? [responderCapability(message.nativeVersion)]
           : []),
         workspaceId,
         actorId,
@@ -90,20 +96,29 @@ type Scope = {
   tenantKey: string;
   allowedGroupChatIds?: readonly string[];
 };
-// 以入站事务为授权和预算快照边界。分诊排队期间新开的权限不授予旧消息，关闭后仅阻止新准入。
+// 入站时冻结权限上限和预算。分诊排队期间不能给旧消息增权，执行时还要复核撤权。
 export async function recordNativeAdmission(
   tx: Prisma.TransactionClient,
   scope: Scope & {
     messageId: string;
+    version: 1 | 2;
+    chatId: string;
     actorId: string;
     senderOpenId: string;
     chatType: 'p2p' | 'group';
   },
 ) {
-  const [policy] = await tx.$queryRaw<{ enabled: boolean; budget: unknown }[]>`
-    SELECT enabled, budget FROM "LarkOfficePolicy" WHERE "workspaceId"=${scope.workspaceId}
+  const [policy] = await tx.$queryRaw<
+    {
+      enabled: boolean;
+      budget: unknown;
+      nativeRevision: number;
+      nativeGrants: unknown;
+    }[]
+  >`
+    SELECT enabled, budget, "nativeRevision", "nativeGrants" FROM "LarkOfficePolicy" WHERE "workspaceId"=${scope.workspaceId}
       AND "appId"=${scope.appId} AND "tenantKey"=${scope.tenantKey}
-      AND "nativeEnabled" FOR SHARE`;
+      AND "nativeEnabled" AND "nativeVersion"=${scope.version} FOR SHARE`;
   if (!policy) throw new Error('LARK_NATIVE_DISABLED');
   const budget = officeBudget(policy.budget);
   const connection =
@@ -124,6 +139,18 @@ export async function recordNativeAdmission(
   await tx.larkNativeRun.create({
     data: {
       messageId: scope.messageId,
+      version: scope.version,
+      ...(scope.version === 2 && {
+        revision: policy.nativeRevision,
+        grants: nativeWriteGrantsSchema
+          .parse(policy.nativeGrants)
+          .filter(
+            (grant) =>
+              grant.memberId === scope.actorId &&
+              grant.chat ===
+                (scope.chatType === 'p2p' ? 'direct' : scope.chatId),
+          ),
+      }),
       grant:
         connection &&
         isOfficeReadGrant(connection.scopes) &&
@@ -198,7 +225,8 @@ export async function advanceLarkResponder(
         AND m."processingState"='CLAIMED' AND m."processingFinishedAt" IS NULL
         AND m."processingStartedAt" >= ${new Date(Date.now() - 10 * 60_000)}
         AND m."cancelledAt" IS NULL AND m."finalReply"='PENDING'
-        AND EXISTS (SELECT 1 FROM "LarkNativeRun" n WHERE n."messageId"=m.id) = ${native}
+        AND (SELECT n.version FROM "LarkNativeRun" n WHERE n."messageId"=m.id)
+          IS NOT DISTINCT FROM ${native ? message.nativeVersion : null}::integer
         AND NOT EXISTS (SELECT 1 FROM "Job" j WHERE j."invocationId"=i.id)
         AND NOT EXISTS (SELECT 1 FROM "LarkToolOperation" o WHERE o."invocationId"=i.id)
       FOR UPDATE OF m,i FOR SHARE OF a`;
@@ -239,7 +267,7 @@ export async function advanceLarkResponder(
     )
       throw new Error('LARK_RESPONDER_INVALID_TARGET');
     const capabilityId = native
-      ? codexFeishuNativeCapabilityId
+      ? responderCapability(message.nativeVersion)
       : step.action === 'codex_agent'
         ? codexFeishuAgentCapabilityId
         : codexFeishuCapabilityId;

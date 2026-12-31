@@ -6,7 +6,7 @@ import {
 } from '../packages/contracts/src/capability-registry';
 import {
   codexFeishuAgentCapabilityId,
-  codexFeishuNativeCapabilityId,
+  isNativeCapability,
 } from '../packages/contracts/src/codex-feishu';
 import {
   codexFeishuOfficeCapabilityId,
@@ -70,7 +70,7 @@ for (const profile of executionProfiles) {
   }
   // 原生飞书的 Docker 及其内部唯一的 CLI 启动点由 checkExecutionWorkflow 一起检查。
   if (
-    capability.id !== codexFeishuNativeCapabilityId &&
+    !isNativeCapability(capability.id) &&
     (capability.id === 'repository.analyze.v1'
       ? !analysisAdapter.includes(
           "'exec', '--ephemeral', '--sandbox', 'read-only'",

@@ -1,7 +1,8 @@
 import { YAML } from 'bun';
 import {
   codexFeishuAgentCapabilityId,
-  codexFeishuNativeCapabilityId,
+  codexFeishuNativeV2CapabilityId,
+  isNativeCapability,
 } from '../packages/contracts/src/codex-feishu';
 import {
   larkOfficeCliVersion,
@@ -57,6 +58,7 @@ const jobForCallback = {
   'codex-feishu-result.v1': 'feishu-qa',
   'codex-feishu-agent-result.v1': 'feishu-agent',
   'codex-feishu-native-result.v1': 'feishu-native',
+  'codex-feishu-native-result.v2': 'feishu-native-v2',
   'codex-feishu-office-result.v1': 'office',
   'repository-analysis-result.v1': 'analyze',
   'execution-result.v1': 'execute',
@@ -82,7 +84,8 @@ function checksForAdapter(
   let cli = runs.join('\n');
   const office = identity === 'CODEX_FEISHU_OFFICE';
   const agent = profile.id === codexFeishuAgentCapabilityId;
-  const native = profile.id === codexFeishuNativeCapabilityId;
+  const native = isNativeCapability(profile.id);
+  const v2 = profile.id === codexFeishuNativeV2CapabilityId;
   const analysis = identity === 'REPOSITORY_ANALYSIS';
   if (profile.repositorySource === 'fixed-codex') {
     const officeGuard =
@@ -112,9 +115,18 @@ function checksForAdapter(
         setup?.uses !==
           'oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6' ||
         fields(setup.with)['bun-version'] !== '1.4.2' ||
-        cli.trim() !== 'bun --no-env-file ' + nativeRunner ||
-        !runner.includes("const audience = '" + audience + "';") ||
-        !runner.includes("version: '" + policy.callbackSchema + "'") ||
+        cli.trim() !== `bun --no-env-file ${nativeRunner}${v2 ? ' v2' : ''}` ||
+        !runner
+          .replace(/\s+/g, ' ')
+          .includes(
+            (v2 ? 'v2' : 'v1') +
+              ": { audience: '" +
+              audience +
+              "', version: '" +
+              policy.callbackSchema +
+              "'",
+          ) ||
+        !runner.includes('version: callbackVersion,') ||
         !runner.includes(
           "const larkVersion = '" + larkOfficeCliVersion + "';",
         ) ||
@@ -129,7 +141,7 @@ function checksForAdapter(
         !runner.includes('task.deadline - Date.now()')
       )
         errors.push('native installation, execution identity or callback');
-      return [...errors, ...inspectNativeWorkflow(read)];
+      return [...errors, ...inspectNativeWorkflow(read, v2)];
     }
     if (office || agent) {
       const adapter = agent ? agentRunner : officeRunner;

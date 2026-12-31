@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import {
-  codexFeishuNativeCapabilityId,
   codexFeishuNativeTextSchema,
   codexFeishuOfficeCapabilityId,
   codexFeishuPilotTextSchema,
@@ -10,6 +9,7 @@ import {
   type InboundAttachmentReference,
   inboundAttachmentReferenceSchema,
   isFeishuQuestionCapability,
+  isNativeCapability,
   officeControl,
   officeReadSource,
 } from '@deepauto/contracts';
@@ -58,11 +58,16 @@ type PersistedLarkMessage = {
   created: boolean;
 };
 
+export function isLarkAnalysisCommand(instruction: string): boolean {
+  return /^\/(?:analy[sz]e|analysis)(?:\s|$)/i.test(instruction.trim());
+}
+
 export function isLarkRepositoryAnalysisInstruction(
   instruction: string,
 ): boolean {
-  return /^(?:\/analy[sz]e|\/analysis|分析仓库|分析代码)(?:\s|$)|^PR编号|^最近.*PR/i.test(
-    instruction.trim(),
+  return (
+    isLarkAnalysisCommand(instruction) ||
+    /^(?:分析仓库|分析代码)(?:\s|$)|^PR编号|^最近.*PR/i.test(instruction.trim())
   );
 }
 
@@ -257,7 +262,7 @@ export async function createOrGetLarkMessage(
     githubAutomationGroup?: boolean;
     codexFeishu?: { idempotencyKey: string; officePolicyHash: string };
     responder?: {
-      native?: true;
+      native?: true | 'v2';
       memberId: string;
       groupChatId: string;
       idempotencyKey: string;
@@ -292,9 +297,10 @@ export async function createOrGetLarkMessage(
   const attachmentCommand = /^(?:\/attachment|\/artifact)(?:\s|$)/i.test(
     input.authorized.instruction.trim(),
   );
-  const analysisCommand = isLarkRepositoryAnalysisInstruction(
-    input.authorized.instruction,
-  );
+  const analysisCommand =
+    input.responder?.native === 'v2'
+      ? isLarkAnalysisCommand(input.authorized.instruction)
+      : isLarkRepositoryAnalysisInstruction(input.authorized.instruction);
   const control = parseLarkTaskControlCommand(input.authorized.instruction);
   const management = officeControl(input.authorized.instruction);
   const codex = input.codexFeishu;
@@ -430,6 +436,7 @@ export async function createOrGetLarkMessage(
               responderBinding: larkResponderBinding({
                 ...input.authorized,
                 responder: responder.native ? 'native' : true,
+                nativeVersion: responder.native === 'v2' ? 2 : 1,
                 anchor: input.anchor,
                 senderOpenId: input.senderOpenId,
                 chatType: input.chatType,
@@ -575,6 +582,8 @@ export async function createOrGetLarkMessage(
     ) => {
       if (!responder?.native) return;
       await recordNativeAdmission(tx, {
+        version: responder.native === 'v2' ? 2 : 1,
+        chatId: input.anchor.chatId,
         workspaceId: input.authorized.workspaceId,
         appId: input.anchor.appId,
         tenantKey: input.anchor.tenantKey,
@@ -591,10 +600,9 @@ export async function createOrGetLarkMessage(
       (input.chatType === 'group'
         ? pilot.groupChatId === input.anchor.chatId
         : pilot.memberId === input.authorized.actorId);
-    const ordinaryCandidate = isLarkSupplementCandidate(
-      input.authorized.instruction,
-      !pilotScope,
-    );
+    const ordinaryCandidate =
+      !!reply &&
+      isLarkSupplementCandidate(input.authorized.instruction, !pilotScope);
     const analysisCandidate =
       !!reply?.analysisRepository &&
       isLarkSupplementCandidate(input.authorized.instruction);
@@ -605,6 +613,7 @@ export async function createOrGetLarkMessage(
         isLarkSupplementCandidate(input.authorized.instruction));
     // 办公任务常用「只看文档」等限定。资源类文字仍不得投给普通问答或远端执行器。
     const officeCandidate =
+      !!reply &&
       !management &&
       !codeReply?.reserve &&
       !codeReply?.link &&
@@ -740,7 +749,7 @@ export async function createOrGetLarkMessage(
     const job = existing.invocation.job;
     if (
       (existing.kind === 'CODEX_FEISHU_QA' &&
-        job?.capabilityId !== codexFeishuNativeCapabilityId &&
+        !isNativeCapability(job?.capabilityId) &&
         !isFeishuQuestionCapability(job?.capabilityId)) ||
       (existing.kind === 'CODEX_FEISHU_OFFICE' &&
         job?.capabilityId !== codexFeishuOfficeCapabilityId)
@@ -871,6 +880,7 @@ export type ClaimedLarkMessage = {
   anchor: LarkAnchor;
   officeRead?: boolean;
   responder?: true | 'native';
+  nativeVersion?: number;
 } & (
   | { kind: 'FEEDBACK'; feedbackContentDigestEncrypted: string | null }
   | { kind: Exclude<LarkMessageKind, 'FEEDBACK'> }
@@ -936,7 +946,7 @@ export async function claimNextLarkMessage(
   const candidate = await prisma.larkMessage.findUnique({
     where: { id: candidateId },
     include: {
-      nativeRun: { select: { messageId: true } },
+      nativeRun: { select: { messageId: true, version: true } },
       invocation: {
         select: {
           workspaceId: true,
@@ -1026,6 +1036,9 @@ export async function claimNextLarkMessage(
     legacyPullRequestAllowed: candidate.kind === 'CHAT',
     ...(candidate.responderBinding !== null && {
       responder: candidate.nativeRun ? 'native' : true,
+      ...(candidate.nativeRun && {
+        nativeVersion: candidate.nativeRun.version,
+      }),
     }),
     ...(candidate.contextSource === officeReadSource && { officeRead: true }),
     conversationKey: candidate.invocation.conversationKey,

@@ -1,5 +1,6 @@
 import {
   officeRunLimits as limits,
+  nativeWriteGrantsSchema,
   officeBudget,
   officeContextLifetimeMs,
   officeControl,
@@ -218,13 +219,86 @@ export async function officeManagement(
       throw new Error('Lark office private control required');
     const scope = tenant(owner);
     const key = { ...larkConnectionKey(owner), officeRead: true };
+    if (
+      command === 'native_v1' ||
+      command === 'native_v2' ||
+      command === 'native_clear' ||
+      command === 'native_grants'
+    ) {
+      if (role !== 'ADMIN') return { kind: 'denied' } as const;
+      let requested: unknown = [];
+      if (command === 'native_grants') {
+        try {
+          requested = JSON.parse(
+            message.invocation.instruction
+              .trim()
+              .slice('设置飞书云端写入范围 '.length),
+          );
+        } catch {
+          return { kind: 'invalid_native_grants' } as const;
+        }
+      }
+      const grants = nativeWriteGrantsSchema.safeParse(requested);
+      if (!grants.success) return { kind: 'invalid_native_grants' } as const;
+      const members = [...new Set(grants.data.map((row) => row.memberId))];
+      if (
+        grants.data.some(
+          (row) =>
+            row.chat !== 'direct' &&
+            !owner.allowedGroupChatIds.includes(row.chat),
+        ) ||
+        members.length !==
+          (await tx.workspaceMember.count({
+            where: {
+              workspaceId: owner.workspaceId,
+              id: { in: members },
+              active: true,
+              larkOpenId: { not: null },
+            },
+          }))
+      )
+        return { kind: 'invalid_native_grants' } as const;
+      const nativeVersion = command === 'native_v1' ? 1 : 2;
+      // 修改范围只能收紧在途任务。新开或重新开启时由管理员单独配置，不继承上次授权。
+      const changed = await tx.larkOfficePolicy.updateMany({
+        where: {
+          ...scope,
+          nativeEnabled: true,
+          ...((command === 'native_grants' || command === 'native_clear') && {
+            nativeVersion: 2,
+          }),
+        },
+        data: {
+          nativeVersion,
+          nativeRevision: { increment: 1 },
+          nativeGrants: grants.data,
+        },
+      });
+      if (!changed.count) return { kind: 'native_unavailable' } as const;
+      await audit(tx, owner, command, {
+        nativeVersion,
+        grantCount: grants.data.length,
+      });
+      return {
+        kind: 'native_policy',
+        version: nativeVersion,
+        count: grants.data.length,
+      } as const;
+    }
     if (command === 'enable_native' || command === 'disable_native') {
       if (role !== 'ADMIN') return { kind: 'denied' } as const;
       const nativeEnabled = command === 'enable_native';
       await tx.larkOfficePolicy.upsert({
         where: { workspaceId_appId_tenantKey: scope },
         create: { ...scope, nativeEnabled },
-        update: { nativeEnabled },
+        update: {
+          nativeEnabled,
+          ...(!nativeEnabled && {
+            nativeVersion: 1,
+            nativeGrants: [],
+            nativeRevision: { increment: 1 },
+          }),
+        },
       });
       await audit(tx, owner, command);
       return { kind: 'native', enabled: nativeEnabled } as const;
